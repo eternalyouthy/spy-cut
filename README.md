@@ -42,6 +42,20 @@ not replace it.
   * kernel-level malware.
 * New App-Bound Encryption bypasses keep appearing in commodity stealers. The tool raises
   the cost of stealing; it is not airtight.
+* Known gaps of the current design:
+  * **Whitelisted files are recognised by path, timestamp and size** between signature checks
+    (the check itself is too slow for the event path). A program in a user-writable folder
+    (Telegram, Discord, a pinned false positive) could in principle be overwritten by a
+    same-size file with a forged timestamp. SpyCut watches those folders and re-checks
+    changed files, which narrows the gap; it does not close it.
+  * **DLL side-loading:** a signed program in a user-writable folder that loads a malicious
+    DLL is killed, but not quarantined (only unsigned files are).
+  * **Relaunch window:** Windows reports a new process slightly after it starts, so a
+    restarted stealer can run for a fraction of a second before it is killed. The network
+    is already off by then.
+  * **Restore shortcut:** a program running as you can change any shortcut on your Desktop.
+    The UAC prompt is the real gate: only confirm it right after you double-clicked the
+    shortcut yourself.
 
 ## Prior art
 
@@ -268,6 +282,25 @@ user's registry, so OneDrive and GPO redirection work, and it never uses a hardc
 or name. It verifies every legitimate executable offline (embedded or catalog signature)
 and caches the result.
 
+## Measurements
+
+Filled in from the tests in [docs/TESTING.md](docs/TESTING.md). Numbers only; a dash means
+not measured yet.
+
+| What | Result | How |
+|---|---|---|
+| Read → process killed (median / p95) | – | `tests/e2e/Invoke-E2E.ps1` |
+| Read → block rules on (median / p95) | – | `tests/e2e/Invoke-E2E.ps1` |
+| Freeze → kill, tree of 5 processes | ~12 ms | Pester (`Response.Tests.ps1`) |
+| Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
+| Child holding the socket stopped with the tree | – | `sim-exfil-race.ps1 -Mode Child` |
+| Established connection of another process cut by the block | – | `sim-exfil-race.ps1 -Mode Stream` |
+| 4663 events per minute, normal browsing | – | `tools/Measure-Soak.ps1` |
+| Watcher RAM over 48 h (start → end, growth per hour) | – | `tools/Measure-Soak.ps1` |
+| False positives in a 30-minute soak | – | [TESTING.md §8](docs/TESTING.md) |
+| Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §10](docs/TESTING.md) |
+| Smart App Control | – | [TESTING.md §10](docs/TESTING.md) |
+
 ## Roadmap
 
 | Milestone | Content | State |
@@ -284,6 +317,7 @@ Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md)
 
 ## Development
 
+* Testing in detail (unit, end-to-end, manual tests on a clean VM): [docs/TESTING.md](docs/TESTING.md).
 * Tests: `Invoke-Pester -Path tests` (Pester 3.4, which ships with Windows, is enough).
   Tests that change the system (SACLs, audit policy, the Security-log end-to-end test) run
   only elevated **and** with `SPYCUT_E2E=1`. CI sets this on its throw-away runner.
