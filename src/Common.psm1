@@ -137,6 +137,32 @@ function Read-STJson {
     return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json)
 }
 
+# ------------------------------------------------------------------ cross-process lock
+function Invoke-STLocked {
+    <#
+        Runs $Script while holding a machine-wide mutex, so install, rediscover, the watchdog and
+        the watcher never read-modify-write config/state/sigcache at the same time. The mutex
+        is accessible to SYSTEM and Administrators only.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Script, [int]$TimeoutMs = 60000)
+    $sec = New-Object Security.AccessControl.MutexSecurity
+    foreach ($s in $script:Sid.System, $script:Sid.Administrators) {
+        $sec.AddAccessRule((New-Object Security.AccessControl.MutexAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier $s), [Security.AccessControl.MutexRights]::FullControl, 'Allow')))
+    }
+    $created = $false
+    $m = New-Object Threading.Mutex($false, 'Global\StealerTrap.Data', [ref]$created, $sec)
+    $got = $false
+    try {
+        try { $got = $m.WaitOne($TimeoutMs) } catch [Threading.AbandonedMutexException] { $got = $true }
+        if (-not $got) { throw 'Timed out waiting for the StealerTrap data lock.' }
+        return (& $Script)
+    } finally {
+        if ($got) { $m.ReleaseMutex() }
+        $m.Dispose()
+    }
+}
+
 # ------------------------------------------------------------------ privilege
 function Test-STAdmin {
     $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -422,10 +448,9 @@ function Test-STProtectedAcl {
 }
 
 # ------------------------------------------------------------------ C# core
-function Get-STCoreSource {
+function Get-STCoreSourceFiles {
     param([string]$SourceDir = (Join-Path $script:SourceDir 'Core'))
-    $files = Get-ChildItem -LiteralPath $SourceDir -Filter '*.cs' | Sort-Object Name
-    return ($files | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`r`n"
+    return @(Get-ChildItem -LiteralPath $SourceDir -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
 }
 
 function New-STCoreAssembly {
@@ -450,7 +475,7 @@ function Import-STCore {
         compiled DLL. Without: compiles in memory (development, tests, dry runs).
     #>
     param([string]$DllPath, [string]$ExpectedSha256)
-    if ('StealerTrap.Core.Authenticode' -as [type]) { return }
+    if ('StealerTrap.Core.Pump' -as [type]) { return }
     if ($DllPath) {
         if (-not (Test-Path -LiteralPath $DllPath)) { throw "Core DLL missing: $DllPath" }
         if ($ExpectedSha256) {
@@ -460,7 +485,7 @@ function Import-STCore {
         [void][Reflection.Assembly]::LoadFrom($DllPath)
         return
     }
-    Add-Type -TypeDefinition (Get-STCoreSource) -Language CSharp
+    Add-Type -Path (Get-STCoreSourceFiles) -ReferencedAssemblies System.Core
 }
 
 Export-ModuleMember -Function *-ST*

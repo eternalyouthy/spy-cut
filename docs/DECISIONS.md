@@ -144,6 +144,105 @@ desktop), in milestone 4.
 Windows ships Pester 3.4.0. The tests use the legacy `Should Be` syntax, so they run with
 the inbox version and with Pester 4.10 in CI without installing anything locally.
 
+## D13 — The event callback is C#; PowerShell only handles what survives the filter
+
+`EventLogWatcher` raises its event on a thread-pool thread without a PowerShell runspace.
+`src/Core/Pump.cs` handles the callback entirely in C#:
+
+1. read eight fields through an `EventLogPropertySelector`;
+2. `Dispose()` the record;
+3. run `TargetFilter.Evaluate`;
+4. enqueue only alerts and verification results into a bounded `BlockingCollection`.
+
+The PowerShell loop blocks on that queue with a 500 ms timeout.
+
+The XPath query holds only event IDs, an optional backlog bound (`EventRecordID >` the
+last processed record, at most 10 minutes back) and up to five exact process exclusions.
+Those exclusions are only for verified Windows readers in admin-only folders (Defender,
+Windows Search), never for anything user-writable, because an XPath exclusion skips the
+signature check. A test runs the generated query through the real event-log engine.
+
+Measured cost per event in the filter, on the development machine:
+
+* about 5 µs on the alert path;
+* about 106 µs when the owning app reads its own file. Nearly all of that is the stat call
+  that proves the cached signature still belongs to the binary on disk.
+
+We keep that stat rather than memoizing it: a memo would let someone swap a binary in a
+user-writable app folder inside the memo window.
+
+## D14 — Suspend → verify → resume, with a crash ledger
+
+When a process matches a whitelisted path but has no fresh signature cache entry (an app
+just auto-updated), the pump:
+
+1. **suspends** it (`NtSuspendProcess`), but only after confirming the PID still runs that
+   image and started before the event, so a reused PID is never suspended;
+2. verifies the binary on a dedicated thread with a 10 s budget;
+3. resumes it, or reports it.
+
+Protected processes are never suspended: PID ≤ 4, the watcher itself, and the genuine
+`smss`, `csrss`, `wininit`, `winlogon`, `services`, `lsass`, `svchost`, `dwm`, `conhost`
+and similar. "Genuine" is matched by full path under `System32`, plus `explorer.exe` in
+the Windows folder. A fake `svchost.exe` in `%TEMP%` is not protected.
+
+Suspended PIDs are written to `data\suspended.txt` together with their creation time. A
+watcher that crashed mid-verification therefore cannot leave an app frozen: the next
+watcher start and `uninstall.ps1` resume everything in the ledger whose creation time still
+matches.
+
+In milestone 2 the process is always resumed, even when verification fails, because there
+is no kill yet. `HoldOnVerifyFailure` keeps it suspended for the kill in milestone 3.
+
+Events replayed from the backlog (the watcher was down) are reported but never acted on.
+
+## D15 — Audited reads through unknown names are alerts
+
+Every 4663 event comes from a SACL, in practice from ours. Normally its object name is in the
+target list or inside an armed folder. When it is neither, the file was opened under a
+different name:
+
+* a hard link (the SACL lives in the file's security descriptor, which all links share);
+* an NT device path;
+* an alias that normalization could not map.
+
+Device paths and 8.3 short names are mapped back first (`PathNorm`). If the name is still
+unknown, the event is an alert unless a trusted principal made the read. This closes the
+"hard-link the cookie DB into `%TEMP%` and read it there" bypass.
+
+## D16 — SACL arming is reversible and only touches our own ACE
+
+* Each target gets one ACE: Everyone (`S-1-1-0`), `ReadData`, Success.
+* `.NET` `FileSecurity` is read and written with only the `Audit` section, so DACL and owner
+  are never rewritten. `SeSecurityPrivilege` is enabled explicitly with
+  `AdjustTokenPrivileges` first.
+* An identical ACE that existed before install is recorded as `preexisting` and never
+  removed.
+* `Sync-STSacls` is the single routine used by install, rediscover and the watchdog. It:
+  * arms new targets;
+  * re-arms lost SACLs, counting the losses per path in `state.json`, which shows which
+    files apps rewrite;
+  * disarms targets that disappeared.
+* Losing SACLs on more than half of the targets at once (and at least 3) raises a tamper
+  alert. Losing one now and then is normal app behaviour.
+
+## D17 — One machine-wide lock for config/state/cache
+
+Install, rediscover (SYSTEM task), the watchdog (SYSTEM task) and the watcher all
+read-modify-write files in `data\`. They serialize on the named mutex
+`Global\StealerTrap.Data`, whose ACL allows only SYSTEM and Administrators. Rediscovery
+runs its slow signature checks outside the lock and merges the cache inside it.
+
+## D18 — Watcher restarts: crash, hang, and a planned one every 24 h
+
+* The `Watcher` task restarts on failure.
+* The watchdog restarts the watcher when its heartbeat is older than 3 minutes, and also
+  after 24 h of uptime to contain slow leaks in long-running PowerShell 5.1 processes.
+* The heartbeat records working set, private bytes, handles and all counters, so the 48 h
+  soak test (milestone 5) can be read straight from it.
+* Report-only mode writes incident reports to `%ProgramData%\StealerTrap\reports`.
+  Desktop copies and the message box come with milestone 3.
+
 ## Open items
 
 * **License.** The repository was created with AGPL-3.0. The brief asked for MIT. The
@@ -155,6 +254,44 @@ the inbox version and with Pester 4.10 in CI without installing anything locally
   need checking on real installs. On the development machine, Chrome, Edge, Brave, Opera,
   Telegram, WhatsApp, Discord and Steam were found. Their executables verified with the
   catalog's signers, after the Steam fix in D2.
+* **Milestone 2 elevated verification.** The parts that need elevation are covered by a
+  test that runs only elevated with `STEALERTRAP_E2E=1`:
+  * SACL writes;
+  * audit policy;
+  * Security-log subscription;
+  * read → alert end-to-end.
+
+  CI runs it. Event rates, latency and the atomic-replacement behaviour per app still need
+  measuring on a real install (milestone 5).
+* **Pumping 4688 (process creation)** for a PID → parent map is deferred. Snapshots read
+  the parent and command line directly from the live process (`NtQueryInformationProcess`).
 * **WhatsApp.** It rotates numbered `nondb_settings*.dat` files, so its items are
   `replaced` (folder SACL + name filter). Which file actually holds the session key on
   current builds is still to be confirmed.
+
+## D19 — Emergency network restore that needs no generated file
+
+The Restore shortcut is generated at install (milestone 4), so it can be missing: the install
+failed half-way, the user deleted it, or the milestone isn't there yet. A false-positive
+lockdown must still be reversible offline by a human. `emergency-restore.ps1` (and a
+double-clickable `emergency-restore.cmd`) does that and depends on nothing generated:
+
+* It is standalone (no module imports, no core DLL) and tolerates a missing or damaged
+  `state.json`. Elevation (UAC) is the gate, as for the Restore shortcut (see D11).
+* It switches to Test mode **before** lifting the lockdown, so a repeating false positive
+  cannot re-lock the network. `-KeepProtection` opts out.
+* Elevated, it hands over to the copy in the protected install folder when one exists,
+  rather than running the copy in a user-writable checkout.
+* Without a lockdown record it never silently re-enables adapters: it lists the disabled
+  physical adapters and asks (`-EnableAllAdapters` to skip the question).
+
+This fixes a contract the lockdown code (milestone 3) must keep:
+
+* every lockdown firewall rule has `Grouping = "StealerTrap"` and a name starting with
+  `"StealerTrap "`, so `netsh advfirewall firewall set rule group="StealerTrap" new enable=no`
+  lifts the firewall part even with no StealerTrap file left;
+* `state.json` gets `lockdown = { active, startedUtc, incidentId, disabledAdapters:
+  [{ name, interfaceGuid }], profilesTurnedOn: [NET_FW_PROFILE2 values] }` and a top-level
+  `hotlist` array. The emergency restore sets `active = false`, `endedUtc`,
+  `endedBy = "emergency-restore"` and empties `hotlist`; the watcher and watchdog must treat
+  that as a completed restore and never re-apply it.

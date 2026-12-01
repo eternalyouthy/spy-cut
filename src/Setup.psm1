@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '0.1.0'
+$script:Version = '0.2.0'
 
 function Get-STVersion { $script:Version }
 
@@ -20,7 +20,8 @@ function Copy-STAppFiles {
         @{ From = 'src';      Filter = '*.ps1';  To = 'src' },
         @{ From = 'src';      Filter = '*.json'; To = 'src' },
         @{ From = 'src\Core'; Filter = '*.cs';   To = 'src\Core' },
-        @{ From = '.';        Filter = '*.ps1';  To = '.' }
+        @{ From = '.';        Filter = '*.ps1';  To = '.' },
+        @{ From = '.';        Filter = '*.cmd';  To = '.' }      # emergency-restore.cmd
     )
     foreach ($m in $map) {
         $from = Join-Path $RepoRoot $m.From

@@ -1,0 +1,203 @@
+# SACL rules, audit policy parsing, XPath, task XML, config -> filter, reports.
+# Tests that change the system run only elevated AND with STEALERTRAP_E2E=1 (set in CI, where the
+# runner is a throw-away VM). They never touch real user data.
+$repo = Split-Path -Parent $PSScriptRoot
+foreach ($m in 'Common', 'Arming', 'Engine', 'Response') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+Import-STCore
+$e2e = (Test-STAdmin) -and ($env:STEALERTRAP_E2E -eq '1')
+
+Describe 'New-STAuditRule' {
+    It 'audits ReadData successes for Everyone (by SID)' {
+        $r = New-STAuditRule none
+        $r.IdentityReference.Value | Should Be 'S-1-1-0'
+        [int]$r.FileSystemRights -band 1 | Should Be 1
+        [string]$r.AuditFlags | Should Be 'Success'
+    }
+    It 'uses inherit-only flags for folders so listing a folder never audits' {
+        $f = New-STAuditRule files
+        [string]$f.InheritanceFlags | Should Be 'ObjectInherit'
+        ($f.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) | Should Be ([Security.AccessControl.PropagationFlags]::InheritOnly)
+        ($f.PropagationFlags -band [Security.AccessControl.PropagationFlags]::NoPropagateInherit) | Should Be ([Security.AccessControl.PropagationFlags]::NoPropagateInherit)
+        $a = New-STAuditRule all
+        [string]$a.InheritanceFlags | Should Be 'ObjectInherit'
+        [string]$a.PropagationFlags | Should Be 'InheritOnly'
+    }
+}
+
+Describe 'ConvertFrom-STAuditpolCsv' {
+    $g = '{0CCE921D-69AE-11D9-BED3-505054503030}'
+    It 'reads the numeric setting value regardless of header language' {
+        $en = @('Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value',
+                "TESTPC,System,File System,$g,Success,,1")
+        ConvertFrom-STAuditpolCsv -Lines $en -Guid $g | Should Be 1
+        $loc = @('Computername,Richtlinienziel,Unterkategorie,GUID der Unterkategorie,Einschlusseinstellung,Ausschlusseinstellung,Einstellungswert',
+                 "TESTPC,System,Dateisystem,$g,Erfolg und Fehler,,3")
+        ConvertFrom-STAuditpolCsv -Lines $loc -Guid $g | Should Be 3
+    }
+    It 'returns null when the subcategory is not in the output' {
+        ConvertFrom-STAuditpolCsv -Lines @('x,y') -Guid $g | Should BeNullOrEmpty
+    }
+}
+
+Describe 'New-STWatcherXPath' {
+    It 'builds the minimal query' {
+        New-STWatcherXPath | Should Be '*[System[(EventID=4663)]]'
+    }
+    It 'adds backlog bounds and exact process exclusions' {
+        $q = New-STWatcherXPath -EventIds 4663, 4688 -AfterRecordId 42 -MaxAgeMs 600000 -ExcludeProcess @('X:\a\MsMpEng.exe', "X:\it's\b.exe", 'X:\both''"\c.exe')
+        $q | Should Match '\(EventID=4663 or EventID=4688\)'
+        $q | Should Match 'EventRecordID > 42'
+        $q | Should Match 'timediff\(@SystemTime\) <= 600000'
+        $q | Should Match "Data\[@Name='ProcessName'\]!='X:\\a\\MsMpEng.exe'"
+        $q | Should Match ([regex]::Escape("!=""X:\it's\b.exe"""))
+        $q | Should Not Match 'both'
+    }
+    It 'caps exclusions at five' {
+        $q = New-STWatcherXPath -ExcludeProcess (1..9 | ForEach-Object { "X:\p$_.exe" })
+        ([regex]::Matches($q, '!=')).Count | Should Be 5
+    }
+    It 'is accepted by the Windows event-log query engine' {
+        $q = New-STWatcherXPath -EventIds 4663 -AfterRecordId 1 -MaxAgeMs 60000 -ExcludeProcess @('X:\a\b.exe')
+        $msg = ''
+        try { Get-WinEvent -LogName Application -FilterXPath $q -MaxEvents 1 -ErrorAction Stop | Out-Null } catch { $msg = $_.Exception.Message }
+        $msg | Should Not Match '(?i)invalid'
+    }
+}
+
+Describe 'New-STTaskXml' {
+    It 'produces well-formed XML with escaped values and a SYSTEM principal' {
+        $x = [xml](New-STTaskXml -Kind Watcher -ScriptPath 'X:\odd & <dir>\Watcher.ps1' -Description 'a & b')
+        $ns = @{ t = 'http://schemas.microsoft.com/windows/2004/02/mit/task' }
+        (Select-Xml -Xml $x -XPath '//t:UserId' -Namespace $ns).Node.InnerText | Should Be 'S-1-5-18'
+        (Select-Xml -Xml $x -XPath '//t:Arguments' -Namespace $ns).Node.InnerText | Should Match ([regex]::Escape('-File "X:\odd & <dir>\Watcher.ps1"'))
+        (Select-Xml -Xml $x -XPath '//t:ExecutionTimeLimit' -Namespace $ns).Node.InnerText | Should Be 'PT0S'
+        (Select-Xml -Xml $x -XPath '//t:RestartOnFailure' -Namespace $ns) | Should Not BeNullOrEmpty
+    }
+    It 'refuses a script path containing quotes' {
+        { New-STTaskXml -Kind Watchdog -ScriptPath 'X:\a"b.ps1' } | Should Throw
+    }
+}
+
+Describe 'New-STFilter (config -> filter)' {
+    $ud = "$TestDrive\ud"; New-Item -ItemType Directory "$ud\Default" -Force | Out-Null
+    [IO.File]::WriteAllText("$ud\Default\Login Data", 'x'); [IO.File]::WriteAllText("$ud\Local State", 'x')
+    New-Item -ItemType Directory "$TestDrive\app" -Force | Out-Null; [IO.File]::WriteAllText("$TestDrive\app\chrome.exe", 'c')
+    $fi = New-Object IO.FileInfo "$TestDrive\app\chrome.exe"
+    $cfg = [pscustomobject]@{
+        whitelist = [pscustomobject]@{ acceptedReaders = @(); user = @([pscustomobject]@{ image = "$TestDrive\tools\backup.exe"; signers = @('Backup Co'); name = 'Backup' }) }
+        discovery = [pscustomobject]@{
+            apps = @(
+                [pscustomobject]@{ id = 'chrome'; name = 'Google Chrome'; user = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; account = 'TESTPC\alice'
+                    status = 'ready'; signers = @('Google LLC'); executables = [pscustomobject]@{ patterns = @("$TestDrive\app\*.exe") }
+                    targets = @([pscustomobject]@{ path = "$ud\Default\Login Data"; kind = 'file'; inherit = 'none'; match = $null; items = @('Login Data') },
+                                [pscustomobject]@{ path = $ud; kind = 'dir'; inherit = 'files'; match = @('Local State'); items = @('Local State') }) },
+                [pscustomobject]@{ id = 'brave'; name = 'Brave'; user = 'S-1'; account = $null; status = 'not_installed'; signers = @(); executables = [pscustomobject]@{ patterns = @() }; targets = @() })
+            readers = @([pscustomobject]@{ id = 'x'; name = 'X'; source = 'thirdParty'; accepted = $false; signers = @('X'); patterns = @("$TestDrive\x\*.exe"); found = @() })
+        }
+    }
+    $sig = @{ ($fi.FullName.ToLowerInvariant()) = [pscustomobject]@{ path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = 'Valid'; signer = 'Google LLC'; userWritable = $true } }
+    $f = New-STFilter -Config $cfg -SigCache $sig
+
+    function New-Ev([string]$o, [string]$i) { $e = New-Object StealerTrap.Core.RawEvent; $e.ObjectName = $o; $e.ProcessName = $i; $e.AccessMask = 1; $e.TimeUtc = [datetime]::UtcNow; $e }
+
+    It 'creates principals only for ready apps, accepted readers and user entries' {
+        $f.PrincipalCount | Should Be 2
+        $f.TargetCount | Should Be 2
+    }
+    It 'allows the owner from the cached signature and alerts on others' {
+        [string]$f.Evaluate((New-Ev "$ud\Default\Login Data" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
+        [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\x\scanner.exe")).Verdict | Should Be 'Alert'
+        [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\tools\backup.exe")).Verdict | Should Be 'NeedsVerify'
+    }
+}
+
+Describe 'Incidents and reports' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\StealerTrap')
+    Reset-STIncidents
+    function New-Item2([string]$Type, [string]$Obj, [int]$ProcessId = 4242) {
+        $e = New-Object StealerTrap.Core.RawEvent
+        $e.ProcessId = $ProcessId; $e.ProcessName = 'X:\Users\alice\AppData\Local\Temp\a1b2.exe'; $e.ObjectName = $Obj; $e.TimeUtc = [datetime]::UtcNow
+        $e.SubjectUser = 'alice'; $e.SubjectDomain = 'TESTPC'; $e.AccessMask = 1
+        $d = New-Object StealerTrap.Core.Decision
+        $d.Target = New-Object StealerTrap.Core.TargetHit; $d.Target.AppName = 'Google Chrome (TESTPC\alice)'; $d.Target.Items = (Split-Path $Obj -Leaf)
+        $d.ObjectName = $Obj; $d.Image = $e.ProcessName; $d.Reason = 'process is not whitelisted for this data'
+        $it = New-Object StealerTrap.Core.PumpItem; $it.Type = $Type; $it.Event = $e; $it.Decision = $d; $it.Message = $d.Reason
+        return $it
+    }
+    It 'collapses events of one process into one incident and writes both report files' {
+        $a = Add-STIncidentItem -Item (New-Item2 'alert' 'X:\ud\Default\Login Data') -Mode Test
+        $a.isNew | Should Be $true
+        $b = Add-STIncidentItem -Item (New-Item2 'alert' 'X:\ud\Local State') -Mode Test
+        $b.isNew | Should Be $false
+        $b.eventCount | Should Be 2
+        @($b.targets).Count | Should Be 2
+        $b.verdict | Should Match 'Test mode: no action taken'
+        Sync-STIncidentReports
+        Test-Path "$($b.reportBase).txt" | Should Be $true
+        $txt = [IO.File]::ReadAllText("$($b.reportBase).txt")
+        foreach ($s in '1. VERDICT', '2. WHAT WAS TARGETED', '3. OFFENDING PROCESS', '4. TIMELINE', '5. ACTIONS TAKEN', '6. WHAT TO DO NOW', '7. COULD THIS BE A FALSE POSITIVE') { $txt | Should Match ([regex]::Escape($s)) }
+        (Get-Content -Raw "$($b.reportBase).json" | ConvertFrom-Json).eventCount | Should Be 2
+    }
+    It 'rates a cross-app read as low severity without planned kill' {
+        $c = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Default\Login Data' 5151) -Mode Armed
+        $c.severity | Should Be 'low'
+        (@($c.actions)[0].result) | Should Match 'no kill'
+    }
+    Set-STInstallRootOverride $null
+}
+
+Describe 'SACL arming (elevated, STEALERTRAP_E2E=1 only)' {
+    It 'adds, detects and removes only its own audit ACE' -Skip:(-not $e2e) {
+        $file = Join-Path $TestDrive 'armed.dat'; [IO.File]::WriteAllText($file, 'x')
+        $dir = Join-Path $TestDrive 'armeddir'; New-Item -ItemType Directory $dir | Out-Null
+        $t = [pscustomobject]@{ path = $file; kind = 'file'; inherit = 'none' }
+        $d = [pscustomobject]@{ path = $dir; kind = 'dir'; inherit = 'files' }
+        Enable-STSecurityPrivilege
+        (Set-STTargetSacl $t).ok | Should Be $true
+        (Set-STTargetSacl $d).ok | Should Be $true
+        Test-STTargetSacl $t | Should Be $true
+        Test-STTargetSacl $d | Should Be $true
+        (Set-STTargetSacl $t).preexisting | Should Be $true
+        # a file created later in the folder inherits the ACE
+        [IO.File]::WriteAllText("$dir\new.json", 'x')
+        $sec = [IO.File]::GetAccessControl("$dir\new.json", 'Audit')
+        @($sec.GetAuditRules($false, $true, [Security.Principal.SecurityIdentifier])).Count | Should BeGreaterThan 0
+        Remove-STTargetSacl $t | Out-Null; Remove-STTargetSacl $d | Out-Null
+        Test-STTargetSacl $t | Should Be $false
+        Test-STTargetSacl $d | Should Be $false
+    }
+}
+
+Describe 'End to end: audit event -> pump alert (elevated, STEALERTRAP_E2E=1 only)' {
+    It 'raises an alert within seconds when another process reads an armed file' -Skip:(-not $e2e) {
+        $guid = Get-STAuditGuid FileSystem
+        $prev = Get-STAuditSetting $guid
+        $file = Join-Path $TestDrive 'secret.db'; [IO.File]::WriteAllText($file, 'top secret')
+        $t = [pscustomobject]@{ path = $file; kind = 'file'; inherit = 'none' }
+        $f = New-Object StealerTrap.Core.TargetFilter
+        $p = $f.AddPrincipal('app|1', 'app', 'app', 'Test App', [string[]]@('Nobody'))
+        $f.AddFileTarget($file, $p, 'app|1', 'secret.db')
+        $pump = New-Object StealerTrap.Core.Pump($f, (Join-Path $TestDrive 'l.txt'), [Environment]::GetFolderPath('Windows'))
+        try {
+            Set-STAuditSetting $guid ([int]$prev -bor 1)
+            Enable-STSecurityPrivilege
+            (Set-STTargetSacl $t).ok | Should Be $true
+            $pump.Start((New-STWatcherXPath), $false)
+            Start-Sleep -Milliseconds 500
+            $ps = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $child = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', "[IO.File]::ReadAllText('$file') | Out-Null; Start-Sleep 3" -WindowStyle Hidden -PassThru
+            $item = $null; $got = $false
+            while ($sw.ElapsedMilliseconds -lt 15000 -and -not $got) {
+                if ($pump.Queue.TryTake([ref]$item, 200) -and $item.Type -eq 'alert' -and $item.Event.ObjectName -like '*secret.db') { $got = $true }
+            }
+            $got | Should Be $true
+            $item.Event.ProcessId | Should Be $child.Id
+            Write-Host ("      read->alert (incl. process start-up): {0} ms; event->queue: {1:N0} ms" -f $sw.ElapsedMilliseconds, ($item.QueuedUtc - $item.Event.TimeUtc).TotalMilliseconds)
+        } finally {
+            $pump.Dispose()
+            try { Remove-STTargetSacl $t | Out-Null } catch { }
+            Set-STAuditSetting $guid ([int]$prev)
+        }
+    }
+}

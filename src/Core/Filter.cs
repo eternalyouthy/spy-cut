@@ -1,0 +1,332 @@
+// StealerTrap.Core - the in-callback filter. Decides in microseconds whether a 4663 event is
+// noise (the owning app reading its own file), needs a signature check (whitelisted path but
+// no fresh cache entry), is a cross-app read by another known app, or is an alert.
+// Built once from config.json by the watcher; read-only afterwards except for the caches.
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.RegularExpressions;
+
+namespace StealerTrap.Core
+{
+    public enum Verdict { Drop = 0, Allowed = 1, NeedsVerify = 2, CrossApp = 3, Alert = 4 }
+
+    public sealed class RawEvent
+    {
+        public int EventId;
+        public long RecordId;
+        public DateTime TimeUtc;
+        public string ObjectName;
+        public string ProcessName;
+        public int ProcessId;
+        public long AccessMask;
+        public string SubjectSid;
+        public string SubjectUser;
+        public string SubjectDomain;
+        public string LogonId;
+        public bool Live = true;
+    }
+
+    public sealed class Principal
+    {
+        public int Id;
+        public string Key;        // "chrome|S-1-5-21-..." or "reader:defender" or "user:<n>"
+        public string Kind;       // app | reader | user
+        public string AppId;
+        public string Name;
+        public string[] Signers;
+    }
+
+    public sealed class TargetHit
+    {
+        public string Path;       // armed object (file or folder)
+        public string Kind;       // file | dir
+        public string Inherit;    // none | files | all
+        public int Owner;         // principal id of the owning app instance
+        public string AppKey;
+        public string AppName;
+        public string Items;      // human-readable item names
+    }
+
+    public sealed class Decision
+    {
+        public Verdict Verdict;
+        public string Reason;
+        public TargetHit Target;      // null = audited object not in the target list (alias / hardlink?)
+        public string ObjectName;     // normalized
+        public string Image;          // normalized process image
+        public string MatchedPrincipal;
+    }
+
+    public sealed class SigInfo
+    {
+        public long Ticks;
+        public long Length;
+        public string Status;     // Valid | NotSigned | Invalid | Error
+        public string Signer;
+        public bool UserWritable;
+        public DateTime VerifiedUtc;
+    }
+
+    /// <summary>Signature cache keyed by path; an entry is only used while (LastWriteTimeUtc, Length) still match.</summary>
+    public sealed class SigCache
+    {
+        readonly ConcurrentDictionary<string, SigInfo> _map = new ConcurrentDictionary<string, SigInfo>(StringComparer.OrdinalIgnoreCase);
+        readonly ConcurrentQueue<string> _dirty = new ConcurrentQueue<string>();
+
+        public int Count { get { return _map.Count; } }
+
+        public void Set(string path, long ticks, long length, string status, string signer, bool userWritable)
+        {
+            _map[path] = new SigInfo { Ticks = ticks, Length = length, Status = status, Signer = string.IsNullOrEmpty(signer) ? null : signer, UserWritable = userWritable, VerifiedUtc = DateTime.UtcNow };
+        }
+
+        public SigInfo Get(string path) { SigInfo s; return _map.TryGetValue(path, out s) ? s : null; }
+
+        /// <summary>The entry, only if the file still has the cached timestamp and size.</summary>
+        public SigInfo GetFresh(string path)
+        {
+            SigInfo s;
+            if (string.IsNullOrEmpty(path) || !_map.TryGetValue(path, out s)) return null;
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != s.Ticks || fi.Length != s.Length) return null;
+            }
+            catch { return null; }
+            return s;
+        }
+
+        /// <summary>Verifies now (slow: hashes the file) and stores the result unless the file changed meanwhile.</summary>
+        public SigInfo VerifyAndStore(string path)
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return null;
+            long t = fi.LastWriteTimeUtc.Ticks, l = fi.Length;
+            SigResult r = Authenticode.Verify(path);
+            bool uw = Acl.IsUserWritable(path);
+            fi.Refresh();
+            if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != t || fi.Length != l) return null;
+            var s = new SigInfo { Ticks = t, Length = l, Status = r.Status.ToString(), Signer = r.SignerName, UserWritable = uw, VerifiedUtc = DateTime.UtcNow };
+            _map[path] = s;
+            _dirty.Enqueue(path);
+            return s;
+        }
+
+        /// <summary>Paths verified since the last call, for persisting to sigcache.json.</summary>
+        public string[] TakeDirty()
+        {
+            var l = new List<string>(); string p;
+            while (_dirty.TryDequeue(out p)) if (!l.Contains(p)) l.Add(p);
+            return l.ToArray();
+        }
+
+        public static bool IsTrusted(SigInfo s, Principal p)
+        {
+            if (s == null || p == null) return false;
+            if (s.Status == "Valid" && s.Signer != null && p.Signers != null)
+                foreach (var x in p.Signers) if (string.Equals(x, s.Signer, StringComparison.OrdinalIgnoreCase)) return true;
+            // Unsigned binaries are trusted by path only where no normal user can modify them.
+            return s.Status == "NotSigned" && !s.UserWritable;
+        }
+    }
+
+    public sealed class TargetFilter
+    {
+        sealed class DirRule { public TargetHit Hit; public Regex[] Match; }
+
+        readonly List<Principal> _principals = new List<Principal>();
+        readonly List<KeyValuePair<Regex, int>> _patterns = new List<KeyValuePair<Regex, int>>();
+        readonly Dictionary<string, List<int>> _exact = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+        readonly List<string> _rawPatterns = new List<string>();
+        readonly HashSet<int> _global = new HashSet<int>();
+
+        readonly Dictionary<string, TargetHit> _files = new Dictionary<string, TargetHit>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, List<DirRule>> _filesDirs = new Dictionary<string, List<DirRule>>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, List<DirRule>> _allDirs = new Dictionary<string, List<DirRule>>(StringComparer.OrdinalIgnoreCase);
+
+        readonly Dictionary<string, int[]> _procCache = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+        readonly object _procLock = new object();
+
+        public readonly SigCache Cache;
+        public int TargetCount { get { return _files.Count + _filesDirs.Count + _allDirs.Count; } }
+        public int PrincipalCount { get { return _principals.Count; } }
+        public string[] Patterns { get { return _rawPatterns.ToArray(); } }
+
+        public TargetFilter() : this(new SigCache()) { }
+        public TargetFilter(SigCache cache) { Cache = cache ?? new SigCache(); }
+
+        public Principal GetPrincipal(int id) { return id >= 0 && id < _principals.Count ? _principals[id] : null; }
+
+        public int AddPrincipal(string key, string kind, string appId, string name, string[] signers)
+        {
+            var p = new Principal { Id = _principals.Count, Key = key, Kind = kind, AppId = appId, Name = name, Signers = signers ?? new string[0] };
+            _principals.Add(p);
+            if (kind == "reader" || kind == "user") _global.Add(p.Id);
+            return p.Id;
+        }
+
+        /// <summary>Executable path pattern for a principal; * and ? never cross a backslash.</summary>
+        public void AddPattern(int principal, string pattern)
+        {
+            if (string.IsNullOrEmpty(pattern)) return;
+            _rawPatterns.Add(pattern);
+            if (pattern.IndexOfAny(new[] { '*', '?' }) < 0)
+            {
+                List<int> l;
+                if (!_exact.TryGetValue(pattern, out l)) _exact[pattern] = l = new List<int>();
+                if (!l.Contains(principal)) l.Add(principal);
+                return;
+            }
+            _patterns.Add(new KeyValuePair<Regex, int>(WildcardToRegex(pattern, true), principal));
+        }
+
+        public static Regex WildcardToRegex(string pattern, bool fullPath)
+        {
+            string rx = "^" + Regex.Escape(pattern).Replace(@"\*", fullPath ? @"[^\\]*" : ".*").Replace(@"\?", fullPath ? @"[^\\]" : ".") + "$";
+            return new Regex(rx, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        }
+
+        TargetHit MakeHit(string path, string kind, string inherit, int owner, string appKey, string items)
+        {
+            var p = GetPrincipal(owner);
+            return new TargetHit { Path = path, Kind = kind, Inherit = inherit, Owner = owner, AppKey = appKey, AppName = p != null ? p.Name : appKey, Items = items };
+        }
+
+        public void AddFileTarget(string path, int owner, string appKey, string items)
+        {
+            path = path.TrimEnd('\\');
+            if (!_files.ContainsKey(path)) _files[path] = MakeHit(path, "file", "none", owner, appKey, items);
+        }
+
+        /// <param name="inherit">files = direct child files; all = whole subtree</param>
+        /// <param name="match">leaf-name wildcards; null/empty = any file</param>
+        public void AddDirTarget(string path, string inherit, string[] match, int owner, string appKey, string items)
+        {
+            path = path.TrimEnd('\\');
+            var rule = new DirRule { Hit = MakeHit(path, "dir", inherit, owner, appKey, items) };
+            if (match != null && match.Length > 0)
+            {
+                var l = new List<Regex>();
+                foreach (var m in match) if (!string.IsNullOrEmpty(m)) l.Add(WildcardToRegex(m, false));
+                if (l.Count > 0) rule.Match = l.ToArray();
+            }
+            var dict = inherit == "all" ? _allDirs : _filesDirs;
+            List<DirRule> rules;
+            if (!dict.TryGetValue(path, out rules)) dict[path] = rules = new List<DirRule>();
+            rules.Add(rule);
+        }
+
+        static bool RuleAccepts(DirRule r, string leaf)
+        {
+            if (r.Match == null) return true;
+            foreach (var m in r.Match) if (m.IsMatch(leaf)) return true;
+            return false;
+        }
+
+        /// <summary>Finds the target an object belongs to. filteredOut = inside an armed folder but not a sensitive name.</summary>
+        public TargetHit MatchObject(string obj, out bool filteredOut)
+        {
+            filteredOut = false;
+            if (string.IsNullOrEmpty(obj)) return null;
+            TargetHit hit;
+            if (_files.TryGetValue(obj, out hit)) return hit;
+            string dir = Path.GetDirectoryName(obj);
+            string leaf = Path.GetFileName(obj);
+            bool inArmedDir = false;
+            List<DirRule> rules;
+            if (dir != null && _filesDirs.TryGetValue(dir, out rules))
+            {
+                inArmedDir = true;
+                foreach (var r in rules) if (RuleAccepts(r, leaf)) return r.Hit;
+            }
+            for (string d = dir; d != null; d = Path.GetDirectoryName(d))
+            {
+                if (_allDirs.TryGetValue(d, out rules))
+                {
+                    inArmedDir = true;
+                    foreach (var r in rules) if (RuleAccepts(r, leaf)) return r.Hit;
+                }
+            }
+            filteredOut = inArmedDir;
+            return null;
+        }
+
+        /// <summary>Principals whose executable patterns match the image path (cached per path).</summary>
+        public int[] MatchProcess(string image)
+        {
+            if (string.IsNullOrEmpty(image)) return new int[0];
+            int[] res;
+            lock (_procLock) { if (_procCache.TryGetValue(image, out res)) return res; }
+            var l = new List<int>();
+            List<int> ex;
+            if (_exact.TryGetValue(image, out ex)) l.AddRange(ex);
+            foreach (var kv in _patterns) if (!l.Contains(kv.Value) && kv.Key.IsMatch(image)) l.Add(kv.Value);
+            res = l.ToArray();
+            lock (_procLock)
+            {
+                if (_procCache.Count > 5000) _procCache.Clear();
+                _procCache[image] = res;
+            }
+            return res;
+        }
+
+        public Decision Evaluate(RawEvent e)
+        {
+            var d = new Decision();
+            if ((e.AccessMask & 0x1) == 0) { d.Verdict = Verdict.Drop; d.Reason = "not a ReadData access"; return d; }
+            d.ObjectName = PathNorm.Normalize(e.ObjectName);
+            d.Image = PathNorm.Normalize(e.ProcessName);
+            bool filteredOut;
+            d.Target = MatchObject(d.ObjectName, out filteredOut);
+            if (filteredOut) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+
+            int[] procs = MatchProcess(d.Image);
+            SigInfo sig = procs.Length > 0 ? Cache.GetFresh(d.Image) : null;
+
+            // 1) the owning app, a system/accepted reader or a user-whitelisted image
+            bool anyAllowedPath = false;
+            foreach (int id in procs)
+            {
+                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id) || d.Target == null;
+                if (!allowed) continue;
+                anyAllowedPath = true;
+                if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
+                {
+                    d.Verdict = Verdict.Allowed; d.MatchedPrincipal = _principals[id].Key; d.Reason = "trusted " + _principals[id].Kind;
+                    return d;
+                }
+            }
+            if (anyAllowedPath)
+            {
+                if (sig == null) { d.Verdict = Verdict.NeedsVerify; d.Reason = "whitelisted path, signature not cached for this file version"; return d; }
+                d.Verdict = Verdict.Alert;
+                d.Reason = "whitelisted path but the signature is " + sig.Status + (sig.Signer != null ? " (signer: " + sig.Signer + ")" : "") + ", not an expected signer";
+                return d;
+            }
+
+            // 2) another known app (e.g. one browser importing another's data)
+            if (procs.Length > 0)
+            {
+                foreach (int id in procs)
+                {
+                    if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
+                    {
+                        d.Verdict = Verdict.CrossApp; d.MatchedPrincipal = _principals[id].Key;
+                        d.Reason = "validly signed " + _principals[id].Name + " read another app's data";
+                        return d;
+                    }
+                }
+                if (sig == null) { d.Verdict = Verdict.NeedsVerify; d.Reason = "known app path (cross-app), signature not cached"; return d; }
+            }
+
+            d.Verdict = Verdict.Alert;
+            d.Reason = d.Target == null
+                ? "an audited file was read through a name that is not in the target list (hardlink, alias or another tool's SACL)"
+                : (string.IsNullOrEmpty(d.Image) ? "process image unknown" : "process is not whitelisted for this data");
+            return d;
+        }
+    }
+}

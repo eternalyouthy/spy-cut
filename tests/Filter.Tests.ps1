@@ -1,0 +1,221 @@
+# The in-callback filter and the pump, fed with synthetic events (no event log, no elevation).
+$repo = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $repo 'src\Common.psm1') -Force -DisableNameChecking
+Import-STCore
+
+function New-File([string]$Path, [string]$Content = 'x') {
+    $d = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    [IO.File]::WriteAllText($Path, $Content)
+}
+function New-Ev([string]$Object, [string]$Image, [long]$Mask = 1, [int]$ProcessId = 999999) {
+    $e = New-Object StealerTrap.Core.RawEvent
+    $e.EventId = 4663; $e.RecordId = 1; $e.TimeUtc = [datetime]::UtcNow; $e.ObjectName = $Object; $e.ProcessName = $Image
+    $e.ProcessId = $ProcessId; $e.AccessMask = $Mask; $e.SubjectUser = 'alice'; $e.SubjectDomain = 'TESTPC'
+    $e.SubjectSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+    return $e
+}
+function Set-Cached($Filter, [string]$Path, [string]$Status, [string]$Signer, [bool]$UserWritable = $true) {
+    $fi = New-Object IO.FileInfo $Path
+    $Filter.Cache.Set($fi.FullName, $fi.LastWriteTimeUtc.Ticks, $fi.Length, $Status, $Signer, $UserWritable)
+}
+
+Describe 'TargetFilter.Evaluate' {
+    $ud = "$TestDrive\ud"
+    New-File "$ud\Local State"; New-File "$ud\Last Version"; New-File "$ud\Default\Login Data"
+    New-File "$ud\Default\Local Extension Settings\wallet\sub\000003.log"
+    New-File "$TestDrive\app\chrome.exe" 'chrome'; New-File "$TestDrive\app\130\helper.exe" 'helper'
+    New-File "$TestDrive\app\sub\deep\x.exe"; New-File "$TestDrive\evil\chrome.exe" 'evil'
+    New-File "$TestDrive\edge\msedge.exe" 'edge'; New-File "$TestDrive\reader\scan.exe" 'scan'
+    New-File "$TestDrive\other\file.dat"
+
+    $f = New-Object StealerTrap.Core.TargetFilter
+    $chrome = $f.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Google Chrome', [string[]]@('Google LLC'))
+    $f.AddPattern($chrome, "$TestDrive\app\*.exe"); $f.AddPattern($chrome, "$TestDrive\app\*\*.exe")
+    $edge = $f.AddPrincipal('edge|S-1', 'app', 'edge', 'Microsoft Edge', [string[]]@('Microsoft Corporation'))
+    $f.AddPattern($edge, "$TestDrive\edge\msedge.exe")
+    $reader = $f.AddPrincipal('reader:scan', 'reader', 'scan', 'Scanner', [string[]]@('Scanner Inc'))
+    $f.AddPattern($reader, "$TestDrive\reader\scan.exe")
+    $f.AddFileTarget("$ud\Default\Login Data", $chrome, 'chrome|S-1', 'Login Data')
+    $f.AddDirTarget($ud, 'files', [string[]]@('Local State'), $chrome, 'chrome|S-1', 'Local State')
+    $f.AddDirTarget("$ud\Default\Local Extension Settings\wallet", 'all', $null, $chrome, 'chrome|S-1', 'MetaMask')
+    Set-Cached $f "$TestDrive\app\chrome.exe" 'Valid' 'Google LLC'
+    Set-Cached $f "$TestDrive\edge\msedge.exe" 'Valid' 'Microsoft Corporation'
+    Set-Cached $f "$TestDrive\reader\scan.exe" 'Valid' 'Scanner Inc'
+    $login = "$ud\Default\Login Data"
+
+    It 'drops the owning app reading its own file (signed, cached)' {
+        [string]$f.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
+    }
+    It 'alerts on an unknown process' {
+        $d = $f.Evaluate((New-Ev $login "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Target.AppName | Should Be 'Google Chrome'
+        $d.Target.Items | Should Be 'Login Data'
+    }
+    It 'alerts on a renamed chrome.exe outside the install folder' {
+        [string]$f.Evaluate((New-Ev $login "$TestDrive\evil\chrome.exe")).Verdict | Should Be 'Alert'
+    }
+    It 'asks for verification when a whitelisted path has no cached signature (auto-update)' {
+        [string]$f.Evaluate((New-Ev $login "$TestDrive\app\130\helper.exe")).Verdict | Should Be 'NeedsVerify'
+    }
+    It 'asks for verification when the cached entry is stale (file changed)' {
+        $g = New-Object StealerTrap.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddPattern($p, "$TestDrive\app\*.exe")
+        $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
+        Set-Cached $g "$TestDrive\app\chrome.exe" 'Valid' 'Google LLC'
+        [IO.File]::SetLastWriteTimeUtc("$TestDrive\app\chrome.exe", [datetime]::UtcNow.AddMinutes(1))
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe")).Verdict | Should Be 'NeedsVerify'
+        Set-Cached $f "$TestDrive\app\chrome.exe" 'Valid' 'Google LLC'     # keep the shared filter consistent
+    }
+    It 'alerts when a whitelisted path carries the wrong signer' {
+        $g = New-Object StealerTrap.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddPattern($p, "$TestDrive\app\*.exe")
+        $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
+        Set-Cached $g "$TestDrive\app\chrome.exe" 'Valid' 'Evil Ltd'
+        $d = $g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Reason | Should Match 'Evil Ltd'
+    }
+    It 'never trusts an unsigned binary in a user-writable folder, but does in an admin-only one' {
+        $g = New-Object StealerTrap.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@()); $g.AddPattern($p, "$TestDrive\app\*.exe")
+        $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
+        Set-Cached $g "$TestDrive\app\chrome.exe" 'NotSigned' $null $true
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Alert'
+        Set-Cached $g "$TestDrive\app\chrome.exe" 'NotSigned' $null $false
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
+    }
+    It 'reports another signed browser reading the store as cross-app (low severity)' {
+        $d = $f.Evaluate((New-Ev $login "$TestDrive\edge\msedge.exe"))
+        [string]$d.Verdict | Should Be 'CrossApp'
+    }
+    It 'lets a trusted global reader read any target' {
+        [string]$f.Evaluate((New-Ev $login "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
+        [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
+    }
+    It 'drops non-sensitive files in an armed folder (name filter)' {
+        [string]$f.Evaluate((New-Ev "$ud\Last Version" "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Drop'
+        [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Alert'
+    }
+    It 'matches files at any depth under an inherit=all folder' {
+        $d = $f.Evaluate((New-Ev "$ud\Default\Local Extension Settings\wallet\sub\000003.log" "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Target.Items | Should Be 'MetaMask'
+    }
+    It 'drops accesses without ReadData' {
+        [string]$f.Evaluate((New-Ev $login "$TestDrive\other\stealer.exe" 0x80)).Verdict | Should Be 'Drop'
+    }
+    It 'alerts on an audited file read through an unknown name (hardlink/alias)' {
+        $d = $f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Target | Should BeNullOrEmpty
+        [string]$f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
+    }
+    It 'is case-insensitive on paths' {
+        [string]$f.Evaluate((New-Ev $login.ToUpperInvariant() "$TestDrive\APP\CHROME.EXE")).Verdict | Should Be 'Allowed'
+    }
+    It 'never lets * cross a backslash' {
+        $g = New-Object StealerTrap.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@()); $g.AddPattern($p, "$TestDrive\app\*.exe")
+        $g.MatchProcess("$TestDrive\app\chrome.exe").Count | Should Be 1
+        $g.MatchProcess("$TestDrive\app\sub\deep\x.exe").Count | Should Be 0
+    }
+    It 'maps \??\ prefixes and 8.3 short names to the canonical path' {
+        [StealerTrap.Core.PathNorm]::Normalize('\??\C:\x\y') | Should Be 'C:\x\y'
+        $short = (& cmd.exe /c "for %I in (""$login"") do @echo %~sI").Trim()
+        if ($short -match '~') {
+            $d = $f.Evaluate((New-Ev $short "$TestDrive\other\stealer.exe"))
+            $d.Target.Items | Should Be 'Login Data'
+        }
+    }
+}
+
+Describe 'Pump (synthetic events)' {
+    New-File "$TestDrive\t\Login Data"
+    New-File "$TestDrive\fake\fake.exe" 'MZ not really a program'
+    $sys = [Environment]::GetFolderPath('System')
+    $f = New-Object StealerTrap.Core.TargetFilter
+    $owner = $f.AddPrincipal('app|1', 'app', 'app', 'Test App', [string[]]@('Nobody'))
+    $win = $f.AddPrincipal('reader:win', 'reader', 'win', 'Windows', [string[]]@('Microsoft Windows'))
+    $f.AddPattern($win, "$sys\PING.EXE"); $f.AddPattern($win, "$sys\cmd.exe")
+    $fake = $f.AddPrincipal('reader:fake', 'reader', 'fake', 'Fake', [string[]]@('Fake Inc'))
+    $f.AddPattern($fake, "$TestDrive\fake\*.exe")
+    $f.AddFileTarget("$TestDrive\t\Login Data", $owner, 'app|1', 'Login Data')
+    $ledger = "$TestDrive\suspended.txt"
+    $pump = New-Object StealerTrap.Core.Pump($f, $ledger, [Environment]::GetFolderPath('Windows'))
+    $pump.StartVerifier()
+
+    function Wait-Item([string]$Type, [int]$TimeoutMs = 15000) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+            $it = $null
+            if ($pump.Queue.TryTake([ref]$it, 200) -and $it.Type -eq $Type) { return $it }
+        }
+        return $null
+    }
+
+    It 'queues an alert with a process snapshot for an unknown reader' {
+        $pump.Process((New-Ev "$TestDrive\t\Login Data" "$TestDrive\x\stealer.exe" 1 $PID))
+        $it = Wait-Item 'alert' 2000
+        $it | Should Not BeNullOrEmpty
+        $it.Snapshot.Pid | Should Be $PID
+        $it.Snapshot.CommandLine | Should Not BeNullOrEmpty
+    }
+    It 'verifies a catalog-signed binary on a cache miss and reports it verified' {
+        $pump.SuspendOnVerify = $false
+        $pump.Process((New-Ev "$TestDrive\t\Login Data" "$sys\cmd.exe" 1 999991))
+        (Wait-Item 'verified') | Should Not BeNullOrEmpty
+        $f.Cache.GetFresh("$sys\cmd.exe").Signer | Should Be 'Microsoft Windows'
+    }
+    It 'reports a verification failure for an unsigned binary on a whitelisted path' {
+        $pump.Process((New-Ev "$TestDrive\t\Login Data" "$TestDrive\fake\fake.exe" 1 999992))
+        $it = Wait-Item 'verify-failed'
+        $it | Should Not BeNullOrEmpty
+        $it.Held | Should Be $false
+    }
+    It 'suspends a live process during verification and resumes it afterwards' {
+        $pump.SuspendOnVerify = $true
+        $ping = Start-Process -FilePath "$sys\PING.EXE" -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            $before = $pump.Suspends
+            $pump.Process((New-Ev "$TestDrive\t\Login Data" "$sys\PING.EXE" 1 $ping.Id))
+            (Wait-Item 'verified') | Should Not BeNullOrEmpty
+            $pump.Suspends | Should Be ($before + 1)
+            $ping.HasExited | Should Be $false
+            if (Test-Path $ledger) { (Get-Content $ledger | Where-Object { $_ }).Count | Should Be 0 }
+        } finally { if (-not $ping.HasExited) { $ping.Kill() } }
+    }
+    It 'resumes processes left in the ledger by a crashed watcher' {
+        $ping = Start-Process -FilePath "$sys\PING.EXE" -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            [StealerTrap.Core.Proc]::Suspend($ping.Id) | Should Be $true
+            $c = [StealerTrap.Core.Proc]::GetCreationUtc($ping.Id)
+            Set-Content -LiteralPath $ledger -Value "$($ping.Id)|$($c.Ticks)"
+            $p2 = New-Object StealerTrap.Core.Pump($null, $ledger, [Environment]::GetFolderPath('Windows'))
+            $p2.ResumeFromLedger() | Should Be 1
+            Test-Path $ledger | Should Be $false
+        } finally { if (-not $ping.HasExited) { $ping.Kill() } }
+    }
+    It 'never suspends protected Windows processes' {
+        $win = [Environment]::GetFolderPath('Windows')
+        [StealerTrap.Core.Proc]::IsProtected(1234, "$sys\svchost.exe", $win) | Should Be $true
+        [StealerTrap.Core.Proc]::IsProtected(1234, "$win\explorer.exe", $win) | Should Be $true
+        [StealerTrap.Core.Proc]::IsProtected(1234, "$TestDrive\svchost.exe", $win) | Should Be $false
+        [StealerTrap.Core.Proc]::IsProtected(4, $null, $win) | Should Be $true
+    }
+    $pump.Dispose()
+}
+
+Describe 'CacheWarmer roots' {
+    New-Item -ItemType Directory "$TestDrive\w\Chrome\Application" -Force | Out-Null
+    It 'derives the deepest wildcard-free existing folders and drops nested ones' {
+        $r = [StealerTrap.Core.CacheWarmer]::RootsFromPatterns([string[]]@(
+            "$TestDrive\w\Chrome\Application\*.exe", "$TestDrive\w\Chrome\Application\*\*.exe",
+            "$TestDrive\w\Chrome\*.exe", "$TestDrive\w\Missing\*.exe"))
+        @($r).Count | Should Be 1
+        $r[0] | Should Be "$TestDrive\w\Chrome"
+    }
+}

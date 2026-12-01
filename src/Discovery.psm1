@@ -527,6 +527,8 @@ function Resolve-STExecutables {
             if ($Verifier) {
                 $sig = Get-STSignature -Path $f -Cache $SigCache -Verifier $Verifier
                 $uw = [bool](& $WritableTest $f)
+                # The watcher needs this for path-only trust of unsigned binaries.
+                $sig | Add-Member -NotePropertyName userWritable -NotePropertyValue $uw -Force
                 $rec.status = $sig.status; $rec.signer = $sig.signer; $rec.userWritable = $uw
                 $rec.trust = Get-STTrust -Sig $sig -Signers $Signers -UserWritable $uw
             }

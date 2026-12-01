@@ -8,10 +8,10 @@ that process, cuts the network and leaves a report on your Desktop.
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: work in progress, milestone 1 of 5 toward v1.0.**
-> Discovery, signature verification and configuration work. Monitoring, response and
-> restore are **not implemented yet**: installing today changes nothing on the system
-> except creating `%ProgramData%\StealerTrap`. See [Roadmap](#roadmap).
+> **Status: work in progress, milestone 2 of 5 toward v1.0.**
+> Detection works: discovery, audit SACLs, the event watcher and the watchdog. It only
+> **reports** so far: killing the process, cutting the network, the Desktop report and the
+> restore UI are **not implemented yet**. See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
@@ -54,7 +54,7 @@ automatically** (kill plus network cut) instead of only alerting.
 | Palo Alto Cortex XDR: Credential Gathering Protection | Commercial EDR module | Free, local, auditable |
 | scidrow-hunter (hobby project, Python) | Polls every ~5 s for unverified processes holding Chrome / Telegram files with an external connection, then kills them | Event-driven (sub-second target), more apps, cuts the network |
 
-## Install (milestone 1)
+## Install (milestone 2)
 
 Requires Windows 10 22H2+ or Windows 11 and **Windows PowerShell 5.1** (`powershell.exe`,
 not PowerShell 7).
@@ -66,13 +66,29 @@ only):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 ```
 
-Install from an elevated prompt, covering all user profiles:
+Install from an elevated prompt, covering all user profiles. It runs in **Test mode**
+(report only) by default:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Re-run discovery after installing new apps (milestone 2 schedules this at logon and daily):
+Check that it works. Run the simulator as your **normal** user (it copies Chrome's
+`Login Data` to a temporary folder from `powershell.exe` and deletes the copy again):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\sim\sim-copy-login-data.ps1
+```
+
+Then look at the result from an elevated prompt (watcher counters, recent reports). The
+reports are in `%ProgramData%\StealerTrap\reports`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\status.ps1
+```
+
+Discovery re-runs automatically at logon and daily. To run it by hand after installing a
+new app:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\rediscover.ps1
@@ -84,26 +100,82 @@ Remove everything (`-KeepReports` keeps alert reports):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
+### Emergency: get the network back without the Restore shortcut
+
+If a lockdown was a false positive and the Restore shortcut is missing or broken (or was
+never created), double-click **`emergency-restore.cmd`** in the repository folder and
+confirm the Windows (UAC) prompt. Or, from an elevated prompt:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\StealerTrap\app\emergency-restore.ps1"
+```
+
+It works offline and needs only administrator rights. It switches StealerTrap to **Test
+mode** first (so the same false positive cannot lock you out again a second later), disables
+StealerTrap's firewall block rules, re-enables network adapters the lockdown disabled, and
+notes what it did in `%ProgramData%\StealerTrap\reports`. `-KeepProtection` keeps the
+current mode. Re-arm later with `install.ps1 -Mode Armed`.
+
+If even the scripts are gone, this one command from an elevated prompt lifts the firewall
+part of a lockdown:
+
+```powershell
+netsh advfirewall firewall set rule group="StealerTrap" new enable=no
+```
+
+When the elevated script runs, it uses the copy in the protected install folder if it can, not
+the one in your (user-writable) checkout. Like any admin action, it is only as trustworthy as
+the prompt you start it from.
+
 ### What install changes on your system
 
-Nothing is hidden. Milestone 1 changes **only** this:
+Nothing is hidden, and `uninstall.ps1` undoes all of it:
 
-* it creates `%ProgramData%\StealerTrap`, accessible only to SYSTEM and Administrators;
-* it copies the scripts there and compiles `app\bin\StealerTrap.Core.dll` from
-  `src\Core\*.cs`;
-* it writes `data\config.json` (what was found) and `data\sigcache.json` (signature
-  results).
+* **Install folder.** `%ProgramData%\StealerTrap`, accessible only to SYSTEM and
+  Administrators. It holds a copy of the scripts, `app\bin\StealerTrap.Core.dll` (compiled
+  locally from `src\Core\*.cs`), `data\` (config, state, signature cache, heartbeat), `logs\`
+  and `reports\`.
+* **Audit policy.** The *File System* subcategory gets *Success* auditing (by GUID, so it
+  works on any language). `SCENoApplyLegacyAuditPolicy` is set to 1, so legacy category
+  policy cannot override it. The previous values are restored on uninstall.
+* **Audit SACLs.** "Everyone, ReadData, Success" goes on the discovered files, or on their
+  folders as inherit-only (see [docs/TARGETS.md](docs/TARGETS.md)). Only StealerTrap's own
+  entry is ever removed.
+* **Security log size.** Only if you agree at install: raised to 256 MB, restored on
+  uninstall.
+* **Scheduled tasks** in the folder `\StealerTrap`, all running as SYSTEM:
+  * `Watcher`: at boot, restarted on failure;
+  * `Watchdog`: every 5 minutes;
+  * `Rediscover`: at logon and daily.
 
-Later milestones will add the following, each listed here when it ships and each undone by
-`uninstall.ps1`:
+Later milestones add, and list here:
 
-* audit policy (File System, Process Creation);
-* command-line logging for process creation;
-* audit SACLs on the monitored files;
-* the scheduled tasks for the watcher and watchdog;
 * pre-created, disabled firewall block rules;
-* a larger Security log, only with your consent;
+* command-line logging for process creation (v1.1);
 * a Desktop shortcut for restoring the network.
+
+### How detection works
+
+1. Windows writes Security event 4663 when a process reads an audited file.
+2. The watcher subscribes to those events through a small C# shim. It filters every event
+   inside the callback in microseconds:
+   * the owning app (path **and** a valid signature from the expected publisher, checked
+     against a cache) is dropped;
+   * so are Defender, Windows Search, OneDrive and backup/AV tools you confirmed at install;
+   * everything else is an alert.
+3. **App updated?** A whitelisted path whose binary changed (new timestamp or size) has no
+   valid cache entry yet. StealerTrap **suspends** that process, verifies its signature
+   offline within 10 s, then resumes it, so updates don't raise false alerts. If the
+   signature is wrong or the check times out, it reports. A file-system watcher also
+   pre-verifies new versions as soon as an updater writes them.
+4. A validly signed *other* known app reading the data (for example Edge importing from
+   Chrome) is reported with low severity, never as a full alert.
+5. The watchdog re-applies:
+   * SACLs that apps drop when they rewrite a file;
+   * the audit policy and the tasks.
+
+   It writes a tamper report when something was removed, and restarts the watcher if its
+   heartbeat stops. It also restarts the watcher every 24 h as a precaution.
 
 ### What it looks for
 
@@ -128,9 +200,9 @@ and caches the result.
 | Milestone | Content | State |
 |---|---|---|
 | 0 | Repo skeleton, privacy leak guard, CI | done |
-| 1 | Discovery, signature cache, `config.json`, install summary | **done** |
-| 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | next |
-| 3 | Kill, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | |
+| 1 | Discovery, signature cache, `config.json`, install summary | done |
+| 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
+| 3 | Kill, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | next |
 | 4 | Restore shortcut + UI, false-positive whitelisting | |
 | 5 | Full test suite, measurements table, demo GIF, `v1.0` | |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine, Sysmon | |
@@ -140,6 +212,10 @@ Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md)
 ## Development
 
 * Tests: `Invoke-Pester -Path tests` (Pester 3.4, which ships with Windows, is enough).
+  Tests that change the system (SACLs, audit policy, the Security-log end-to-end test) run
+  only elevated **and** with `STEALERTRAP_E2E=1`. CI sets this on its throw-away runner.
+* Foreground watcher for debugging (elevated, with the `Watcher` task stopped):
+  `Watcher.ps1 -Console` in `%ProgramData%\StealerTrap\app\src`.
 * Privacy: this repository must never contain data from a developer's machine. Read
   [CONTRIBUTING.md](CONTRIBUTING.md) before your first commit.
 
