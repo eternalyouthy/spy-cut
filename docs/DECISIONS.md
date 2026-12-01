@@ -495,3 +495,28 @@ parsed at all, and a test that treated "unknown" as 0 hid it.
 * `auditpol.exe` stays as the fallback when the core is not loaded. Its parser now tolerates
   UTF-16 output, GUIDs without braces, quotes and empty trailing columns.
 * Unreadable settings are now an error that includes the raw output, never a silent `$null`.
+
+## D31 — Flush the Security log's ETW session instead of waiting for its timer
+
+Measured in CI, per stage: of about 900 ms from the read to the kill, almost all is the
+time between the event's timestamp and its arrival in the watcher's callback. Filtering,
+freezing and killing take a few milliseconds, the firewall flip a few dozen. The cause is
+outside SpyCut: Security events go through the ETW session `EventLog-Security`, which hands
+a buffer to the Event Log service only when it is full or when its flush timer (1 s) fires.
+
+* The watcher calls `ControlTrace(EVENT_TRACE_CONTROL_FLUSH)` on that session every
+  `response.securityLogFlushMs` (default 100 ms, 0 turns it off, at most 1000). It is one
+  system call that changes no setting, so there is nothing to undo at uninstall and nothing
+  needs a reboot.
+* If Windows refuses (access denied, no such session), the flusher stops by itself, the
+  watcher logs a warning once and the heartbeat shows why. Detection keeps working with the
+  default delay.
+* Rejected: changing the session's `FlushTimer` / `LogFileMode` under
+  `HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\EventLog-Security`. It needs a
+  reboot, changes how the system's own security log is written, and a mistake there would
+  hurt more than a slow alert.
+* Rejected for v1.0: a second, faster sensor (our own real-time ETW session on
+  Microsoft-Windows-Kernel-File). It would see every file open on the machine and needs a
+  much larger amount of interop code. To be reconsidered if the flush is not enough.
+* The delay is reported honestly in the README: the read itself is never prevented; the
+  delay decides how much of the rest of the collection and the upload can happen.

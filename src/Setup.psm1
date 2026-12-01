@@ -68,7 +68,7 @@ function Invoke-STDiscoveryPass {
         if ($Previous.PSObject.Properties['response']) { $response = $Previous.response }
     }
     if (-not $response) {
-        $response = [pscustomobject][ordered]@{ killAncestors = $true; maxAncestorKill = 1; quarantine = $true; keepRdpFromLan = $false; firewallRules = @(); restoreShortcut = '' }
+        $response = [pscustomobject][ordered]@{ killAncestors = $true; maxAncestorKill = 1; quarantine = $true; keepRdpFromLan = $false; firewallRules = @(); restoreShortcut = ''; securityLogFlushMs = 100 }
     }
     foreach ($r in $disc.readers) { if ($accepted -contains $r.id) { $r.accepted = $true } }
 

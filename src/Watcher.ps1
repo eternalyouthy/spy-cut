@@ -119,6 +119,14 @@ catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exi
 
 $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
 $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($filter.Patterns))
+$flusher = New-Object SpyCut.Core.SecurityLogFlusher
+function Start-Flusher {
+    $flusher.Stop()
+    $flusher.IntervalMs = [int]$options.securityLogFlushMs
+    if ($flusher.IntervalMs -gt 0) { $flusher.Start() }
+}
+Start-Flusher
+$flushWarned = $false
 Write-Out INFO ("watcher started (mode {0}, pid {1}): {2} target(s), {3} principal(s), {4} cached signature(s), {5} folder(s) watched for updates, {6} running process(es) mapped, firewall rules {7}{8}" -f
     $mode, $PID, $filter.TargetCount, $filter.PrincipalCount, $filter.Cache.Count, $warmer.WatchCount, $seeded, @($options.firewallRules).Count,
     $(if ($after -gt 0) { ", replaying backlog after record $after" } else { '' }))
@@ -163,6 +171,7 @@ try {
                     Save-DirtySignatures $pump
                     $pump.Filter = New-Filter
                     $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
+                    if ($flusher.IntervalMs -ne [int]$options.securityLogFlushMs) { Start-Flusher; $flushWarned = $false }
                     $warmer.Dispose()
                     $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
                     $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($pump.Filter.Patterns))
@@ -176,11 +185,16 @@ try {
             try { [void]$pump.Map.Prune() } catch { Write-STLog WARN "PID map prune failed: $_" }
         }
 
+        if (-not $flushWarned -and $flusher.StoppedReason) {
+            $flushWarned = $true
+            Write-Out WARN "Security log flush is off ($($flusher.StoppedReason)): events reach the watcher with the default delay of up to about 1 s"
+        }
+
         if ($now -ge $nextBeat) {
             $nextBeat = $now.AddSeconds(60)
             try {
                 Save-DirtySignatures $pump
-                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started) -Path $hbPath
+                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher) -Path $hbPath
             } catch { Write-STLog ERROR "heartbeat failed: $_" }
         }
 
@@ -188,8 +202,9 @@ try {
     }
 } finally {
     try { $warmer.Dispose() } catch { }
+    try { $flusher.Dispose() } catch { }
     try { $pump.Dispose() } catch { }
     try { Sync-STIncidentReports } catch { }
-    try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started) -Path $hbPath } catch { }
+    try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started -Flusher $flusher) -Path $hbPath } catch { }
     Write-STLog INFO "watcher stopped (received $($pump.Received): 4663 $($pump.Received4663), 4688 $($pump.Received4688); queued $($pump.Enqueued); responses $($pump.Responder.Responses))"
 }

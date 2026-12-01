@@ -108,6 +108,7 @@ $results = @()
 $temps = New-Object Collections.Generic.List[string]
 $shortcutPaths = @()
 $simTasks = New-Object Collections.Generic.List[string]
+$flushInfo = $null
 try {
     # ------------------------------------------------------------------ 3. install
     Step 'Installing SpyCut in Armed mode'
@@ -340,6 +341,9 @@ try {
             Check $started 'locked: the file can be started again'
         }
     } finally { $hold.Dispose() }
+
+    # The heartbeat is written every 60 s; this run is longer, so it shows whether the flush ran.
+    try { $hbNow = Read-STJson $hbPath; if ($hbNow -and $hbNow.PSObject.Properties['securityLogFlush']) { $flushInfo = $hbNow.securityLogFlush } } catch { }
 } catch {
     $failures.Add("harness error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))")
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
@@ -400,6 +404,7 @@ if ($ci) {
     Write-Host ('::notice::E2E latency on {0} ({1} trials): read->kill median {2} ms, p95 {3} ms, max {4} ms; read->block median {5} ms, p95 {6} ms, max {7} ms' -f
         $summary.os, $kill.Count, $summary.readToKillMs.median, $summary.readToKillMs.p95, $summary.readToKillMs.max,
         $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $summary.readToBlockMs.max)
+    if ($flushInfo) { Write-Host ('::notice::E2E Security log flush: every {0} ms, running {1}, {2} flushes, {3} failures{4}' -f $flushInfo.intervalMs, $flushInfo.running, $flushInfo.flushes, $flushInfo.failures, $(if ($flushInfo.stopped) { "; stopped: $($flushInfo.stopped)" } else { '' })) }
     if ($stageMedians.Count) { Write-Host ('::notice::E2E stage medians (ms): ' + (($stageMedians.Keys | ForEach-Object { "$_ $($stageMedians[$_])" }) -join ', ')) }
 }
 if ($failures.Count) {

@@ -124,6 +124,8 @@ function Get-STResponseOptions {
         keepRdpFromLan  = [bool](Get-Prop $r 'keepRdpFromLan' $false)
         firewallRules   = @(Get-Prop $r 'firewallRules' @())
         restoreShortcut = [string](Get-Prop $r 'restoreShortcut' '')
+        # ms between forced flushes of the Security log's ETW session (0 = off; see SecurityLogFlusher)
+        securityLogFlushMs = [math]::Max(0, [math]::Min(1000, [int](Get-Prop $r 'securityLogFlushMs' 100)))
     }
 }
 
@@ -149,7 +151,7 @@ function Set-STPumpOptions {
 function Get-STHeartbeatPath { Join-Path (Get-STPaths).Data 'heartbeat.json' }
 
 function New-STHeartbeat {
-    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc)
+    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher)
     $p = [Diagnostics.Process]::GetCurrentProcess()
     [pscustomobject][ordered]@{
         pid = $PID; mode = $Mode
@@ -165,6 +167,8 @@ function New-STHeartbeat {
         received4663 = $Pump.Received4663; received4688 = $Pump.Received4688; procMap = $Pump.Map.Count
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
+        securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
+                                                                          failures = $Flusher.Failures; stopped = $Flusher.StoppedReason } } else { $null })
     }
 }
 

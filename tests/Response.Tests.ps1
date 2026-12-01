@@ -529,3 +529,36 @@ Describe 'Firewall lockdown through COM (elevated, SPYCUT_E2E=1 only)' {
         } finally { $fw.Rules.Remove($name) }
     }
 }
+
+Describe 'Security log flush (event delivery delay)' {
+    It 'defaults to 100 ms and clamps the option' {
+        (Get-STResponseOptions ([pscustomobject]@{ response = [pscustomobject]@{} })).securityLogFlushMs | Should Be 100
+        (Get-STResponseOptions ([pscustomobject]@{ response = [pscustomobject]@{ securityLogFlushMs = 0 } })).securityLogFlushMs | Should Be 0
+        (Get-STResponseOptions ([pscustomobject]@{ response = [pscustomobject]@{ securityLogFlushMs = 99999 } })).securityLogFlushMs | Should Be 1000
+        (Get-STResponseOptions $null).securityLogFlushMs | Should Be 100
+    }
+    It 'reports an error code, not an exception, for a session that does not exist' {
+        $rc = [SpyCut.Core.SecurityLogFlusher]::FlushOnce('SpyCut-no-such-session-' + [guid]::NewGuid().ToString('N'))
+        $rc | Should Not Be 0
+    }
+    It 'stops by itself and says why when the flush is refused' {
+        $f = New-Object SpyCut.Core.SecurityLogFlusher
+        $f.SessionName = 'SpyCut-no-such-session-' + [guid]::NewGuid().ToString('N')
+        $f.IntervalMs = 20
+        try {
+            $f.Start()
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($f.Running -and $sw.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 20 }
+            $f.Running | Should Be $false
+            $f.StoppedReason | Should Match 'failed with error'
+            $f.Flushes | Should Be 0
+        } finally { $f.Dispose() }
+    }
+    It 'does nothing when switched off' {
+        $f = New-Object SpyCut.Core.SecurityLogFlusher
+        $f.IntervalMs = 0
+        $f.Start()
+        $f.Running | Should Be $false
+        $f.Dispose()
+    }
+}
