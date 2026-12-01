@@ -1,0 +1,160 @@
+# Design decisions
+
+Each entry records a choice the brief left open (or a deviation from it), with the reason.
+Measurements are reported without machine-specific details.
+
+## D1 — Own `WinVerifyTrust` P/Invoke instead of `Get-AuthenticodeSignature`
+
+`Get-AuthenticodeSignature` lets the certificate chain engine fetch missing intermediates or
+revocation data from the internet. That conflicts with "no outbound network calls".
+`src/Core/Signature.cs` calls `WinVerifyTrust` with `WTD_REVOKE_NONE`,
+`WTD_REVOCATION_CHECK_NONE` and `WTD_CACHE_ONLY_URL_RETRIEVAL`. Files without an embedded
+signature are looked up in the system catalogs (`CryptCATAdminAcquireContext2`,
+`CryptCATAdminCalcHashFromFileHandle2`, `CryptCATAdminEnumCatalogFromHash`, SHA-256 then
+SHA-1). The result matched `Get-AuthenticodeSignature` on embedded-signed,
+catalog-signed, unsigned and tampered test files. It took 12–30 ms per Windows system
+binary.
+
+Signature checks still never run on the hot path. They run at discovery and rediscovery, go
+into a cache keyed by `(path, LastWriteTimeUtc, Length)`, and are re-checked only when the key
+changes.
+
+Trade-off: without revocation checks, a revoked but otherwise valid certificate still passes.
+That is acceptable for a tripwire: the alternative is network access during verification.
+
+## D2 — Trust model for legitimate executables
+
+| Signature | Signer | Folder | Result |
+|---|---|---|---|
+| valid | in the app's `signers` list | any | trusted (`signature`) |
+| valid | not in the list | any | **not** trusted (`unexpected-signer`), warned at install |
+| none | — | admin-only (Program Files, WindowsApps) | trusted by path (`path`) |
+| none / invalid | — | user-writable | **not** trusted |
+
+"User-writable" is decided from the ACLs of the file and its parent folder: any allow ACE
+with write, delete, change-permissions or take-ownership rights for a principal other than
+SYSTEM, Administrators, TrustedInstaller, LocalService or NetworkService counts. A
+non-privileged owner also counts. Deny ACEs are ignored, which errs on the safe side.
+
+If none of an app's executables can be trusted, the app is marked `unverifiable` and is
+not armed. Arming it would make the app's own reads raise alerts. An unknown signer is
+never auto-accepted. Discovery flags it, and the fix is to add the signer to the catalog.
+On the test machine this caught Steam's real signer CN, `Valve`, which the catalog lacked.
+
+## D3 — SACL shape (milestone 2 applies it, discovery computes it)
+
+* An `inPlace` file gets an audit ACE on the file itself.
+* A `replaced` file gets an ACE on its parent folder with flags
+  `ObjectInherit | NoPropagateInherit | InheritOnly`: direct child files only, never the
+  folder itself. The watcher then filters by file name.
+* A `dir` with `inherit: files` gets the same flags as a `replaced` file's parent folder.
+* A `dir` with `inherit: all` gets `ObjectInherit | InheritOnly` and no `ContainerInherit`.
+  Files at every depth get the ACE as an effective ACE. Subfolders receive it only as
+  inherit-only, so they never produce events themselves.
+
+`ReadData` and `ListDirectory` are the same bit (`0x1`). Because no folder carries an
+effective ACE, browsing a folder in Explorer never produces an event; only reading a file's
+contents does.
+
+## D4 — Install folder layout and ACL
+
+```
+%ProgramData%\StealerTrap\
+  app\     code copied from the checkout + app\bin\StealerTrap.Core.dll
+  data\    config.json, state.json, sigcache.json
+  logs\    stealertrap.log (rotated at 5 MB)
+  reports\ alert reports (milestone 3)
+```
+
+Only SYSTEM and Administrators have any access, including read: inheritance is removed,
+foreign explicit ACEs are deleted, and the owner is set to Administrators. Denying read to
+normal users keeps user-level malware from reading the whitelist, the monitored-file list
+or the restore shortcut name (milestone 4). Install refuses to continue if the folder or a
+parent is a reparse point, so a pre-created junction cannot redirect SYSTEM's writes.
+
+## D5 — Runtime data can never be written into the repository
+
+Every runtime write goes through `Assert-STRuntimePath`. It throws unless the target is
+inside `data\`, `logs\`, `reports\` or `quarantine\` of the install root. It also throws
+when the target is under the folder the code was loaded from, such as a git checkout.
+`install.ps1 -DryRun` writes nothing at all.
+
+## D6 — Per-user folders come from the user's hive
+
+* `User Shell Folders` and the user's `Environment` key are read with
+  `DoNotExpandEnvironmentNames`. They are expanded with that user's own variables, never
+  with the caller's `%USERPROFILE%` or `%APPDATA%`. If a variable stays unresolved, the
+  profile default is used instead.
+* Logged-off users' hives are loaded temporarily (`reg.exe load` under a random key name)
+  when elevated, then unloaded.
+* Profiles come from `ProfileList`: `S-1-5-21-*` (local and domain) and `S-1-12-1-*`
+  (Entra ID). Temporary and `.bak` profiles are skipped.
+
+## D7 — Untrusted inputs during discovery
+
+`profiles.ini`, registry values and folder contents are all user-controlled, and discovery
+runs as an administrator or SYSTEM. So:
+
+* `profiles.ini` relative paths containing `..` are ignored. Absolute profile paths are
+  accepted only inside the user's own profile folder.
+* Reparse points are never followed. A root or target behind one is skipped with a
+  warning.
+* Nothing from discovery is ever passed to `Invoke-Expression` or into a command string.
+
+## D8 — Bounded search for portable apps
+
+One breadth-first pass per user and one for machine folders check all search markers at
+once. Depth limits:
+
+| Search root | Depth |
+|---|---|
+| Desktop, Downloads, Documents | 3 |
+| AppData, LocalAppData, profile folder | 2 |
+| Program Files | 2 |
+| System drive root | 1 |
+
+The pass shares one deadline (20 s by default) and skips `Windows`, `WindowsApps`,
+`node_modules`, `.git` and similar folders. Apps with fixed roots are processed first, so
+the installed Telegram's folder is not re-claimed as a "portable" one. On the test machine
+the search added about 5 s.
+
+## D9 — C# core compiled once, in a child process
+
+`install.ps1` compiles `src\Core\*.cs` with `Add-Type -OutputAssembly` in a separate
+`powershell.exe`, so the installer's own session never holds the types in memory. It
+records the DLL's SHA-256 in `config.json`. Loading checks the hash and refuses a mismatch
+(tested). If the DLL cannot be loaded, the installer falls back to in-memory compilation
+and records the reason. This is a guess at what Smart App Control would do. **Not tested
+yet with Smart App Control on: open item for milestone 5.**
+
+## D10 — Default mode is `Test` until v1.0
+
+Response actions (kill, lockdown) arrive in milestone 3. Until v1.0 is stabilized, a plain
+`install.ps1` installs in report-only mode. `-Mode Armed` is explicit.
+
+## D11 — No `.txt` restore token
+
+Restoring the network through a SACL-watched `.txt` file on the Desktop was rejected:
+stealer file-grabbers read `.txt` files from the Desktop, so the malware itself could
+restore the network. Restore will be an elevated shortcut instead (UAC on the secure
+desktop), in milestone 4.
+
+## D12 — Tests use Pester 3.4 syntax
+
+Windows ships Pester 3.4.0. The tests use the legacy `Should Be` syntax, so they run with
+the inbox version and with Pester 4.10 in CI without installing anything locally.
+
+## Open items
+
+* **License.** The repository was created with AGPL-3.0. The brief asked for MIT. The
+  repository owner decides; nothing was changed.
+* **Edge "import browser data from Chrome on each launch".** Where this setting lives on
+  current builds is not verified yet. Detecting it moves to milestone 3, together with the
+  low-severity "signed browser reads another browser's store" path.
+* **`verified: false` catalog entries.** Paths, save modes and signers for those apps still
+  need checking on real installs. On the development machine, Chrome, Edge, Brave, Opera,
+  Telegram, WhatsApp, Discord and Steam were found. Their executables verified with the
+  catalog's signers, after the Steam fix in D2.
+* **WhatsApp.** It rotates numbered `nondb_settings*.dat` files, so its items are
+  `replaced` (folder SACL + name filter). Which file actually holds the session key on
+  current builds is still to be confirmed.

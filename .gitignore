@@ -1,0 +1,31 @@
+# runtime / machine-specific output
+config.json
+config.*.json
+!config.example.json
+state.json
+*.log
+reports/
+logs/
+discovery*/
+scan*/
+whitelist.generated*
+sigcache*
+*.evtx
+*.etl
+*.dmp
+quarantine/
+# test & sim artefacts
+tests/output/
+tests/sim/out/
+TestResults/
+# OS / editor / AI-tool junk
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini
+.claude/
+.cursor/
+.aider*
+*.local.md
+.env

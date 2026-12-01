@@ -1,0 +1,31 @@
+name: privacy-and-tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Leak guard (generic patterns)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-privacy.ps1 -All -NoMachineValues
+
+  tests:
+    runs-on: windows-latest
+    needs: privacy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pester (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          # Tests use Pester 3/4 syntax, which matches the Pester 3.4 that ships with Windows.
+          Install-Module Pester -RequiredVersion 4.10.1 -Force -SkipPublisherCheck -Scope CurrentUser
+          Import-Module Pester -RequiredVersion 4.10.1
+          $r = Invoke-Pester -Path tests -PassThru
+          if ($r.FailedCount -gt 0) { exit 1 }

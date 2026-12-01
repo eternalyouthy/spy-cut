@@ -1,0 +1,136 @@
+# Pester 3.4+ (the version that ships with Windows) - legacy "Should Be" syntax on purpose.
+$repo = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $repo 'src\Common.psm1') -Force -DisableNameChecking
+
+Describe 'Expand-STUserPath' {
+    $vars = @{ USERPROFILE = 'X:\Profiles\alice'; OneDrive = 'X:\Profiles\alice\OneDrive' }
+
+    It 'uses the target user''s profile, never the caller''s' {
+        Expand-STUserPath -Value '%USERPROFILE%\Desktop' -UserVars $vars | Should Be 'X:\Profiles\alice\Desktop'
+    }
+    It 'expands user environment variables such as %OneDrive%' {
+        Expand-STUserPath -Value '%OneDrive%\Desktop' -UserVars $vars | Should Be 'X:\Profiles\alice\OneDrive\Desktop'
+    }
+    It 'expands machine variables' {
+        $exp = [Environment]::GetEnvironmentVariable('SystemRoot', 'Machine'); if (-not $exp) { $exp = $env:SystemRoot }
+        Expand-STUserPath -Value '%SystemRoot%\x' -UserVars @{} | Should Be "$exp\x"
+    }
+    It 'returns null when a variable cannot be resolved' {
+        Expand-STUserPath -Value '%NOPE_NOT_SET%\Desktop' -UserVars $vars | Should BeNullOrEmpty
+    }
+    It 'does not leak the caller''s APPDATA' {
+        Expand-STUserPath -Value '%APPDATA%\x' -UserVars @{ USERPROFILE = 'X:\Profiles\alice' } | Should BeNullOrEmpty
+    }
+}
+
+Describe 'Resolve-STShellFolder (Desktop resolution)' {
+    $vars = @{ USERPROFILE = 'X:\Profiles\alice'; OneDrive = 'X:\Profiles\alice\OneDrive' }
+    $default = 'X:\Profiles\alice\Desktop'
+
+    It 'follows OneDrive redirection stored as an absolute path' {
+        Resolve-STShellFolder -Raw 'X:\Profiles\alice\OneDrive\Desktop' -Default $default -UserVars $vars | Should Be 'X:\Profiles\alice\OneDrive\Desktop'
+    }
+    It 'follows redirection stored with a user variable' {
+        Resolve-STShellFolder -Raw '%OneDrive%\Desktop' -Default $default -UserVars $vars | Should Be 'X:\Profiles\alice\OneDrive\Desktop'
+    }
+    It 'accepts GPO redirection to a UNC path' {
+        Resolve-STShellFolder -Raw '\\server\share\alice\Desktop' -Default $default -UserVars $vars | Should Be '\\server\share\alice\Desktop'
+    }
+    It 'falls back to the default when the value is missing' {
+        Resolve-STShellFolder -Raw $null -Default $default -UserVars $vars | Should Be $default
+    }
+    It 'falls back to the default for relative or unresolvable values' {
+        Resolve-STShellFolder -Raw 'Desktop' -Default $default -UserVars $vars | Should Be $default
+        Resolve-STShellFolder -Raw '%UNKNOWN%\Desktop' -Default $default -UserVars $vars | Should Be $default
+    }
+}
+
+Describe 'Runtime write guard' {
+    $root = Join-Path $TestDrive 'pd\StealerTrap'
+    Set-STInstallRootOverride $root
+    $p = Get-STPaths
+
+    It 'allows the data, logs and reports folders' {
+        { Assert-STRuntimePath (Join-Path $p.Data 'config.json') } | Should Not Throw
+        { Assert-STRuntimePath (Join-Path $p.Logs 'x.log') } | Should Not Throw
+        { Assert-STRuntimePath (Join-Path $p.Reports 'r.txt') } | Should Not Throw
+    }
+    It 'refuses the code folder (e.g. a git checkout)' {
+        { Assert-STRuntimePath (Join-Path $repo 'src\config.json') } | Should Throw
+        { Assert-STRuntimePath (Join-Path $repo 'config.json') } | Should Throw
+    }
+    It 'refuses other folders, including look-alike prefixes' {
+        { Assert-STRuntimePath (Join-Path $TestDrive 'elsewhere\config.json') } | Should Throw
+        { Assert-STRuntimePath ($p.Data + '-evil\config.json') } | Should Throw
+        { Assert-STRuntimePath (Join-Path $p.App 'config.json') } | Should Throw
+    }
+    It 'refuses path traversal out of the data folder' {
+        { Assert-STRuntimePath (Join-Path $p.Data '..\app\x.json') } | Should Throw
+    }
+    It 'round-trips JSON atomically' {
+        $f = Join-Path $p.Data 'state.json'
+        Save-STJson -InputObject @{ a = 1; b = @('x', 'y') } -Path $f
+        Save-STJson -InputObject @{ a = 2; b = @('z') } -Path $f
+        $j = Read-STJson $f
+        $j.a | Should Be 2
+        @($j.b).Count | Should Be 1
+        Test-Path "$f.tmp" | Should Be $false
+    }
+    Set-STInstallRootOverride $null
+}
+
+Describe 'Test-STPathUnder' {
+    It 'is not fooled by a shared string prefix' {
+        Test-STPathUnder 'X:\a\bc' 'X:\a\b' | Should Be $false
+        Test-STPathUnder 'X:\a\b\c' 'X:\a\b' | Should Be $true
+        Test-STPathUnder 'x:\A\B' 'X:\a\b' | Should Be $true
+    }
+}
+
+Describe 'File-system safety helpers' {
+    $dir = Join-Path $TestDrive 'real'
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $file = Join-Path $dir 'f.exe'
+    Set-Content -LiteralPath $file -Value 'x'
+
+    It 'reports a file in a user-created folder as user-writable' {
+        Test-STUserWritable -Path $file | Should Be $true
+    }
+    It 'reports a system binary as not user-writable' {
+        $cmd = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'
+        Test-STUserWritable -Path $cmd | Should Be $false
+    }
+    It 'detects a junction anywhere in the chain' {
+        $j = Join-Path $TestDrive 'junction'
+        $null = & cmd.exe /c mklink /J "$j" "$dir"
+        Test-STReparseChain -Path (Join-Path $j 'f.exe') | Should Be $true
+        Test-STReparseChain -Path $file | Should Be $false
+        [IO.Directory]::Delete($j, $false)
+    }
+}
+
+Describe 'Core signature verifier' {
+    Import-STCore
+    It 'validates a catalog-signed Windows binary offline' {
+        $r = [StealerTrap.Core.Authenticode]::Verify((Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'))
+        [string]$r.Status | Should Be 'Valid'
+        $r.SignerName | Should Be 'Microsoft Windows'
+    }
+    It 'reports an unsigned file as NotSigned' {
+        $f = Join-Path $TestDrive 'unsigned.exe'
+        [IO.File]::WriteAllBytes($f, [byte[]](0x4D, 0x5A) + (New-Object byte[] 64))
+        [string]([StealerTrap.Core.Authenticode]::Verify($f)).Status | Should Be 'NotSigned'
+    }
+    It 'reports a missing file as Error' {
+        [string]([StealerTrap.Core.Authenticode]::Verify((Join-Path $TestDrive 'missing.exe'))).Status | Should Be 'Error'
+    }
+    It 'reports a tampered signed file as Invalid' {
+        $embedded = Get-ChildItem (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe')
+        $b = [IO.File]::ReadAllBytes($embedded.FullName)
+        $b[4096] = $b[4096] -bxor 0xFF
+        $f = Join-Path $TestDrive 'tampered.exe'
+        [IO.File]::WriteAllBytes($f, $b)
+        $r = [StealerTrap.Core.Authenticode]::Verify($f)
+        [string]$r.Status | Should Not Be 'Valid'
+    }
+}

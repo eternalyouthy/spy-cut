@@ -1,0 +1,87 @@
+{
+  "_comment": "Illustrative shape of %ProgramData%\\StealerTrap\\data\\config.json (fabricated placeholder values). The real file is generated on the target machine and never belongs in the repository.",
+  "schemaVersion": 1,
+  "product": "StealerTrap",
+  "version": "0.1.0",
+  "mode": "Test",
+  "updatedUtc": "2026-01-01T12:00:00.0000000Z",
+  "installedUtc": "2026-01-01T12:00:00.0000000Z",
+  "core": {
+    "dll": "C:\\ProgramData\\StealerTrap\\app\\bin\\StealerTrap.Core.dll",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "loadMode": "dll",
+    "note": null
+  },
+  "whitelist": { "acceptedReaders": [ "veeam" ], "user": [] },
+  "unknownAntivirus": [],
+  "discovery": {
+    "schemaVersion": 1,
+    "generatedUtc": "2026-01-01T12:00:00.0000000Z",
+    "durationMs": 9000,
+    "users": [
+      {
+        "sid": "S-1-5-21-1111111111-2222222222-3333333333-1001",
+        "account": "TESTPC\\alice",
+        "folders": {
+          "UserProfile": "C:\\Users\\alice",
+          "Source": "hive",
+          "AppData": "C:\\Users\\alice\\AppData\\Roaming",
+          "LocalAppData": "C:\\Users\\alice\\AppData\\Local",
+          "Desktop": "C:\\Users\\alice\\OneDrive\\Desktop",
+          "Documents": "C:\\Users\\alice\\OneDrive\\Documents",
+          "Downloads": "C:\\Users\\alice\\Downloads"
+        }
+      }
+    ],
+    "apps": [
+      {
+        "id": "chrome",
+        "name": "Google Chrome",
+        "category": "browser-chromium",
+        "scope": "user",
+        "user": "S-1-5-21-1111111111-2222222222-3333333333-1001",
+        "account": "TESTPC\\alice",
+        "status": "ready",
+        "reason": null,
+        "roots": [ "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data" ],
+        "profiles": [ "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default" ],
+        "items": [
+          { "item": "Local State", "path": "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Local State", "type": "file", "save": "replaced", "inherit": null, "exists": true },
+          { "item": "Login Data", "path": "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data", "type": "file", "save": "inPlace", "inherit": null, "exists": true }
+        ],
+        "targets": [
+          { "path": "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data", "kind": "dir", "inherit": "files", "match": [ "Local State" ], "items": [ "Local State" ] },
+          { "path": "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data", "kind": "file", "inherit": "none", "match": null, "items": [ "Login Data" ] }
+        ],
+        "executables": {
+          "patterns": [ "C:\\Program Files\\Google\\Chrome\\Application\\*.exe", "C:\\Program Files\\Google\\Chrome\\Application\\*\\*.exe" ],
+          "found": [
+            { "path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "status": "Valid", "signer": "Google LLC", "trust": "signature", "userWritable": false }
+          ]
+        },
+        "signers": [ "Google LLC" ],
+        "browserImages": [ "chrome.exe" ],
+        "verified": true,
+        "warnings": []
+      },
+      {
+        "id": "brave", "name": "Brave", "category": "browser-chromium", "scope": "user",
+        "user": "S-1-5-21-1111111111-2222222222-3333333333-1001", "account": "TESTPC\\alice",
+        "status": "not_installed",
+        "reason": "no data folder with a marker file at: C:\\Users\\alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data",
+        "roots": [], "profiles": [], "items": [], "targets": [],
+        "executables": { "patterns": [], "found": [] },
+        "signers": [ "Brave Software, Inc." ], "browserImages": [ "brave.exe" ], "verified": true, "warnings": []
+      }
+    ],
+    "readers": [
+      {
+        "id": "defender", "name": "Microsoft Defender", "kind": "system", "source": "system", "accepted": true,
+        "signers": [ "Microsoft Windows Publisher", "Microsoft Windows", "Microsoft Corporation" ],
+        "patterns": [ "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\*\\MsMpEng.exe" ],
+        "found": [ { "path": "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.0.0-0\\MsMpEng.exe", "status": "Valid", "signer": "Microsoft Windows Publisher", "trust": "signature", "userWritable": false } ]
+      }
+    ],
+    "warnings": []
+  }
+}

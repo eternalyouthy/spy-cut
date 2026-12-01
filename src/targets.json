@@ -1,0 +1,465 @@
+{
+  "schemaVersion": 2,
+  "_comment": [
+    "Data-driven catalog: adding an app needs no code change. See docs/TARGETS.md for the full schema.",
+    "Path tokens, expanded per user at discovery time: {UserProfile} {AppData} {LocalAppData} {Desktop} {Documents} {Downloads}",
+    "{ProgramFiles} {ProgramFilesX86} {ProgramData} {SystemRoot}; {Root} = the discovered app root (portable apps, Steam).",
+    "Wildcards (* ?) are allowed in any path segment. 'regex' further filters the leaf name of a wildcard item.",
+    "File items: save = inPlace (file is modified in place, a per-file SACL survives) or replaced (the app writes a temp",
+    "file and renames it over the original, so the SACL goes on the parent folder, 'this folder's files only', and the",
+    "watcher filters by name). Dir items: inherit = files (direct child files only) or all (files in the whole subtree).",
+    "Folder SACLs are always inherit-only: listing a folder never produces an event, only reading file contents does.",
+    "'verified': false marks entries whose paths, save modes or signer names are not yet confirmed on a real install."
+  ],
+  "walletExtensions": [
+    { "id": "nkbihfbeogaeaoehlefnkodbefgpgknn", "name": "MetaMask" },
+    { "id": "ejbalbakoplchlghecdalmeeeajnimhm", "name": "MetaMask (Edge)" },
+    { "id": "bfnaelmomeimhlpmgjnjophhpkkoljpa", "name": "Phantom" },
+    { "id": "egjidjbpglichdcondbcbdnbeeppgdph", "name": "Trust Wallet" },
+    { "id": "hnfanknocfeofbddgcijnmhnfnkdnaad", "name": "Coinbase Wallet" },
+    { "id": "fhbohimaelbohpjbbldcngcnapndodjp", "name": "Binance Wallet" },
+    { "id": "ibnejdfjmmkpcnlpebklmnkoeoihofec", "name": "TronLink" },
+    { "id": "aholpfdialjgjfhomihkjbmgjidlcdno", "name": "Exodus Web3" },
+    { "id": "dmkamcknogkgcdfhhbddcghachkejeap", "name": "Keplr" },
+    { "id": "acmacodkjbdgmoleebolmdjonilkdbch", "name": "Rabby" }
+  ],
+  "itemSets": {
+    "chromiumRoot": [
+      { "path": "Local State", "type": "file", "save": "replaced" }
+    ],
+    "chromium": [
+      { "path": "Login Data", "type": "file", "save": "inPlace" },
+      { "path": "Login Data For Account", "type": "file", "save": "inPlace" },
+      { "path": "Network\\Cookies", "type": "file", "save": "inPlace" },
+      { "path": "Cookies", "type": "file", "save": "inPlace" },
+      { "path": "Web Data", "type": "file", "save": "inPlace" },
+      { "path": "Local Extension Settings\\{Wallet}", "type": "dir", "inherit": "all" }
+    ],
+    "gecko": [
+      { "path": "logins.json", "type": "file", "save": "replaced" },
+      { "path": "logins-backup.json", "type": "file", "save": "replaced" },
+      { "path": "key4.db", "type": "file", "save": "inPlace" },
+      { "path": "cookies.sqlite", "type": "file", "save": "inPlace" },
+      { "path": "cert9.db", "type": "file", "save": "inPlace" }
+    ],
+    "electron": [
+      { "path": "Local State", "type": "file", "save": "replaced" },
+      { "path": "Local Storage\\leveldb", "type": "dir", "inherit": "all" }
+    ],
+    "telegram": [
+      { "path": "tdata", "type": "dir", "inherit": "files" },
+      { "path": "tdata\\*", "type": "dir", "inherit": "all", "regex": "^[0-9A-F]{16}$" }
+    ]
+  },
+  "apps": [
+    {
+      "id": "chrome", "name": "Google Chrome", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{LocalAppData}\\Google\\Chrome\\User Data" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ "Default", "Profile *" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "appPaths": [ "chrome.exe" ],
+      "executables": [
+        "{ProgramFiles}\\Google\\Chrome\\Application\\*.exe",
+        "{ProgramFiles}\\Google\\Chrome\\Application\\*\\*.exe",
+        "{ProgramFilesX86}\\Google\\Chrome\\Application\\*.exe",
+        "{ProgramFilesX86}\\Google\\Chrome\\Application\\*\\*.exe",
+        "{LocalAppData}\\Google\\Chrome\\Application\\*.exe",
+        "{LocalAppData}\\Google\\Chrome\\Application\\*\\*.exe",
+        "{ProgramFilesX86}\\Google\\GoogleUpdater\\*\\updater.exe",
+        "{ProgramFiles}\\Google\\GoogleUpdater\\*\\updater.exe",
+        "{LocalAppData}\\Google\\GoogleUpdater\\*\\updater.exe"
+      ],
+      "signers": [ "Google LLC" ],
+      "browserImages": [ "chrome.exe" ]
+    },
+    {
+      "id": "edge", "name": "Microsoft Edge", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{LocalAppData}\\Microsoft\\Edge\\User Data" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ "Default", "Profile *" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "appPaths": [ "msedge.exe" ],
+      "executables": [
+        "{ProgramFilesX86}\\Microsoft\\Edge\\Application\\*.exe",
+        "{ProgramFilesX86}\\Microsoft\\Edge\\Application\\*\\*.exe",
+        "{ProgramFiles}\\Microsoft\\Edge\\Application\\*.exe",
+        "{ProgramFiles}\\Microsoft\\Edge\\Application\\*\\*.exe",
+        "{ProgramFilesX86}\\Microsoft\\EdgeUpdate\\*.exe",
+        "{ProgramFilesX86}\\Microsoft\\EdgeUpdate\\*\\*.exe",
+        "{ProgramFilesX86}\\Microsoft\\EdgeCore\\*\\*.exe",
+        "{ProgramFilesX86}\\Microsoft\\EdgeWebView\\Application\\*\\*.exe"
+      ],
+      "signers": [ "Microsoft Corporation" ],
+      "browserImages": [ "msedge.exe" ]
+    },
+    {
+      "id": "brave", "name": "Brave", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{LocalAppData}\\BraveSoftware\\Brave-Browser\\User Data" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ "Default", "Profile *" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "appPaths": [ "brave.exe" ],
+      "executables": [
+        "{ProgramFiles}\\BraveSoftware\\Brave-Browser\\Application\\*.exe",
+        "{ProgramFiles}\\BraveSoftware\\Brave-Browser\\Application\\*\\*.exe",
+        "{LocalAppData}\\BraveSoftware\\Brave-Browser\\Application\\*.exe",
+        "{LocalAppData}\\BraveSoftware\\Brave-Browser\\Application\\*\\*.exe",
+        "{ProgramFilesX86}\\BraveSoftware\\Update\\*.exe",
+        "{ProgramFilesX86}\\BraveSoftware\\Update\\*\\*.exe"
+      ],
+      "signers": [ "Brave Software, Inc." ],
+      "browserImages": [ "brave.exe" ]
+    },
+    {
+      "id": "opera", "name": "Opera", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{AppData}\\Opera Software\\Opera Stable" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ ".", "Default", "_side_profiles\\*" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "uninstall": "^Opera Stable",
+      "executables": [
+        "{LocalAppData}\\Programs\\Opera\\*.exe",
+        "{LocalAppData}\\Programs\\Opera\\*\\*.exe",
+        "{ProgramFiles}\\Opera\\*.exe",
+        "{ProgramFiles}\\Opera\\*\\*.exe"
+      ],
+      "signers": [ "Opera Norway AS" ],
+      "browserImages": [ "opera.exe" ]
+    },
+    {
+      "id": "operagx", "name": "Opera GX", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{AppData}\\Opera Software\\Opera GX Stable" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ ".", "Default", "_side_profiles\\*" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "uninstall": "^Opera GX",
+      "executables": [
+        "{LocalAppData}\\Programs\\Opera GX\\*.exe",
+        "{LocalAppData}\\Programs\\Opera GX\\*\\*.exe"
+      ],
+      "signers": [ "Opera Norway AS" ],
+      "browserImages": [ "opera.exe" ], "verified": false
+    },
+    {
+      "id": "vivaldi", "name": "Vivaldi", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{LocalAppData}\\Vivaldi\\User Data" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ "Default", "Profile *" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "appPaths": [ "vivaldi.exe" ],
+      "executables": [
+        "{LocalAppData}\\Vivaldi\\Application\\*.exe",
+        "{LocalAppData}\\Vivaldi\\Application\\*\\*.exe",
+        "{ProgramFiles}\\Vivaldi\\Application\\*.exe",
+        "{ProgramFiles}\\Vivaldi\\Application\\*\\*.exe"
+      ],
+      "signers": [ "Vivaldi Technologies AS" ],
+      "browserImages": [ "vivaldi.exe" ], "verified": false
+    },
+    {
+      "id": "yandex", "name": "Yandex Browser", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{LocalAppData}\\Yandex\\YandexBrowser\\User Data" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ "Default", "Profile *" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "extraProfileItems": [
+        { "path": "Ya Passman Data", "type": "file", "save": "inPlace" },
+        { "path": "Ya Credit Cards", "type": "file", "save": "inPlace" }
+      ],
+      "executables": [
+        "{LocalAppData}\\Yandex\\YandexBrowser\\Application\\*.exe",
+        "{LocalAppData}\\Yandex\\YandexBrowser\\Application\\*\\*.exe"
+      ],
+      "signers": [ "YANDEX LLC", "Yandex LLC" ],
+      "browserImages": [ "browser.exe" ], "verified": false
+    },
+    {
+      "id": "chromium", "name": "Chromium", "category": "browser-chromium", "scope": "user", "layout": "chromium",
+      "roots": [ "{LocalAppData}\\Chromium\\User Data" ],
+      "rootMarkers": [ "Local State" ],
+      "profileDirs": [ "Default", "Profile *" ], "profileMarker": "Preferences",
+      "rootItems": "@chromiumRoot", "profileItems": "@chromium",
+      "executables": [
+        "{LocalAppData}\\Chromium\\Application\\*.exe",
+        "{LocalAppData}\\Chromium\\Application\\*\\*.exe",
+        "{ProgramFiles}\\Chromium\\Application\\*.exe",
+        "{ProgramFiles}\\Chromium\\Application\\*\\*.exe"
+      ],
+      "signers": [],
+      "browserImages": [ "chrome.exe" ], "verified": false
+    },
+    {
+      "id": "firefox", "name": "Mozilla Firefox", "category": "browser-gecko", "scope": "user", "layout": "gecko",
+      "roots": [ "{AppData}\\Mozilla\\Firefox" ],
+      "rootMarkers": [ "profiles.ini" ],
+      "profileItems": "@gecko",
+      "appPaths": [ "firefox.exe" ],
+      "executables": [
+        "{ProgramFiles}\\Mozilla Firefox\\*.exe",
+        "{ProgramFilesX86}\\Mozilla Firefox\\*.exe",
+        "{LocalAppData}\\Mozilla Firefox\\*.exe",
+        "{ProgramFilesX86}\\Mozilla Maintenance Service\\*.exe",
+        "{ProgramFiles}\\Mozilla Maintenance Service\\*.exe"
+      ],
+      "signers": [ "Mozilla Corporation" ],
+      "browserImages": [ "firefox.exe" ]
+    },
+    {
+      "id": "librewolf", "name": "LibreWolf", "category": "browser-gecko", "scope": "user", "layout": "gecko",
+      "roots": [ "{AppData}\\librewolf" ],
+      "rootMarkers": [ "profiles.ini" ],
+      "profileItems": "@gecko",
+      "executables": [ "{ProgramFiles}\\LibreWolf\\*.exe" ],
+      "signers": [],
+      "browserImages": [ "librewolf.exe" ], "verified": false
+    },
+    {
+      "id": "waterfox", "name": "Waterfox", "category": "browser-gecko", "scope": "user", "layout": "gecko",
+      "roots": [ "{AppData}\\Waterfox" ],
+      "rootMarkers": [ "profiles.ini" ],
+      "profileItems": "@gecko",
+      "executables": [ "{ProgramFiles}\\Waterfox\\*.exe" ],
+      "signers": [ "WaterfoxLimited", "Waterfox Limited" ],
+      "browserImages": [ "waterfox.exe" ], "verified": false
+    },
+    {
+      "id": "telegram", "name": "Telegram Desktop", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\Telegram Desktop" ],
+      "rootMarkers": [ "tdata\\key_datas" ],
+      "rootItems": "@telegram",
+      "uninstall": "^Telegram Desktop",
+      "executables": [ "{AppData}\\Telegram Desktop\\Telegram.exe", "{AppData}\\Telegram Desktop\\Updater.exe" ],
+      "signers": [ "Telegram FZ-LLC", "Telegram Messenger LLP", "Telegram Messenger Inc" ]
+    },
+    {
+      "id": "telegram-store", "name": "Telegram Desktop (Microsoft Store)", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{LocalAppData}\\Packages\\TelegramMessengerLLP.TelegramDesktop_*\\LocalCache\\Roaming\\Telegram Desktop UWP" ],
+      "rootMarkers": [ "tdata\\key_datas" ],
+      "rootItems": "@telegram",
+      "package": "TelegramMessengerLLP.TelegramDesktop",
+      "executables": [],
+      "signers": [ "Telegram FZ-LLC", "Telegram Messenger LLP", "Telegram Messenger Inc", "Microsoft Corporation" ], "verified": false
+    },
+    {
+      "id": "telegram-portable", "name": "Telegram Desktop (portable)", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [],
+      "rootMarkers": [ "tdata\\key_datas" ],
+      "search": { "marker": "tdata\\key_datas" },
+      "rootItems": "@telegram",
+      "executables": [ "{Root}\\Telegram.exe", "{Root}\\Updater.exe" ],
+      "signers": [ "Telegram FZ-LLC", "Telegram Messenger LLP", "Telegram Messenger Inc" ]
+    },
+    {
+      "id": "whatsapp", "name": "WhatsApp Desktop (Microsoft Store)", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{LocalAppData}\\Packages\\5319275A.WhatsAppDesktop_*" ],
+      "rootMarkers": [ "LocalState" ],
+      "rootItems": [
+        { "path": "LocalState\\session.db*", "type": "file", "save": "replaced" },
+        { "path": "LocalState\\nondb_settings*.dat", "type": "file", "save": "replaced" }
+      ],
+      "package": "5319275A.WhatsAppDesktop",
+      "executables": [],
+      "signers": [ "WhatsApp LLC", "WhatsApp Inc.", "Microsoft Corporation" ], "verified": false
+    },
+    {
+      "id": "discord", "name": "Discord", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\discord" ],
+      "rootMarkers": [ "Local State" ],
+      "rootItems": "@electron",
+      "executables": [ "{LocalAppData}\\Discord\\*.exe", "{LocalAppData}\\Discord\\app-*\\*.exe" ],
+      "signers": [ "Discord Inc." ]
+    },
+    {
+      "id": "discord-ptb", "name": "Discord PTB", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\discordptb" ],
+      "rootMarkers": [ "Local State" ],
+      "rootItems": "@electron",
+      "executables": [ "{LocalAppData}\\DiscordPTB\\*.exe", "{LocalAppData}\\DiscordPTB\\app-*\\*.exe" ],
+      "signers": [ "Discord Inc." ], "verified": false
+    },
+    {
+      "id": "discord-canary", "name": "Discord Canary", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\discordcanary" ],
+      "rootMarkers": [ "Local State" ],
+      "rootItems": "@electron",
+      "executables": [ "{LocalAppData}\\DiscordCanary\\*.exe", "{LocalAppData}\\DiscordCanary\\app-*\\*.exe" ],
+      "signers": [ "Discord Inc." ], "verified": false
+    },
+    {
+      "id": "signal", "name": "Signal Desktop", "category": "messenger", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\Signal" ],
+      "rootMarkers": [ "config.json" ],
+      "rootItems": [
+        { "path": "config.json", "type": "file", "save": "replaced" },
+        { "path": "sql", "type": "dir", "inherit": "files" }
+      ],
+      "uninstall": "^Signal",
+      "executables": [ "{LocalAppData}\\Programs\\signal-desktop\\*.exe" ],
+      "signers": [ "Signal Messenger, LLC" ], "verified": false
+    },
+    {
+      "id": "exodus", "name": "Exodus", "category": "wallet", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\Exodus" ],
+      "rootMarkers": [ "exodus.wallet" ],
+      "rootItems": [ { "path": "exodus.wallet", "type": "dir", "inherit": "all" } ],
+      "uninstall": "^Exodus",
+      "executables": [ "{LocalAppData}\\exodus\\*.exe", "{LocalAppData}\\exodus\\app-*\\*.exe" ],
+      "signers": [ "Exodus Movement, Inc.", "Exodus Movement Inc" ], "verified": false
+    },
+    {
+      "id": "electrum", "name": "Electrum", "category": "wallet", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\Electrum" ],
+      "rootMarkers": [ "wallets" ],
+      "rootItems": [ { "path": "wallets", "type": "dir", "inherit": "all" } ],
+      "uninstall": "^Electrum",
+      "executables": [ "{ProgramFilesX86}\\Electrum\\*.exe", "{ProgramFiles}\\Electrum\\*.exe" ],
+      "signers": [ "Electrum Technologies GmbH" ], "verified": false
+    },
+    {
+      "id": "electrum-portable", "name": "Electrum (portable)", "category": "wallet", "scope": "user", "layout": "files",
+      "roots": [],
+      "rootMarkers": [ "electrum_data\\wallets" ],
+      "search": { "marker": "electrum_data\\wallets" },
+      "rootItems": [ { "path": "electrum_data\\wallets", "type": "dir", "inherit": "all" } ],
+      "executables": [ "{Root}\\electrum*.exe" ],
+      "signers": [ "Electrum Technologies GmbH" ], "verified": false
+    },
+    {
+      "id": "atomic", "name": "Atomic Wallet", "category": "wallet", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\atomic" ],
+      "rootMarkers": [ "Local Storage\\leveldb" ],
+      "rootItems": [ { "path": "Local Storage\\leveldb", "type": "dir", "inherit": "all" } ],
+      "uninstall": "^Atomic Wallet",
+      "executables": [ "{LocalAppData}\\Programs\\atomic\\*.exe" ],
+      "signers": [ "Atomic Protocol Systems OU" ], "verified": false
+    },
+    {
+      "id": "armory", "name": "Armory", "category": "wallet", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\Armory" ],
+      "rootMarkers": [ "*.wallet" ],
+      "rootItems": [ { "path": "*.wallet", "type": "file", "save": "inPlace" } ],
+      "executables": [ "{ProgramFiles}\\Armory\\*.exe", "{ProgramFilesX86}\\Armory\\*.exe" ],
+      "signers": [], "verified": false
+    },
+    {
+      "id": "bitcoin-core", "name": "Bitcoin Core", "category": "wallet", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\Bitcoin" ],
+      "rootMarkers": [ "wallet.dat", "wallets" ],
+      "rootItems": [
+        { "path": "wallet.dat", "type": "file", "save": "inPlace" },
+        { "path": "wallets", "type": "dir", "inherit": "all" }
+      ],
+      "uninstall": "^Bitcoin Core",
+      "executables": [ "{ProgramFiles}\\Bitcoin\\*.exe", "{ProgramFiles}\\Bitcoin\\daemon\\*.exe" ],
+      "signers": [ "Bitcoin Core Code Signing Association" ], "verified": false
+    },
+    {
+      "id": "steam", "name": "Steam", "category": "gaming", "scope": "machine", "layout": "files",
+      "roots": [ "{ProgramFilesX86}\\Steam", "{ProgramFiles}\\Steam" ],
+      "registryRoots": [
+        { "hive": "HKLM", "key": "SOFTWARE\\WOW6432Node\\Valve\\Steam", "value": "InstallPath" },
+        { "hive": "HKCU", "key": "Software\\Valve\\Steam", "value": "SteamPath" }
+      ],
+      "rootMarkers": [ "steam.exe" ],
+      "rootItems": [
+        { "path": "ssfn*", "type": "file", "save": "inPlace" },
+        { "path": "config\\loginusers.vdf", "type": "file", "save": "replaced" },
+        { "path": "config\\config.vdf", "type": "file", "save": "replaced" }
+      ],
+      "executables": [ "{Root}\\*.exe", "{Root}\\bin\\*.exe", "{Root}\\bin\\cef\\*\\*.exe" ],
+      "signers": [ "Valve", "Valve Corp.", "Valve Corporation" ]
+    },
+    {
+      "id": "filezilla", "name": "FileZilla", "category": "other", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\FileZilla" ],
+      "rootMarkers": [ "filezilla.xml", "sitemanager.xml", "recentservers.xml" ],
+      "rootItems": [
+        { "path": "sitemanager.xml", "type": "file", "save": "replaced" },
+        { "path": "recentservers.xml", "type": "file", "save": "replaced" }
+      ],
+      "uninstall": "^FileZilla",
+      "executables": [ "{ProgramFiles}\\FileZilla FTP Client\\*.exe", "{ProgramFilesX86}\\FileZilla FTP Client\\*.exe" ],
+      "signers": [ "Tim Kosse" ], "verified": false
+    },
+    {
+      "id": "openvpn", "name": "OpenVPN GUI configs", "category": "vpn", "scope": "user", "layout": "files",
+      "roots": [ "{UserProfile}\\OpenVPN" ],
+      "rootMarkers": [ "config" ],
+      "rootItems": [ { "path": "config", "type": "dir", "inherit": "all" } ],
+      "executables": [ "{ProgramFiles}\\OpenVPN\\bin\\*.exe" ],
+      "signers": [ "OpenVPN Inc." ], "verified": false
+    },
+    {
+      "id": "openvpn-connect", "name": "OpenVPN Connect", "category": "vpn", "scope": "user", "layout": "files",
+      "roots": [ "{AppData}\\OpenVPN Connect" ],
+      "rootMarkers": [ "profiles" ],
+      "rootItems": [ { "path": "profiles", "type": "dir", "inherit": "all" } ],
+      "executables": [ "{ProgramFiles}\\OpenVPN Connect\\*.exe" ],
+      "signers": [ "OpenVPN Inc." ], "verified": false
+    },
+    {
+      "id": "openvpn-machine", "name": "OpenVPN machine configs", "category": "vpn", "scope": "machine", "layout": "files",
+      "roots": [ "{ProgramFiles}\\OpenVPN" ],
+      "rootMarkers": [ "config" ],
+      "rootItems": [ { "path": "config", "type": "dir", "inherit": "all" } ],
+      "executables": [ "{ProgramFiles}\\OpenVPN\\bin\\*.exe" ],
+      "signers": [ "OpenVPN Inc." ], "verified": false
+    },
+    {
+      "id": "wireguard", "name": "WireGuard tunnel configs", "category": "vpn", "scope": "machine", "layout": "files",
+      "roots": [ "{ProgramFiles}\\WireGuard\\Data" ],
+      "rootMarkers": [ "Configurations" ],
+      "rootItems": [ { "path": "Configurations", "type": "dir", "inherit": "all" } ],
+      "executables": [ "{ProgramFiles}\\WireGuard\\*.exe" ],
+      "signers": [ "WireGuard LLC" ], "verified": false
+    }
+  ],
+  "systemReaders": [
+    {
+      "id": "defender", "name": "Microsoft Defender",
+      "executables": [
+        "{ProgramData}\\Microsoft\\Windows Defender\\Platform\\*\\MsMpEng.exe",
+        "{ProgramData}\\Microsoft\\Windows Defender\\Platform\\*\\MpDefenderCoreService.exe",
+        "{ProgramData}\\Microsoft\\Windows Defender\\Platform\\*\\NisSrv.exe",
+        "{ProgramFiles}\\Windows Defender\\MsMpEng.exe",
+        "{ProgramFiles}\\Windows Defender\\NisSrv.exe"
+      ],
+      "signers": [ "Microsoft Windows Publisher", "Microsoft Windows", "Microsoft Corporation" ]
+    },
+    {
+      "id": "windows-search", "name": "Windows Search",
+      "executables": [
+        "{SystemRoot}\\System32\\SearchProtocolHost.exe",
+        "{SystemRoot}\\System32\\SearchIndexer.exe",
+        "{SystemRoot}\\System32\\SearchFilterHost.exe"
+      ],
+      "signers": [ "Microsoft Windows" ]
+    },
+    {
+      "id": "onedrive", "name": "Microsoft OneDrive",
+      "executables": [
+        "{LocalAppData}\\Microsoft\\OneDrive\\OneDrive.exe",
+        "{LocalAppData}\\Microsoft\\OneDrive\\*\\*.exe",
+        "{ProgramFiles}\\Microsoft OneDrive\\OneDrive.exe",
+        "{ProgramFiles}\\Microsoft OneDrive\\*\\*.exe"
+      ],
+      "signers": [ "Microsoft Corporation" ]
+    }
+  ],
+  "thirdPartyReaders": [
+    { "id": "eset", "name": "ESET", "kind": "antivirus", "detect": "^ESET ", "executables": [ "{ProgramFiles}\\ESET\\*\\*.exe" ], "signers": [ "ESET, spol. s r.o." ] },
+    { "id": "kaspersky", "name": "Kaspersky", "kind": "antivirus", "detect": "^Kaspersky", "executables": [ "{ProgramFilesX86}\\Kaspersky Lab\\*\\*.exe", "{ProgramFiles}\\Kaspersky Lab\\*\\*.exe" ], "signers": [ "AO Kaspersky Lab", "Kaspersky Lab JSC" ] },
+    { "id": "bitdefender", "name": "Bitdefender", "kind": "antivirus", "detect": "^Bitdefender", "executables": [ "{ProgramFiles}\\Bitdefender\\*\\*.exe" ], "signers": [ "Bitdefender SRL" ] },
+    { "id": "avast", "name": "Avast / AVG", "kind": "antivirus", "detect": "^(Avast|AVG) ", "executables": [ "{ProgramFiles}\\Avast Software\\*\\*.exe", "{ProgramFiles}\\AVG\\*\\*.exe" ], "signers": [ "Avast Software s.r.o.", "AVG Technologies USA, LLC", "Gen Digital Inc." ] },
+    { "id": "norton", "name": "Norton", "kind": "antivirus", "detect": "^Norton", "executables": [ "{ProgramFiles}\\Norton\\*\\*.exe", "{ProgramFiles}\\Norton Security\\*\\*.exe" ], "signers": [ "Gen Digital Inc.", "NortonLifeLock Inc." ] },
+    { "id": "malwarebytes", "name": "Malwarebytes", "kind": "antivirus", "detect": "^Malwarebytes", "executables": [ "{ProgramFiles}\\Malwarebytes\\Anti-Malware\\*.exe" ], "signers": [ "Malwarebytes Inc.", "Malwarebytes Inc", "Malwarebytes Corporation" ] },
+    { "id": "veeam", "name": "Veeam Agent", "kind": "backup", "detect": "^Veeam Agent", "executables": [ "{ProgramFiles}\\Veeam\\Endpoint Backup\\*.exe" ], "signers": [ "Veeam Software Group GmbH" ] },
+    { "id": "acronis", "name": "Acronis", "kind": "backup", "detect": "^Acronis", "executables": [ "{ProgramFiles}\\Acronis\\*\\*.exe", "{ProgramFilesX86}\\Acronis\\*\\*.exe", "{ProgramFilesX86}\\Common Files\\Acronis\\*\\*.exe" ], "signers": [ "Acronis International GmbH" ] },
+    { "id": "macrium", "name": "Macrium Reflect", "kind": "backup", "detect": "^Macrium", "executables": [ "{ProgramFiles}\\Macrium\\Reflect\\*.exe" ], "signers": [ "Paramount Software UK Ltd" ] },
+    { "id": "backblaze", "name": "Backblaze", "kind": "backup", "detect": "^Backblaze", "executables": [ "{ProgramFilesX86}\\Backblaze\\*.exe", "{ProgramFiles}\\Backblaze\\*.exe" ], "signers": [ "Backblaze, Inc.", "Backblaze Inc" ] },
+    { "id": "dropbox", "name": "Dropbox", "kind": "sync", "detect": "^Dropbox", "executables": [ "{ProgramFiles}\\Dropbox\\Client\\*.exe", "{ProgramFilesX86}\\Dropbox\\Client\\*.exe", "{ProgramFiles}\\Dropbox\\Client\\*\\*.exe", "{ProgramFilesX86}\\Dropbox\\Client\\*\\*.exe" ], "signers": [ "Dropbox, Inc", "Dropbox, Inc." ] },
+    { "id": "googledrive", "name": "Google Drive", "kind": "sync", "detect": "^Google Drive", "executables": [ "{ProgramFiles}\\Google\\Drive File Stream\\*\\*.exe" ], "signers": [ "Google LLC" ] },
+    { "id": "icloud", "name": "iCloud", "kind": "sync", "detect": "^iCloud", "executables": [ "{ProgramFilesX86}\\Common Files\\Apple\\Internet Services\\*.exe" ], "signers": [ "Apple Inc." ] }
+  ]
+}

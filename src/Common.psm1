@@ -1,0 +1,466 @@
+#Requires -Version 5.1
+<#
+    StealerTrap - shared helpers: install paths, runtime-write guard, logging, JSON,
+    per-user folder resolution (language independent, works for redirected folders),
+    ACL helpers and loading of the locally compiled C# core.
+
+    Nothing in this module may hardcode a drive letter, a user name or a localized
+    account name. Well-known principals are referenced by SID only.
+#>
+Set-StrictMode -Version 2.0
+
+# ------------------------------------------------------------------ constants
+$script:Product   = 'StealerTrap'
+$script:SourceDir = $PSScriptRoot                                   # ...\src (repo checkout or installed copy)
+$script:SourceRoot = Split-Path -Parent $PSScriptRoot               # repo root or install\app
+$script:LogToFile = $false
+$script:InstallRootOverride = $null
+
+$script:Sid = @{
+    Everyone       = 'S-1-1-0'
+    CreatorOwner   = 'S-1-3-0'
+    System         = 'S-1-5-18'
+    LocalService   = 'S-1-5-19'
+    NetworkService = 'S-1-5-20'
+    Administrators = 'S-1-5-32-544'
+    Users          = 'S-1-5-32-545'
+    AuthUsers      = 'S-1-5-11'
+    TrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+}
+# Principals that are not "a normal user" for the user-writable test.
+$script:PrivilegedSids = @($script:Sid.System, $script:Sid.Administrators, $script:Sid.TrustedInstaller,
+                           $script:Sid.LocalService, $script:Sid.NetworkService)
+
+function Get-STSid { param([Parameter(Mandatory)][string]$Name) $script:Sid[$Name] }
+
+# ------------------------------------------------------------------ install paths
+function Get-STInstallRoot {
+    if ($script:InstallRootOverride) { return $script:InstallRootOverride }
+    $pd = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+    return (Join-Path $pd $script:Product)
+}
+
+function Set-STInstallRootOverride {
+    <# Tests only: redirect the install root to a temporary folder. #>
+    param([string]$Path)
+    $script:InstallRootOverride = $Path
+}
+
+function Get-STPaths {
+    $root = Get-STInstallRoot
+    [pscustomobject]@{
+        Root       = $root
+        App        = Join-Path $root 'app'
+        Data       = Join-Path $root 'data'
+        Logs       = Join-Path $root 'logs'
+        Reports    = Join-Path $root 'reports'
+        Quarantine = Join-Path $root 'quarantine'
+        Config     = Join-Path $root 'data\config.json'
+        State      = Join-Path $root 'data\state.json'
+        SigCache   = Join-Path $root 'data\sigcache.json'
+        CoreDll    = Join-Path $root 'app\bin\StealerTrap.Core.dll'
+    }
+}
+
+function Get-STFullPath([string]$Path) {
+    return [IO.Path]::GetFullPath($Path).TrimEnd('\')
+}
+
+function Test-STPathUnder {
+    <# True if $Path equals $Parent or lies below it (case-insensitive, no string-prefix tricks). #>
+    param([string]$Path, [string]$Parent)
+    $p = (Get-STFullPath $Path) + '\'
+    $q = (Get-STFullPath $Parent) + '\'
+    return $p.StartsWith($q, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-STRuntimePath {
+    <#
+        Every write of runtime data (config, state, caches, logs, reports) goes through this.
+        It refuses anything outside the install root's runtime folders, and anything inside
+        the folder the code itself was loaded from (e.g. a git checkout), so machine-specific
+        data can never end up in the repository.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $paths = Get-STPaths
+    if (Test-STPathUnder $Path $script:SourceRoot) {
+        throw "Refusing to write runtime data under the code folder: $Path"
+    }
+    $ok = $false
+    foreach ($allowed in @($paths.Data, $paths.Logs, $paths.Reports, $paths.Quarantine)) {
+        if (Test-STPathUnder $Path $allowed) { $ok = $true; break }
+    }
+    if (-not $ok) { throw "Refusing to write runtime data outside the install data folders: $Path" }
+}
+
+# ------------------------------------------------------------------ logging
+function Enable-STFileLog { $script:LogToFile = $true }
+
+function Write-STLog {
+    param(
+        [ValidateSet('DEBUG', 'INFO', 'WARN', 'ERROR', 'ALERT')][string]$Level = 'INFO',
+        [Parameter(Mandatory)][string]$Message
+    )
+    $line = '{0:yyyy-MM-ddTHH:mm:ss.fffK} [{1}] {2}' -f (Get-Date), $Level, $Message
+    Write-Verbose $line
+    if (-not $script:LogToFile) { return }
+    try {
+        $log = Join-Path (Get-STPaths).Logs 'stealertrap.log'
+        Assert-STRuntimePath $log
+        $fi = New-Object IO.FileInfo $log
+        if ($fi.Exists -and $fi.Length -gt 5MB) {
+            $old = "$log.1"
+            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
+            Move-Item -LiteralPath $log -Destination $old -Force
+        }
+        [IO.File]::AppendAllText($log, $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
+    } catch { Write-Verbose "log write failed: $_" }
+}
+
+# ------------------------------------------------------------------ JSON
+function Save-STJson {
+    <# Atomic write (temp file + rename) of an object as UTF-8 JSON into the install data folders. #>
+    param([Parameter(Mandatory)]$InputObject, [Parameter(Mandatory)][string]$Path, [int]$Depth = 12)
+    Assert-STRuntimePath $Path
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth
+    $tmp = "$Path.tmp"
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+    else { [IO.File]::Move($tmp, $Path) }
+}
+
+function Read-STJson {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json)
+}
+
+# ------------------------------------------------------------------ privilege
+function Test-STAdmin {
+    $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $p.IsInRole([Security.Principal.SecurityIdentifier]$script:Sid.Administrators)
+}
+
+# ------------------------------------------------------------------ machine folders
+function Get-STMachineFolders {
+    <# Machine-wide folders, from the 64-bit registry view and known-folder APIs (never a literal drive). #>
+    $pf = $null; $pf86 = $null
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        $k = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion')
+        if ($k) { $pf = $k.GetValue('ProgramFilesDir'); $pf86 = $k.GetValue('ProgramFilesDir (x86)'); $k.Close() }
+        $base.Close()
+    } catch { }
+    if (-not $pf)   { $pf = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles) }
+    if (-not $pf86) { $pf86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86) }
+    $win = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+    [ordered]@{
+        ProgramFiles    = $pf
+        ProgramFilesX86 = $pf86
+        ProgramData     = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+        SystemRoot      = $win
+        SystemDrive     = [IO.Path]::GetPathRoot($win).TrimEnd('\')
+    }
+}
+
+# ------------------------------------------------------------------ user profiles
+function Get-STUserProfiles {
+    <#
+        Real local/domain/Entra ID user profiles from HKLM\...\ProfileList.
+        Skips service accounts, temporary/backup profiles and profiles whose folder is gone.
+    #>
+    $list = New-Object System.Collections.Generic.List[object]
+    $key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $pl = $base.OpenSubKey($key)
+        if (-not $pl) { return $list }
+        foreach ($sid in $pl.GetSubKeyNames()) {
+            if ($sid -notmatch '^S-1-(5-21|12-1)-[\d-]+$') { continue }   # .bak keys and service SIDs drop out here
+            $k = $pl.OpenSubKey($sid)
+            if (-not $k) { continue }
+            try {
+                $raw = $k.GetValue('ProfileImagePath', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if (-not $raw) { continue }
+                $path = [Environment]::ExpandEnvironmentVariables([string]$raw)   # only machine vars (%SystemDrive%) occur here
+                if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+                $state = [int]($k.GetValue('State', 0))
+                if ($state -band 0x800) { continue }                      # PROFILE_TEMP_ASSIGNED: temporary profile
+                $account = $null
+                try { $account = (New-Object Security.Principal.SecurityIdentifier $sid).Translate([Security.Principal.NTAccount]).Value } catch { }
+                $list.Add([pscustomobject]@{
+                    Sid         = $sid
+                    Account     = $account
+                    ProfilePath = $path
+                    HiveLoaded  = [bool](Test-Path -LiteralPath "Registry::HKEY_USERS\$sid")
+                })
+            } finally { $k.Close() }
+        }
+        $pl.Close()
+    } finally { $base.Close() }
+    return $list
+}
+
+function Expand-STUserPath {
+    <#
+        Expands %VAR% references in a REG_EXPAND_SZ value for a *specific* user, using that
+        user's variables first (never the caller's own %USERPROFILE%/%APPDATA%), then a
+        fixed set of machine variables. Returns $null when a variable stays unresolved.
+    #>
+    param([string]$Value, [hashtable]$UserVars)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    $machineNames = 'SystemDrive', 'SystemRoot', 'windir', 'ProgramData', 'ALLUSERSPROFILE', 'PUBLIC',
+                    'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles'
+    $out = [regex]::Replace($Value, '%([^%]+)%', {
+        param($m)
+        $n = $m.Groups[1].Value
+        foreach ($k in $UserVars.Keys) { if ($k -ieq $n -and $UserVars[$k]) { return [string]$UserVars[$k] } }
+        if ($machineNames -contains $n) {
+            $v = [Environment]::GetEnvironmentVariable($n, [EnvironmentVariableTarget]::Machine)
+            if (-not $v) { $v = [Environment]::GetEnvironmentVariable($n) }
+            if ($v) { return $v }
+        }
+        return $m.Value
+    })
+    if ($out -match '%[^%]+%') { return $null }   # something stayed unresolved
+    return $out.TrimEnd('\')
+}
+
+function Resolve-STShellFolder {
+    <#
+        Pure helper: turn a raw 'User Shell Folders' value into a path for one user.
+        Falls back to the default under the profile when the value is missing, unresolvable
+        or not an absolute path.
+    #>
+    param([string]$Raw, [string]$Default, [hashtable]$UserVars)
+    $v = Expand-STUserPath -Value $Raw -UserVars $UserVars
+    if ($v -and ([IO.Path]::IsPathRooted($v)) -and ($v -match '^([A-Za-z]:\\|\\\\)')) { return $v }
+    return $Default
+}
+
+function Invoke-STWithUserHive {
+    <#
+        Runs $Action with the registry path (under HKEY_USERS) of the user's hive. Uses the
+        loaded hive when the user is logged on; otherwise, when elevated, temporarily loads
+        NTUSER.DAT under a random key name and unloads it afterwards.
+        Returns $null (and does not run the action) when the hive is not reachable.
+    #>
+    param([Parameter(Mandatory)]$User, [Parameter(Mandatory)][scriptblock]$Action)
+    if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($User.Sid)") {
+        return (& $Action $User.Sid)
+    }
+    if (-not (Test-STAdmin)) { return $null }
+    $dat = Join-Path $User.ProfilePath 'NTUSER.DAT'
+    if (-not (Test-Path -LiteralPath $dat)) { return $null }
+    $mount = 'StealerTrap_' + [guid]::NewGuid().ToString('N')
+    $null = & reg.exe load "HKU\$mount" $dat 2>&1
+    if ($LASTEXITCODE -ne 0) { return $null }
+    try { return (& $Action $mount) }
+    finally {
+        [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        for ($i = 0; $i -lt 5; $i++) {
+            $null = & reg.exe unload "HKU\$mount" 2>&1
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Milliseconds 200
+            [GC]::Collect()
+        }
+    }
+}
+
+function Get-STRegValueRaw {
+    param([Microsoft.Win32.RegistryKey]$Key, [string]$Name)
+    if (-not $Key) { return $null }
+    return $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+}
+
+function Get-STUserFolders {
+    <#
+        Per-user known folders (AppData, LocalAppData, Desktop, Documents, Downloads), resolved
+        from the user's own hive ('User Shell Folders' + the user's Environment key), so
+        OneDrive / GPO redirection is honoured. Never uses the caller's environment.
+    #>
+    param([Parameter(Mandatory)]$User)
+    $prof = $User.ProfilePath
+    $defaults = [ordered]@{
+        AppData      = Join-Path $prof 'AppData\Roaming'
+        LocalAppData = Join-Path $prof 'AppData\Local'
+        Desktop      = Join-Path $prof 'Desktop'
+        Documents    = Join-Path $prof 'Documents'
+        Downloads    = Join-Path $prof 'Downloads'
+    }
+    $valueNames = [ordered]@{
+        AppData      = 'AppData'
+        LocalAppData = 'Local AppData'
+        Desktop      = 'Desktop'
+        Documents    = 'Personal'
+        Downloads    = '{374DE290-123F-4565-9164-39C4925E467B}'
+    }
+    $raw = Invoke-STWithUserHive -User $User -Action {
+        param($hive)
+        $r = @{ Env = @{}; Usf = @{}; Sf = @{} }
+        $hk = [Microsoft.Win32.Registry]::Users
+        $env = $hk.OpenSubKey("$hive\Environment")
+        if ($env) { foreach ($n in $env.GetValueNames()) { $r.Env[$n] = [string](Get-STRegValueRaw $env $n) }; $env.Close() }
+        $usf = $hk.OpenSubKey("$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+        if ($usf) { foreach ($n in $usf.GetValueNames()) { $r.Usf[$n] = [string](Get-STRegValueRaw $usf $n) }; $usf.Close() }
+        $sf = $hk.OpenSubKey("$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+        if ($sf) { foreach ($n in $sf.GetValueNames()) { $r.Sf[$n] = [string](Get-STRegValueRaw $sf $n) }; $sf.Close() }
+        $r
+    }
+    $result = [ordered]@{ UserProfile = $prof; Source = 'default' }
+    $vars = @{ USERPROFILE = $prof }
+    if ($prof -match '^([A-Za-z]:)(\\.*)$') { $vars.HOMEDRIVE = $Matches[1]; $vars.HOMEPATH = $Matches[2] }
+    if ($raw) {
+        $result.Source = 'hive'
+        # User environment variables (e.g. %OneDrive%) may reference %USERPROFILE% themselves.
+        foreach ($n in @($raw.Env.Keys)) {
+            if ($n -match '^(TEMP|TMP|PATH|Path)$') { continue }
+            $e = Expand-STUserPath -Value $raw.Env[$n] -UserVars $vars
+            if ($e) { $vars[$n] = $e }
+        }
+    }
+    foreach ($k in $valueNames.Keys) {
+        $value = $null
+        if ($raw) {
+            $value = $raw.Usf[$valueNames[$k]]
+            if (-not $value) { $value = $raw.Sf[$valueNames[$k]] }
+        }
+        $result[$k] = Resolve-STShellFolder -Raw $value -Default $defaults[$k] -UserVars $vars
+        if ($k -eq 'AppData') { $vars['APPDATA'] = $result[$k] }
+        if ($k -eq 'LocalAppData') { $vars['LOCALAPPDATA'] = $result[$k] }
+    }
+    return [pscustomobject]$result
+}
+
+# ------------------------------------------------------------------ file-system safety
+function Test-STReparseChain {
+    <# True if $Path or any of its ancestors is a reparse point (junction, symlink, mount point). #>
+    param([Parameter(Mandatory)][string]$Path)
+    $p = Get-STFullPath $Path
+    while ($p) {
+        try {
+            $attr = [IO.File]::GetAttributes($p)
+            if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $true }
+        } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { } catch { }
+        $parent = [IO.Path]::GetDirectoryName($p)
+        if (-not $parent -or $parent -eq $p) { break }
+        $p = $parent
+    }
+    return $false
+}
+
+function Test-STUserWritable {
+    <#
+        True if a principal other than SYSTEM / Administrators / TrustedInstaller / service
+        accounts can modify the file or replace it via its parent folder (write, delete,
+        change permissions, or ownership). Conservative: deny ACEs are ignored.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $writeMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+    $targets = @($Path)
+    $parent = [IO.Path]::GetDirectoryName((Get-STFullPath $Path))
+    if ($parent) { $targets += $parent }
+    foreach ($t in $targets) {
+        try {
+            $acl = Get-Acl -LiteralPath $t -ErrorAction Stop
+        } catch { return $true }   # cannot tell -> treat as writable (safe side)
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($script:PrivilegedSids -notcontains $owner) { return $true }
+        foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($ace.AccessControlType -ne 'Allow') { continue }
+            if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+            $sid = $ace.IdentityReference.Value
+            if ($script:PrivilegedSids -contains $sid) { continue }
+            if ($sid -eq $script:Sid.CreatorOwner) { continue }
+            if ($sid -like 'S-1-15-*') { continue }          # app containers: read/execute only in practice
+            if (([int]$ace.FileSystemRights) -band $writeMask) { return $true }
+        }
+    }
+    return $false
+}
+
+# ------------------------------------------------------------------ install folder ACL
+function Set-STProtectedAcl {
+    <#
+        Folder writable (and readable) only by SYSTEM and Administrators: inheritance removed,
+        existing explicit entries dropped, owner = Administrators. Refuses reparse points so a
+        pre-created junction cannot redirect SYSTEM's writes.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+    if (Test-STReparseChain $Path) { throw "Install folder or one of its parents is a reparse point: $Path" }
+    $sys = "*$($script:Sid.System)"; $adm = "*$($script:Sid.Administrators)"
+    $out = & icacls.exe $Path /inheritance:r /grant:r "${sys}:(OI)(CI)F" "${adm}:(OI)(CI)F" 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${Path}: $out" }
+    # Drop any other explicit entry (e.g. from a folder somebody pre-created) and fix the owner.
+    $acl = Get-Acl -LiteralPath $Path
+    foreach ($ace in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+        if (@($script:Sid.System, $script:Sid.Administrators) -notcontains $ace.IdentityReference.Value) {
+            [void]$acl.RemoveAccessRuleSpecific($ace)
+        }
+    }
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]$script:Sid.Administrators)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+    # Children: inherit only from the root, owned by Administrators.
+    if (Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue) {
+        $null = & icacls.exe "$Path\*" /reset /T /C /Q 2>&1
+        $null = & icacls.exe "$Path\*" /setowner $adm /T /C /Q 2>&1
+    }
+}
+
+function Test-STProtectedAcl {
+    <# True if only SYSTEM and Administrators hold any access to the folder and it is not inheriting. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $acl = Get-Acl -LiteralPath $Path
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+    foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if (@($script:Sid.System, $script:Sid.Administrators) -notcontains $ace.IdentityReference.Value) { return $false }
+    }
+    return $true
+}
+
+# ------------------------------------------------------------------ C# core
+function Get-STCoreSource {
+    param([string]$SourceDir = (Join-Path $script:SourceDir 'Core'))
+    $files = Get-ChildItem -LiteralPath $SourceDir -Filter '*.cs' | Sort-Object Name
+    return ($files | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`r`n"
+}
+
+function New-STCoreAssembly {
+    <#
+        Compiles src\Core\*.cs once into a DLL (install / upgrade only). Runs the compiler in a
+        child Windows PowerShell so the current session does not lock or pre-load the types.
+        Returns the SHA-256 of the produced DLL.
+    #>
+    param([Parameter(Mandatory)][string]$OutputAssembly, [string]$SourceDir = (Join-Path $script:SourceDir 'Core'))
+    $dir = Split-Path -Parent $OutputAssembly
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $builder = Join-Path $script:SourceDir 'Build-Core.ps1'
+    $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
+    $out = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder -SourceDir $SourceDir -OutputAssembly $OutputAssembly 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutputAssembly)) { throw "Core build failed: $out" }
+    return (Get-FileHash -LiteralPath $OutputAssembly -Algorithm SHA256).Hash
+}
+
+function Import-STCore {
+    <#
+        Loads the core types. With -DllPath: verifies the expected SHA-256 (if given) and loads the
+        compiled DLL. Without: compiles in memory (development, tests, dry runs).
+    #>
+    param([string]$DllPath, [string]$ExpectedSha256)
+    if ('StealerTrap.Core.Authenticode' -as [type]) { return }
+    if ($DllPath) {
+        if (-not (Test-Path -LiteralPath $DllPath)) { throw "Core DLL missing: $DllPath" }
+        if ($ExpectedSha256) {
+            $h = (Get-FileHash -LiteralPath $DllPath -Algorithm SHA256).Hash
+            if ($h -ne $ExpectedSha256) { throw "Core DLL hash mismatch (expected $ExpectedSha256, got $h)" }
+        }
+        [void][Reflection.Assembly]::LoadFrom($DllPath)
+        return
+    }
+    Add-Type -TypeDefinition (Get-STCoreSource) -Language CSharp
+}
+
+Export-ModuleMember -Function *-ST*
