@@ -148,6 +148,7 @@ namespace SpyCut.Core
         public List<TcpConn> Connections = new List<TcpConn>();
         public List<ActionRecord> Actions = new List<ActionRecord>();
         public double EventToFreezeMs = -1, EventToKillMs = -1, EventToLockdownMs = -1, FreezeToKillMs = -1;
+        public double EventToReceiveMs = -1, ReceiveToStartMs = -1;   // event log delivery; queue wait before the responder started
         public bool OffenderGone;
         public bool OffenderProtected;
         public bool Killed;

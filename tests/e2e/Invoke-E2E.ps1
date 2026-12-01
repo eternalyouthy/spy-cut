@@ -161,7 +161,7 @@ try {
         $readUtc = $null
         if (Test-Path -LiteralPath $mark) { $readUtc = New-Object DateTime([int64]([IO.File]::ReadAllText($mark).Trim()), 'Utc') }
         $r = [ordered]@{ trial = $N; expectAllowed = [bool]$ExpectAllowed; read = [bool]$readUtc; killed = [bool]$killedUtc; blocked = [bool]$blockedUtc
-                         killMs = $null; blockMs = $null; exitCode = $null }
+                         killMs = $null; blockMs = $null; exitCode = $null; readUtc = $readUtc; stages = $null }
         if ($readUtc -and $killedUtc) { $r.killMs = [math]::Round(($killedUtc - $readUtc).TotalMilliseconds, 1) }
         if ($readUtc -and $blockedUtc) { $r.blockMs = [math]::Round(($blockedUtc - $readUtc).TotalMilliseconds, 1) }
         if ($p.HasExited) { $r.exitCode = $p.ExitCode } else { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
@@ -176,6 +176,21 @@ try {
             Start-Sleep -Milliseconds 500
         }
         return $null
+    }
+    function Get-Stages($Trial, [string]$ReportJson) {
+        <# Where the read -> kill time goes, from the response timings in the report (all in ms). #>
+        try { $r = ([IO.File]::ReadAllText($ReportJson) | ConvertFrom-Json).response } catch { return $null }
+        if (-not $r -or -not $Trial.readUtc -or $r.eventToKillMs -lt 0) { return $null }
+        $ev = if ($r.eventUtc -is [datetime]) { $r.eventUtc.ToUniversalTime() } else { [datetime]::Parse([string]$r.eventUtc,[Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }
+        $recv = [double]$r.eventToReceiveMs; $wait = [double]$r.receiveToStartMs
+        return [pscustomobject][ordered]@{
+            readToEvent = [math]::Round(($ev - $Trial.readUtc).TotalMilliseconds, 1)       # negative: the audit fires at handle open, before the read ends
+            eventToReceive = $recv                                                          # event log delivery to our callback
+            receiveToStart = $wait                                                          # filter + responder queue
+            startToFreeze = [math]::Round([double]$r.eventToFreezeMs - $recv - $wait, 1)   # open handles, tree walk, suspend
+            freezeToKill = [double]$r.freezeToKillMs                                        # snapshot, TCP table, TerminateProcess + wait
+            killToBlock = $(if ($r.eventToLockdownMs -ge 0) { [math]::Round([double]$r.eventToLockdownMs - [double]$r.eventToKillMs, 1) } else { $null })
+        }
     }
     function Restore-Network {
         $r = Invoke-STNetworkRestore -IncidentId $null
@@ -200,6 +215,8 @@ try {
         $qInfo = if ($rep.Count) { (@($rep[0].quarantine) | ForEach-Object { "$($_.status): $($_.reason) [$((@($_.steps)) -join '; ')] sig=$($_.signature)" }) -join ' / ' } else { 'no report' }
         Check ($null -ne $q -and $q.inQuarantine) "trial ${n}: image quarantined ($qInfo)"
         Check (-not (Test-Path -LiteralPath $exe)) "trial ${n}: image gone from its folder"
+        if ($rep.Count) { $t.stages = Get-Stages -Trial $t -ReportJson $rep[0].json }
+        if ($t.stages) { Write-Host ('       stages (ms): ' + (($t.stages.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')) }
         $results += $t
         Restore-Network
 
@@ -257,15 +274,26 @@ $summary = [ordered]@{
     readToBlockMs = [ordered]@{ median = Get-Pct $block 0.5; p95 = Get-Pct $block 0.95; max = $(if ($block.Count) { ($block | Measure-Object -Maximum).Maximum }) }
     failures = @($failures); results = @($results)
 }
+$stageMedians = [ordered]@{}
+$withStages = @($results | Where-Object { $_.stages })
+if ($withStages.Count) {
+    foreach ($n in $withStages[0].stages.PSObject.Properties.Name) {
+        $v = [double[]]@($withStages | ForEach-Object { $_.stages.$n } | Where-Object { $null -ne $_ })
+        $stageMedians[$n] = Get-Pct $v 0.5
+    }
+}
+$summary.stageMediansMs = $stageMedians
 [IO.File]::WriteAllText($OutFile, ($summary | ConvertTo-Json -Depth 6))
 Write-Host ''
 Write-Host ('read -> kill:  median {0} ms, p95 {1} ms   (n={2})' -f $summary.readToKillMs.median, $summary.readToKillMs.p95, $kill.Count)
 Write-Host ('read -> block: median {0} ms, p95 {1} ms   (n={2})' -f $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $block.Count)
+if ($stageMedians.Count) { Write-Host ('stage medians (ms): ' + (($stageMedians.Keys | ForEach-Object { "$_ $($stageMedians[$_])" }) -join ', ')) }
 Write-Host "results: $OutFile"
 if ($ci) {
     Write-Host ('::notice::E2E latency on {0} ({1} trials): read->kill median {2} ms, p95 {3} ms, max {4} ms; read->block median {5} ms, p95 {6} ms, max {7} ms' -f
         $summary.os, $kill.Count, $summary.readToKillMs.median, $summary.readToKillMs.p95, $summary.readToKillMs.max,
         $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $summary.readToBlockMs.max)
+    if ($stageMedians.Count) { Write-Host ('::notice::E2E stage medians (ms): ' + (($stageMedians.Keys | ForEach-Object { "$_ $($stageMedians[$_])" }) -join ', ')) }
 }
 if ($failures.Count) {
     Write-Host "E2E FAILED ($($failures.Count)):" -ForegroundColor Red

@@ -18,6 +18,7 @@ namespace SpyCut.Core
         public int EventId;
         public long RecordId;
         public DateTime TimeUtc;
+        public DateTime ReceivedUtc;   // when our callback got it (TimeUtc -> ReceivedUtc = event log delivery)
         public string ObjectName;
         public string ProcessName;
         public int ProcessId;

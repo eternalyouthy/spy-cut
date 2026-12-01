@@ -144,8 +144,9 @@ namespace SpyCut.Core
             }
             var rec = a.EventRecord as EventLogRecord;
             if (rec == null) return;
+            DateTime got = DateTime.UtcNow;
             RawEvent e;
-            try { e = Parse(rec); }
+            try { e = Parse(rec); e.ReceivedUtc = got; }
             catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = ex.Message; return; }
             finally { rec.Dispose(); }
             Process(e);
@@ -273,12 +274,14 @@ namespace SpyCut.Core
                         Interlocked.Increment(ref Relaunches);
                         Hot.CountRelaunch(hit);
                         var rr = Responder.Respond("relaunch", e.NewProcessId, img, e.TimeUtc, false);
+                        StampDelivery(rr, e);
                         if (string.IsNullOrEmpty(rr.CreatorImage)) { rr.CreatorPid = e.ProcessId; rr.CreatorImage = PathNorm.Normalize(e.ParentProcessName); rr.Mechanism = Policy.Mechanism(rr.CreatorImage); }
                         TryEnqueue(new PumpItem { Type = "relaunch", Event = e, Snapshot = rr.Offender, Response = rr, Hot = hit, IncidentKey = hit.IncidentKey,
                                                   Message = (hit.Image.Equals(img, StringComparison.OrdinalIgnoreCase) ? "relaunch of " : "renamed copy (same SHA-256) of ") + hit.Image + ": " + rr.Mechanism });
                         continue;
                     }
                     var r = Responder.Respond(job.Type, e.ProcessId, e.ProcessName, e.TimeUtc, job.Suspended);
+                    StampDelivery(r, e);
                     string pk = e.ProcessId + "|" + e.ProcessName;
                     _keys[pk] = new KeyValuePair<string, DateTime>(r.Key, DateTime.UtcNow);
                     if (job.Suspended)
@@ -295,6 +298,13 @@ namespace SpyCut.Core
                 }
                 PruneKeys();
             }
+        }
+
+        static void StampDelivery(ResponseResult r, RawEvent e)
+        {
+            if (e.ReceivedUtc == default(DateTime)) return;      // synthetic event (tests)
+            r.EventToReceiveMs = (e.ReceivedUtc - e.TimeUtc).TotalMilliseconds;
+            r.ReceiveToStartMs = (r.StartUtc - e.ReceivedUtc).TotalMilliseconds;
         }
 
         void PruneKeys()

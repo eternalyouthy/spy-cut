@@ -74,6 +74,7 @@ function ConvertFrom-STResponse {
         eventUtc = ConvertTo-STIso $r.EventUtc; startUtc = ConvertTo-STIso $r.StartUtc; endUtc = ConvertTo-STIso $r.EndUtc
         eventToFreezeMs = [math]::Round($r.EventToFreezeMs, 1); eventToKillMs = [math]::Round($r.EventToKillMs, 1)
         eventToLockdownMs = [math]::Round($r.EventToLockdownMs, 1); freezeToKillMs = [math]::Round($r.FreezeToKillMs, 1)
+        eventToReceiveMs = [math]::Round($r.EventToReceiveMs, 1); receiveToStartMs = [math]::Round($r.ReceiveToStartMs, 1)
         offenderGone = $r.OffenderGone; offenderProtected = $r.OffenderProtected; killed = $r.Killed
         lockdownAttempted = $r.LockdownAttempted; lockdownOk = $r.LockdownOk; lockdownAlreadyActive = $r.LockdownAlreadyActive
         lockdownError = $(if ($r.Lockdown) { $r.Lockdown.Error } else { $null })
