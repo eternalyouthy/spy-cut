@@ -254,14 +254,15 @@ try {
     function Get-ReportJson([string]$Exe) {
         $h = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $Exe, 'OrdinalIgnoreCase') })
         if (-not $h.Count) { return $null }
-        try { return ([IO.File]::ReadAllText($h[0].json) | ConvertFrom-Json) } catch { return $null }
+        try { return (Read-STText $h[0].json | ConvertFrom-Json) } catch { return $null }
     }
     function Start-Sim([string]$Exe, [string]$Arguments) {
         $psi = New-Object Diagnostics.ProcessStartInfo($Exe, $Arguments); $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         return [Diagnostics.Process]::Start($psi)
     }
     function Test-PendingMove([string]$Path) {
-        $v = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+        $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+        try { $v = $k.GetValue('PendingFileRenameOperations', $null) } finally { $k.Close() }
         return [bool](@($v) | Where-Object { $_ -and $_.EndsWith($Path, [StringComparison]::OrdinalIgnoreCase) })
     }
 
@@ -273,7 +274,7 @@ try {
     Start-Sleep -Seconds 3
     Check (@(Get-SimProcs $dir).Count -eq 0) 'pair: no worker left, no new generation'
     $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $exe; $script:j -and @($script:j.quarantine).Count })
-    $anc = if ($script:j) { @($script:j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed }) } else { @() }
+    $anc = @(if ($script:j) { $script:j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed } })
     Check ($anc.Count -ge 1) 'pair: report shows the loader killed as the parent'
     Check (-not (Test-Path -LiteralPath $exe)) 'pair: image quarantined'
     Restore-Network
@@ -295,9 +296,9 @@ try {
     Check ($null -ne $q -and $q.inQuarantine) 'task: image killed and quarantined'
     $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $exe; $script:j -and $script:j.enrichment -and @($script:j.quarantine).Count })
     $j = $script:j
-    $pers = if ($j -and $j.enrichment) { @($j.enrichment.persistence | Where-Object { $_.type -eq 'Scheduled task' -and ([string]$_.name).EndsWith($t1, [StringComparison]::OrdinalIgnoreCase) }) } else { @() }
+    $pers = @(if ($j -and $j.enrichment) { $j.enrichment.persistence | Where-Object { $_.type -eq 'Scheduled task' -and ([string]$_.name).EndsWith($t1, [StringComparison]::OrdinalIgnoreCase) } })
     Check ($pers.Count -ge 1) 'task: report names the scheduled task'
-    $killedAnc = if ($j) { @($j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed }) } else { @() }
+    $killedAnc = @(if ($j) { $j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed } })
     Check ($killedAnc.Count -eq 0) "task: creator left alone ($(if ($j -and $j.response.creatorImage) { Split-Path -Leaf ([string]$j.response.creatorImage) }))"
     # The lockdown is still active, so the hotlist is armed: a renamed copy with the same bytes is a relaunch.
     Start-ScheduledTask -TaskName $t2
