@@ -363,6 +363,26 @@ Describe 'Quarantine' {
             $r.Locked | Should Be $true
         } finally { $fs.Dispose() }
     }
+    It 'Invoke-STQuarantine on a locked file: retries, then records the ACL from before the Deny ACE, once' {
+        $src = Join-Path $TestDrive 'bin\locked2.exe'; Copy-Item $exe $src
+        Set-STInstallRootOverride (Join-Path $TestDrive 'pdq2\SpyCut')
+        $fs = [IO.File]::Open($src, 'Open', 'Read', 'Read')
+        try {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $q = Invoke-STQuarantine -Image $src -IncidentId 'SpyCut_ALERT_20261201-100001' -ProtectedRoots @($win) -LockedRetries 2 -LockedRetryMs 50
+            $q.status | Should Be 'locked'
+            $sw.ElapsedMilliseconds -ge 100 | Should Be $true              # two retries happened before giving up
+            $q.originalSddl | Should Not BeNullOrEmpty
+            $q.originalSddl | Should Not Match '\(D;'                     # no Deny ACE in what restore would put back
+            ([IO.File]::GetAccessControl($src).GetSecurityDescriptorSddlForm('Access')) | Should Match '\(D;'   # but the file has one now
+            @($q.steps | Where-Object { $_ -match 'Deny Execute' }).Count | Should Be 1
+        } finally {
+            $fs.Dispose(); Set-STInstallRootOverride $null
+            $acl = [IO.File]::GetAccessControl($src)
+            foreach ($a in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { if ($a.AccessControlType -eq 'Deny') { [void]$acl.RemoveAccessRuleSpecific($a) } }
+            [IO.File]::SetAccessControl($src, $acl)
+        }
+    }
     It 'reports a file that is already gone' {
         ([SpyCut.Core.QuarantineOps]::MoveByHandle((Join-Path $TestDrive 'nope.exe'), $qdir, $null)).Gone | Should Be $true
     }

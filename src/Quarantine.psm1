@@ -45,7 +45,8 @@ function Invoke-STQuarantine {
         Quarantines $Image if eligible. Returns a record for state.json and the report:
         status = quarantined | locked (deny-execute + move at reboot) | not eligible | would quarantine | gone | failed.
     #>
-    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, $Filter, [switch]$Test, [string[]]$ProtectedRoots)
+    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, $Filter, [switch]$Test, [string[]]$ProtectedRoots,
+          [int]$LockedRetries = 3, [int]$LockedRetryMs = 300)
     $paths = Get-STPaths
     $rec = [ordered]@{
         status = $null; reason = $null; originalPath = $Image; sha256 = $null; size = $null; signature = $null
@@ -69,7 +70,14 @@ function Invoke-STQuarantine {
 
     # Re-check the signature while the handle is held: the file cannot change between this check and the move.
     $verify = [Func[string, string]] { param($p) $s = [SpyCut.Core.Authenticode]::Verify($p); if ([string]$s.Status -eq 'Valid') { 'the file is validly signed at move time; not quarantined' } else { $null } }
-    $r = [SpyCut.Core.QuarantineOps]::MoveByHandle($Image, $dir, $verify)
+    # A killed process may need a moment until its image is unmapped: retry the move a few times
+    # before falling back to Deny Execute in place (which must happen only once: see below).
+    $r = $null
+    for ($try = 0; ; $try++) {
+        $r = [SpyCut.Core.QuarantineOps]::MoveByHandle($Image, $dir, $verify)
+        if (-not $r.Locked -or $try -ge $LockedRetries) { break }
+        Start-Sleep -Milliseconds $LockedRetryMs
+    }
     $rec.sha256 = $r.Sha256; $rec.size = $r.Size; $rec.originalSddl = $r.OriginalSddl
     if ($r.Moved) {
         $rec.status = 'quarantined'; $rec.method = $r.Method; $rec.quarantinePath = $r.Destination
@@ -79,6 +87,12 @@ function Invoke-STQuarantine {
         $rec.status = 'gone'; $rec.reason = $r.Error
     } elseif ($r.Locked) {
         $rec.status = 'locked'; $rec.reason = $r.Error
+        # The move never opened the file, so the original ACL was not read yet: read it now, before
+        # the Deny ACE goes on, so a false-positive restore can put back exactly what was there.
+        if (-not $rec.originalSddl) {
+            try { $rec.originalSddl = [IO.File]::GetAccessControl($Image).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Access, Owner, Group') }
+            catch { $rec.steps += "original permissions not readable: $($_.Exception.Message)" }
+        }
         $deny = [SpyCut.Core.QuarantineOps]::DenyExecuteInPlace($Image)
         $rec.steps += $(if ($deny) { $deny } else { 'Deny Execute (Everyone) set on the file in place' })
         if (-not $rec.sha256) { try { $rec.sha256 = (Get-FileHash -LiteralPath $Image -Algorithm SHA256 -ErrorAction Stop).Hash } catch { } }

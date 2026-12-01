@@ -246,6 +246,14 @@ Describe 'Restore from quarantine' {
         @($r.Entries).Count | Should Be 2
         ($r.Entries -join '|') | Should Be '\??\C:\tmp\other|'
     }
+    It 'understands the "*1" source prefix of newer Windows builds and removes every pair of the file' {
+        $e = [string[]]@('*1\??\C:\Users\<user>\a.exe', '!\??\C:\ProgramData\SpyCut\quarantine\AA.bin',
+                         '\??\C:\tmp\other', '',
+                         '*1\??\C:\Users\<user>\a.exe', '!\??\C:\ProgramData\SpyCut\quarantine\AA.bin')
+        $r = Remove-STPendingRenamePair -Entries $e -Source 'C:\Users\<user>\a.exe'
+        $r.Removed | Should Be 2
+        ($r.Entries -join '|') | Should Be '\??\C:\tmp\other|'
+    }
     It 'refuses unsafe or impossible plans' {
         (Get-STQuarantineRestorePlan -Record ([pscustomobject]@{ originalPath = 'relative\a.exe' }) -QuarantineDir $qd).Ok | Should Be $false
         (Get-STQuarantineRestorePlan -Record ([pscustomobject]@{ originalPath = 'C:\a\..\b.exe' }) -QuarantineDir $qd).Ok | Should Be $false

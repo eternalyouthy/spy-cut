@@ -450,13 +450,14 @@ function Invoke-STNetworkRestore {
 function Remove-STPendingRenamePair {
     <#
         PendingFileRenameOperations is a list of (source, destination) pairs in NT form ("\??\C:\...",
-        destination optionally prefixed with "!"). Removes the pairs whose source is $Source.
+        destination optionally prefixed with "!"). Newer builds (seen on 26100) prefix the source with
+        "*<n>" ("*1\??\C:\..."). Removes the pairs whose source is $Source.
     #>
     param([string[]]$Entries = @(), [Parameter(Mandatory)][string]$Source)
     $out = New-Object Collections.Generic.List[string]
     $removed = 0
     for ($i = 0; $i -lt $Entries.Count; $i += 2) {
-        $src = $Entries[$i] -replace '^\\\?\?\\', ''
+        $src = ($Entries[$i] -replace '^\*\d+', '') -replace '^\\\?\?\\', ''
         $dst = if ($i + 1 -lt $Entries.Count) { $Entries[$i + 1] } else { $null }
         if ([string]::Equals($src, $Source, [StringComparison]::OrdinalIgnoreCase)) { $removed++; continue }
         $out.Add($Entries[$i]); if ($null -ne $dst) { $out.Add($dst) }

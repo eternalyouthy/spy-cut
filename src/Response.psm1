@@ -696,13 +696,9 @@ function Invoke-STIncidentPipeline {
         $qrecs = @()
         foreach ($img in ($images | Select-Object -Unique)) {
             if (@($inc.quarantine | Where-Object { $_.originalPath -eq $img -and $_.status -in 'quarantined', 'locked' }).Count) { continue }
-            # A killed process may need a moment until its image is unmapped.
-            $q = $null
-            for ($try = 0; $try -lt 3; $try++) {
-                $q = Invoke-STQuarantine -Image $img -IncidentId $inc.id -Filter $(if ($Pump) { $Pump.Filter } else { $null }) -Test:(-not $r.Armed)
-                if ($q.status -ne 'locked' -or -not $r.Armed) { break }
-                Start-Sleep -Milliseconds 300
-            }
+            # One call: it retries the move itself while the killed image is still mapped. Calling it again
+            # would stack Deny ACEs and reboot-time moves and lose the original ACL.
+            $q = Invoke-STQuarantine -Image $img -IncidentId $inc.id -Filter $(if ($Pump) { $Pump.Filter } else { $null }) -Test:(-not $r.Armed)
             $qrecs += $q
             $inc.quarantine = @($inc.quarantine) + $q
         }
