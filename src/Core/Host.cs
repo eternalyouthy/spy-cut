@@ -338,8 +338,10 @@ namespace SpyCut.Core
                     r.Destination = dest;
                     if (verify != null)
                     {
+                        // A PowerShell callback that returns $null arrives here as "" ([string]$null):
+                        // only a non-empty reason is a veto.
                         string veto = verify(source);
-                        if (veto != null) { r.Error = veto; return r; }
+                        if (!string.IsNullOrWhiteSpace(veto)) { r.Error = veto; return r; }
                     }
                     int st = RenameByHandle(h, dest);
                     if (st == 0) r.Method = "rename";

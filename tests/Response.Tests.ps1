@@ -338,6 +338,22 @@ Describe 'Quarantine' {
         $r.Error | Should Be 'signed now'
         Test-Path -LiteralPath $src | Should Be $true
     }
+    It 'moves when a PowerShell verify callback returns $null (PowerShell turns that into an empty string)' {
+        $src = Join-Path $TestDrive 'bin\nullveto.exe'; Copy-Item $exe $src
+        $r = [SpyCut.Core.QuarantineOps]::MoveByHandle($src, $qdir, [Func[string, string]] { param($p) $null })
+        $r.Moved | Should Be $true                    # (unelevated, setting the Administrators owner fails afterwards: not checked here)
+        Test-Path -LiteralPath $src | Should Be $false
+    }
+    It 'Invoke-STQuarantine quarantines an unsigned file in a user-writable folder (Armed)' {
+        $src = Join-Path $TestDrive 'bin\armed.exe'; Copy-Item $exe $src
+        Set-STInstallRootOverride (Join-Path $TestDrive 'pdq\SpyCut')
+        try {
+            $q = Invoke-STQuarantine -Image $src -IncidentId 'SpyCut_ALERT_20261201-100000' -ProtectedRoots @($win)
+            $q.status | Should Be 'quarantined'
+            Test-Path -LiteralPath $src | Should Be $false
+            Test-Path -LiteralPath $q.quarantinePath | Should Be $true
+        } finally { Set-STInstallRootOverride $null }
+    }
     It 'reports a locked file (another process holds it without delete sharing)' {
         $src = Join-Path $TestDrive 'bin\locked.exe'; Copy-Item $exe $src
         $fs = [IO.File]::Open($src, 'Open', 'Read', 'Read')
