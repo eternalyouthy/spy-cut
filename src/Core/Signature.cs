@@ -1,4 +1,4 @@
-// StealerTrap.Core - Authenticode verification without network access.
+// SpyCut.Core - Authenticode verification without network access.
 //
 // Why not Get-AuthenticodeSignature: it is fine off the hot path, but it lets the
 // chain engine fetch missing intermediates/CRLs from the internet. This tool promises
@@ -17,7 +17,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32.SafeHandles;
 
-namespace StealerTrap.Core
+namespace SpyCut.Core
 {
     public enum SigStatus { Valid = 0, NotSigned = 1, Invalid = 2, Error = 3 }
     public enum SigKind { None = 0, Embedded = 1, Catalog = 2 }

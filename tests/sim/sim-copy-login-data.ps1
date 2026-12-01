@@ -4,15 +4,18 @@
     (and "Local State") to a temporary folder from powershell.exe, which is not whitelisted.
 
 .DESCRIPTION
-    Run it as your normal user (not elevated) while StealerTrap is installed. Nothing leaves the
+    Run it as your normal user (not elevated) while SpyCut is installed. Nothing leaves the
     machine: the copies go to a fresh folder under %TEMP% and are deleted at the end (unless
     -Keep). The script prints the time of the read so you can compare it with the report.
-    Expected: an alert report in %ProgramData%\StealerTrap\reports naming powershell.exe.
+    Expected in Test mode: a report on your Desktop naming powershell.exe, and a message box.
+    Expected in ARMED mode: this PowerShell window is killed within a second and the network is
+    LOCKED DOWN (restore it with emergency-restore.cmd). powershell.exe is signed, so it is never
+    quarantined. Run it from a separate PowerShell window you do not mind losing.
 
 .PARAMETER Browser
     chrome (default), edge or brave.
 .PARAMETER HoldSeconds
-    Keep the process alive this long after the read (milestone 3 will kill it).
+    Keep the process alive this long after the read (Armed mode kills it before that).
 #>
 param([ValidateSet('chrome', 'edge', 'brave')][string]$Browser = 'chrome', [int]$HoldSeconds = 5, [switch]$Keep)
 $ErrorActionPreference = 'Stop'

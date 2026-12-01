@@ -1,10 +1,10 @@
 # SACL rules, audit policy parsing, XPath, task XML, config -> filter, reports.
-# Tests that change the system run only elevated AND with STEALERTRAP_E2E=1 (set in CI, where the
+# Tests that change the system run only elevated AND with SPYCUT_E2E=1 (set in CI, where the
 # runner is a throw-away VM). They never touch real user data.
 $repo = Split-Path -Parent $PSScriptRoot
 foreach ($m in 'Common', 'Arming', 'Engine', 'Response') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
 Import-STCore
-$e2e = (Test-STAdmin) -and ($env:STEALERTRAP_E2E -eq '1')
+$e2e = (Test-STAdmin) -and ($env:SPYCUT_E2E -eq '1')
 
 Describe 'New-STAuditRule' {
     It 'audits ReadData successes for Everyone (by SID)' {
@@ -98,7 +98,7 @@ Describe 'New-STFilter (config -> filter)' {
     $sig = @{ ($fi.FullName.ToLowerInvariant()) = [pscustomobject]@{ path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = 'Valid'; signer = 'Google LLC'; userWritable = $true } }
     $f = New-STFilter -Config $cfg -SigCache $sig
 
-    function New-Ev([string]$o, [string]$i) { $e = New-Object StealerTrap.Core.RawEvent; $e.ObjectName = $o; $e.ProcessName = $i; $e.AccessMask = 1; $e.TimeUtc = [datetime]::UtcNow; $e }
+    function New-Ev([string]$o, [string]$i) { $e = New-Object SpyCut.Core.RawEvent; $e.ObjectName = $o; $e.ProcessName = $i; $e.AccessMask = 1; $e.TimeUtc = [datetime]::UtcNow; $e }
 
     It 'creates principals only for ready apps, accepted readers and user entries' {
         $f.PrincipalCount | Should Be 2
@@ -112,16 +112,16 @@ Describe 'New-STFilter (config -> filter)' {
 }
 
 Describe 'Incidents and reports' {
-    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\StealerTrap')
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\SpyCut')
     Reset-STIncidents
     function New-Item2([string]$Type, [string]$Obj, [int]$ProcessId = 4242) {
-        $e = New-Object StealerTrap.Core.RawEvent
+        $e = New-Object SpyCut.Core.RawEvent
         $e.ProcessId = $ProcessId; $e.ProcessName = 'X:\Users\alice\AppData\Local\Temp\a1b2.exe'; $e.ObjectName = $Obj; $e.TimeUtc = [datetime]::UtcNow
         $e.SubjectUser = 'alice'; $e.SubjectDomain = 'TESTPC'; $e.AccessMask = 1
-        $d = New-Object StealerTrap.Core.Decision
-        $d.Target = New-Object StealerTrap.Core.TargetHit; $d.Target.AppName = 'Google Chrome (TESTPC\alice)'; $d.Target.Items = (Split-Path $Obj -Leaf)
+        $d = New-Object SpyCut.Core.Decision
+        $d.Target = New-Object SpyCut.Core.TargetHit; $d.Target.AppName = 'Google Chrome (TESTPC\alice)'; $d.Target.Items = (Split-Path $Obj -Leaf)
         $d.ObjectName = $Obj; $d.Image = $e.ProcessName; $d.Reason = 'process is not whitelisted for this data'
-        $it = New-Object StealerTrap.Core.PumpItem; $it.Type = $Type; $it.Event = $e; $it.Decision = $d; $it.Message = $d.Reason
+        $it = New-Object SpyCut.Core.PumpItem; $it.Type = $Type; $it.Event = $e; $it.Decision = $d; $it.Message = $d.Reason
         return $it
     }
     It 'collapses events of one process into one incident and writes both report files' {
@@ -146,7 +146,7 @@ Describe 'Incidents and reports' {
     Set-STInstallRootOverride $null
 }
 
-Describe 'SACL arming (elevated, STEALERTRAP_E2E=1 only)' {
+Describe 'SACL arming (elevated, SPYCUT_E2E=1 only)' {
     It 'adds, detects and removes only its own audit ACE' -Skip:(-not $e2e) {
         $file = Join-Path $TestDrive 'armed.dat'; [IO.File]::WriteAllText($file, 'x')
         $dir = Join-Path $TestDrive 'armeddir'; New-Item -ItemType Directory $dir | Out-Null
@@ -168,16 +168,16 @@ Describe 'SACL arming (elevated, STEALERTRAP_E2E=1 only)' {
     }
 }
 
-Describe 'End to end: audit event -> pump alert (elevated, STEALERTRAP_E2E=1 only)' {
+Describe 'End to end: audit event -> pump alert (elevated, SPYCUT_E2E=1 only)' {
     It 'raises an alert within seconds when another process reads an armed file' -Skip:(-not $e2e) {
         $guid = Get-STAuditGuid FileSystem
         $prev = Get-STAuditSetting $guid
         $file = Join-Path $TestDrive 'secret.db'; [IO.File]::WriteAllText($file, 'top secret')
         $t = [pscustomobject]@{ path = $file; kind = 'file'; inherit = 'none' }
-        $f = New-Object StealerTrap.Core.TargetFilter
+        $f = New-Object SpyCut.Core.TargetFilter
         $p = $f.AddPrincipal('app|1', 'app', 'app', 'Test App', [string[]]@('Nobody'))
         $f.AddFileTarget($file, $p, 'app|1', 'secret.db')
-        $pump = New-Object StealerTrap.Core.Pump($f, (Join-Path $TestDrive 'l.txt'), [Environment]::GetFolderPath('Windows'))
+        $pump = New-Object SpyCut.Core.Pump($f, (Join-Path $TestDrive 'l.txt'), [Environment]::GetFolderPath('Windows'))
         try {
             Set-STAuditSetting $guid ([int]$prev -bor 1)
             Enable-STSecurityPrivilege

@@ -1,23 +1,24 @@
 <#
 .SYNOPSIS
-    Removes StealerTrap completely and restores what it changed.
+    Removes SpyCut completely and restores what it changed.
 
 .DESCRIPTION
     In order: stops and deletes the scheduled tasks, resumes any process the watcher left
-    suspended, removes StealerTrap's own audit ACEs (never ACEs that were there before),
-    restores the File System audit setting and the Security log size, and deletes
-    %ProgramData%\StealerTrap. Works on a partial install. Later milestones add firewall rules,
-    network lockdown and the restore shortcut here.
+    suspended, lifts an active network lockdown (adapters, firewall profiles) and removes the
+    SpyCut firewall rules, removes SpyCut's own audit ACEs (never ACEs that were there
+    before), restores the audit settings (File System, Process Creation, command-line logging)
+    and the Security log size, removes the event source, and deletes %ProgramData%\SpyCut
+    (quarantined files included). Works on a partial install.
 
 .PARAMETER KeepReports
-    Keep %ProgramData%\StealerTrap\reports (alert reports); everything else is removed.
+    Keep %ProgramData%\SpyCut\reports (alert reports); everything else is removed.
 #>
 [CmdletBinding()]
 param([switch]$KeepReports)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Arming') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Lockdown') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'uninstall.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
@@ -40,10 +41,28 @@ Step 'Resuming processes a watcher may have left suspended'
 try {
     Import-STCore
     $ledger = Join-Path $paths.Data 'suspended.txt'
-    $p = New-Object StealerTrap.Core.Pump($null, $ledger, (Get-STMachineFolders).SystemRoot)
+    $p = New-Object SpyCut.Core.Pump($null, $ledger, (Get-STMachineFolders).SystemRoot)
     $n = $p.ResumeFromLedger()
     if ($n) { Write-Host "  resumed $n process(es)" }
 } catch { $problems.Add("ledger: $_") }
+
+Step 'Lifting any network lockdown and removing the SpyCut firewall rules'
+try {
+    if (Test-STLockdownActive $state) {
+        foreach ($l in @(Restore-STAdapters -Records @($state.lockdown.disabledAdapters))) { Write-Host "  $l" }
+        foreach ($l in @(Restore-STFirewallProfiles -Profiles ([int[]]@($state.lockdown.profilesTurnedOn)))) { Write-Host "  $l" }
+    }
+    $n = Remove-STFirewallRules
+    Write-Host "  removed $n firewall rule(s)"
+} catch {
+    $problems.Add("firewall: $_")
+    $out = & netsh.exe advfirewall firewall delete rule "name=all" "group=$(Get-STFirewallGroup)" 2>&1
+    if ($LASTEXITCODE -ne 0) { $problems.Add("netsh: $out") }
+}
+
+if ($state -and $state.PSObject.Properties['quarantine'] -and @($state.quarantine).Count) {
+    Write-Host "  note: $(@($state.quarantine).Count) quarantined file(s) are deleted with the install folder (use -KeepReports to keep only the reports)." -ForegroundColor Yellow
+}
 
 if ($state) {
     Step 'Removing audit SACLs'
@@ -54,15 +73,19 @@ if ($state) {
     } catch { $problems.Add("SACLs: $_") }
 
     if ($state.PSObject.Properties['auditPolicy'] -and $state.auditPolicy) {
-        Step 'Restoring the File System audit setting'
+        Step 'Restoring the audit settings (File System, Process Creation, command-line logging)'
         try { Restore-STAuditPolicy $state.auditPolicy } catch { $problems.Add("audit policy: $_") }
+    }
+    if ($state.PSObject.Properties['eventSourceCreated'] -and $state.eventSourceCreated) {
+        Step 'Removing the SpyCut event source (the Application log entries stay)'
+        try { if ([Diagnostics.EventLog]::SourceExists('SpyCut')) { [Diagnostics.EventLog]::DeleteEventSource('SpyCut') } } catch { $problems.Add("event source: $_") }
     }
     if ($state.PSObject.Properties['securityLog'] -and $state.securityLog) {
         Step 'Restoring the Security log size'
         try {
             $cur = Get-STSecurityLogMaxBytes
             if ($cur -eq [int64]$state.securityLog.setBytes) { Set-STSecurityLogMaxBytes ([int64]$state.securityLog.previousBytes) }
-            else { Write-Host '  left as is (it was changed after StealerTrap set it)' }
+            else { Write-Host '  left as is (it was changed after SpyCut set it)' }
         } catch { $problems.Add("Security log: $_") }
     }
 }
@@ -90,4 +113,4 @@ if ($problems.Count) {
     $problems | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
     exit 1
 }
-Write-Host "StealerTrap removed$(if ($KeepReports) { " (reports kept in $($paths.Reports))" })." -ForegroundColor Green
+Write-Host "SpyCut removed$(if ($KeepReports) { " (reports kept in $($paths.Reports))" })." -ForegroundColor Green

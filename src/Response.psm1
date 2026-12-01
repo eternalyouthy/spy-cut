@@ -1,25 +1,46 @@
 #Requires -Version 5.1
 <#
-    StealerTrap - incidents and reports.
-    Milestone 2: report-only. Events from the same process (PID + creation time) collapse into
-    one incident; its report (.txt for people, .json for tools) is rewritten as events arrive.
-    Reports go to %ProgramData%\StealerTrap\reports. Kill, network lockdown, Desktop copies and
-    the alert message box arrive in milestone 3.
+    SpyCut - incidents, reports and everything after the containment.
+
+    The time-critical part (freeze -> snapshot -> kill -> network lockdown) happens in C#
+    (SpyCut.Core.Responder) before an item ever reaches PowerShell. This module turns the result
+    into an incident and then, in order: adapter fallback if the firewall lockdown failed, state.json
+    (lockdown record + relaunch hotlist), the report (install folder + every interactive user's
+    Desktop, written AS that user), a message box per session, the Application log entry, enrichment
+    (hash, signature, Mark-of-the-Web, persistence, logon session, ...), and auto-quarantine.
+
+    Events of one process (PID + start time + image) collapse into one incident; relaunches of a killed
+    image are appended to the original incident and never open a new message box.
 #>
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Lockdown.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Quarantine.psm1') -DisableNameChecking
 
 $script:Incidents = @{}
 $script:MaxEventsPerIncident = 200
-$script:IncidentIdleMinutes = 5
+$script:IncidentIdleMinutes = 10
+$script:DesktopEnabled = $false
+$script:EventLogEnabled = $false
+$script:MessageBoxEnabled = $false    # real WTSSendMessage boxes: only the watcher turns this on, never tests
+$script:DesktopCache = @{}
+$script:EventSource = 'SpyCut'
 
-function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
+function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
+function ConvertTo-STIso($dt) { if ($null -eq $dt) { return $null }; $d = [datetime]$dt; if ($d -eq [datetime]::MinValue) { return $null }; return $d.ToUniversalTime().ToString('o') }
 
 function Get-STIncidents { return @($script:Incidents.Values) }
 function Reset-STIncidents { $script:Incidents = @{} }
+function Enable-STIncidentOutputs {
+    <# Side effects outside the install folder are off by default (tests, tools); the watcher enables them. #>
+    param([switch]$Desktop, [switch]$EventLog, [switch]$MessageBox)
+    $script:DesktopEnabled = [bool]$Desktop; $script:EventLogEnabled = [bool]$EventLog; $script:MessageBoxEnabled = [bool]$MessageBox
+}
 
 function Get-STIncidentKey {
     param($Item)
+    $k = Get-Prop $Item 'IncidentKey'
+    if ($k) { return $k }
     $pid0 = $Item.Event.ProcessId
     $created = if ($Item.Snapshot -and $Item.Snapshot.CreatedUtc -ne [datetime]::MinValue) { $Item.Snapshot.CreatedUtc.Ticks } else { 0 }
     return "$pid0|$created|$($Item.Event.ProcessName)"
@@ -27,68 +48,165 @@ function Get-STIncidentKey {
 
 function Get-STSeverity {
     param([string]$Type)
-    switch ($Type) { 'crossapp' { 'low' } 'alert' { 'high' } 'verify-failed' { 'high' } default { 'info' } }
+    switch ($Type) { 'crossapp' { 'low' } 'alert' { 'high' } 'verify-failed' { 'high' } 'relaunch' { 'high' } default { 'info' } }
 }
 
 function Get-STNewReportBase {
     param([datetime]$Utc)
     $dir = (Get-STPaths).Reports
     $stamp = $Utc.ToLocalTime().ToString('yyyyMMdd-HHmmss')
-    $base = Join-Path $dir "StealerTrap_ALERT_$stamp"
+    $base = Join-Path $dir "SpyCut_ALERT_$stamp"
     $n = 1
     while ((Test-Path -LiteralPath "$base.txt") -or ($script:Incidents.Values | Where-Object { $_.reportBase -eq $base })) {
-        $n++; $base = Join-Path $dir "StealerTrap_ALERT_${stamp}_$n"
+        $n++; $base = Join-Path $dir "SpyCut_ALERT_${stamp}_$n"
     }
     return $base
 }
 
+# ------------------------------------------------------------------ C# result -> plain objects
+function ConvertFrom-STResponse {
+    <# Plain, JSON-friendly view of a SpyCut.Core.ResponseResult. #>
+    param($Response)
+    if (-not $Response) { return $null }
+    $r = $Response
+    [pscustomobject][ordered]@{
+        trigger = $r.Trigger; armed = $r.Armed; key = $r.Key
+        eventUtc = ConvertTo-STIso $r.EventUtc; startUtc = ConvertTo-STIso $r.StartUtc; endUtc = ConvertTo-STIso $r.EndUtc
+        eventToFreezeMs = [math]::Round($r.EventToFreezeMs, 1); eventToKillMs = [math]::Round($r.EventToKillMs, 1)
+        eventToLockdownMs = [math]::Round($r.EventToLockdownMs, 1); freezeToKillMs = [math]::Round($r.FreezeToKillMs, 1)
+        offenderGone = $r.OffenderGone; offenderProtected = $r.OffenderProtected; killed = $r.Killed
+        lockdownAttempted = $r.LockdownAttempted; lockdownOk = $r.LockdownOk; lockdownAlreadyActive = $r.LockdownAlreadyActive
+        lockdownError = $(if ($r.Lockdown) { $r.Lockdown.Error } else { $null })
+        profilesTurnedOn = $(if ($r.Lockdown) { @($r.Lockdown.ProfilesTurnedOn) } else { @() })
+        rulesEnabled = $(if ($r.Lockdown) { @($r.Lockdown.RulesEnabled) } else { @() })
+        creatorPid = $r.CreatorPid; creatorImage = $r.CreatorImage; mechanism = $r.Mechanism
+        members = @($r.Members | ForEach-Object {
+            [pscustomobject][ordered]@{ pid = $_.Pid; role = $_.Role; image = $_.Image; commandLine = $_.CommandLine; startedUtc = ConvertTo-STIso $_.CreatedUtc
+                                        parentPid = $_.ParentPid; frozen = $_.Frozen; killed = $_.Killed; signature = $_.SigStatus; signer = $_.Signer; note = $_.Note } })
+        connections = @($r.Connections | ForEach-Object { [pscustomobject]@{ pid = $_.Pid; local = "$($_.Local):$($_.LocalPort)"; remote = "$($_.Remote):$($_.RemotePort)"; state = $_.State } })
+        hotlisted = @($r.Hotlisted | ForEach-Object { $_.Image })
+    }
+}
+
+function ConvertFrom-STResponseActions {
+    param($Response)
+    $out = @()
+    foreach ($a in @($Response.Actions)) {
+        $out += [pscustomobject][ordered]@{
+            utc = ConvertTo-STIso $a.Utc; action = $a.Action
+            result = $(if ($a.Ok) { 'ok' } else { 'FAILED' }) + $(if ($a.Target) { " - $($a.Target)" } else { '' }) + $(if ($a.Detail) { " ($($a.Detail))" } else { '' })
+        }
+    }
+    return $out
+}
+
+function ConvertTo-STHotRecord { param($h)
+    [pscustomobject][ordered]@{ image = $h.Image; sha256 = $h.Sha256; size = $h.Size; commandLine = $h.CommandLine; matchCommandLine = $h.MatchCommandLine
+        parentPid = $h.ParentPid; parentStartUtc = ConvertTo-STIso $h.ParentCreatedUtc; parentImage = $h.ParentImage
+        incidentKey = $h.IncidentKey; incidentId = $h.IncidentId; addedUtc = ConvertTo-STIso $h.AddedUtc; relaunches = $h.Relaunches }
+}
+
+function ConvertTo-STHotEntry { param($r)
+    $h = New-Object SpyCut.Core.HotEntry
+    $h.Image = [string]$r.image; $h.Sha256 = [string](Get-Prop $r 'sha256'); if (-not $h.Sha256) { $h.Sha256 = $null }
+    $h.Size = [int64](Get-Prop $r 'size' 0); $h.CommandLine = [string](Get-Prop $r 'commandLine'); $h.MatchCommandLine = [bool](Get-Prop $r 'matchCommandLine' $false)
+    $h.ParentPid = [int](Get-Prop $r 'parentPid' 0); $h.ParentImage = [string](Get-Prop $r 'parentImage')
+    $ps = Get-Prop $r 'parentStartUtc'; if ($ps) { $h.ParentCreatedUtc = [datetime]::Parse($ps, $null, 'RoundtripKind').ToUniversalTime() }
+    $h.IncidentKey = [string](Get-Prop $r 'incidentKey'); $h.IncidentId = [string](Get-Prop $r 'incidentId')
+    $a = Get-Prop $r 'addedUtc'; $h.AddedUtc = if ($a) { [datetime]::Parse($a, $null, 'RoundtripKind').ToUniversalTime() } else { [datetime]::UtcNow }
+    $h.Relaunches = [int](Get-Prop $r 'relaunches' 0)
+    return $h
+}
+
+# ------------------------------------------------------------------ incidents
+function Find-STIncidentById {
+    <# In memory, or re-opened from its JSON report (e.g. a relaunch after the watcher restarted). #>
+    param([string]$Id)
+    if (-not $Id) { return $null }
+    foreach ($i in $script:Incidents.Values) { if ($i.id -eq $Id) { return $i } }
+    $json = Join-Path (Get-STPaths).Reports "$Id.json"
+    if (-not (Test-Path -LiteralPath $json)) { return $null }
+    try {
+        $i = [IO.File]::ReadAllText($json) | ConvertFrom-Json
+        $i | Add-Member -NotePropertyName reportBase -NotePropertyValue (Join-Path (Get-STPaths).Reports $Id) -Force
+        foreach ($n in 'dirty', 'written', 'notified') { $i | Add-Member -NotePropertyName $n -NotePropertyValue $true -Force }
+        foreach ($n in 'relaunches', 'quarantine', 'desktopCopies', 'events', 'actions', 'targets') { if (-not $i.PSObject.Properties[$n]) { $i | Add-Member -NotePropertyName $n -NotePropertyValue @() } }
+        $script:Incidents[[string]$i.key] = $i
+        return $i
+    } catch { return $null }
+}
+
+function New-STIncident {
+    param($Item, [string]$Mode, [string]$Key, [string]$Severity, [switch]$NoReportFile)
+    $e = $Item.Event; $d = $Item.Decision; $s = $Item.Snapshot; $r = $Item.Response
+    $img = if ($s -and $s.Image) { $s.Image } elseif ($d -and $d.Image) { $d.Image } elseif ($Item.Type -eq 'relaunch') { $e.NewProcessName } else { $e.ProcessName }
+    $pidv = if ($s -and $s.Pid) { $s.Pid } elseif ($Item.Type -eq 'relaunch') { $e.NewProcessId } else { $e.ProcessId }
+    $inc = [pscustomobject][ordered]@{
+        id = ''; key = $Key; severity = $Severity; kind = $Item.Type; mode = $Mode
+        firstUtc = ConvertTo-STIso $e.TimeUtc; lastUtc = ConvertTo-STIso $e.TimeUtc; detectedUtc = [datetime]::UtcNow.ToString('o')
+        process = [pscustomobject][ordered]@{
+            pid = $pidv; image = $img
+            commandLine = $(if ($s) { $s.CommandLine } else { $null })
+            startedUtc = $(if ($s) { ConvertTo-STIso $s.CreatedUtc } else { $null })
+            parentPid = $(if ($s) { $s.ParentPid } else { $null }); parentImage = $(if ($s) { $s.ParentImage } else { $null })
+            parentCommandLine = $(if ($s) { $s.ParentCommandLine } else { $null })
+            ancestry = $(if ($s) { @($s.Ancestry) } else { @() }); snapshotError = $(if ($s) { $s.Error } else { $null })
+            user = $(if ($e.SubjectDomain) { "$($e.SubjectDomain)\$($e.SubjectUser)" } else { $e.SubjectUser })
+            userSid = $(if ($s -and $s.UserSid) { $s.UserSid } else { $e.SubjectSid }); logonId = $e.LogonId
+            sessionId = $(if ($s) { $s.SessionId } else { $null })
+            signature = $null; sha256 = $null; size = $null; fileCreatedUtc = $null; downloadedFrom = $null
+        }
+        verdict = ''; targets = @(); events = @(); eventCount = 0; actions = @()
+        response = (ConvertFrom-STResponse $r)
+        enrichment = $null; quarantine = @(); relaunches = @(); desktopCopies = @()
+        reportBase = $null; dirty = $true; written = $false; notified = $false; liveDetection = $e.Live
+    }
+    $inc.reportBase = if ($NoReportFile) { $null } else { Get-STNewReportBase ([datetime]::UtcNow) }
+    $inc.id = if ($inc.reportBase) { Split-Path -Leaf $inc.reportBase } else { "incident-$pidv" }
+    $inc.actions = if ($r) { @(ConvertFrom-STResponseActions $r) } else { @(Get-STPlannedActions -Severity $Severity -Mode $Mode -Item $Item) }
+    return $inc
+}
+
 function Add-STIncidentItem {
-    <# Adds a pump item (alert / crossapp / verify-failed) to its incident. Returns the incident; .isNew on first event. #>
+    <# Adds a pump item (alert / crossapp / verify-failed / relaunch) to its incident. Returns the incident; .isNew on first event. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, [switch]$NoReportFile)
     $key = Get-STIncidentKey $Item
     $sev = Get-STSeverity $Item.Type
     $e = $Item.Event; $d = $Item.Decision
     $t = if ($d) { $d.Target } else { $null }
+    $isRelaunch = $Item.Type -eq 'relaunch'
+    $obj = if ($isRelaunch) { $e.NewProcessName } elseif ($d -and $d.ObjectName) { $d.ObjectName } else { $e.ObjectName }
     $evt = [pscustomobject][ordered]@{
-        timeUtc = $e.TimeUtc.ToString('o'); recordId = $e.RecordId; type = $Item.Type
-        object = $(if ($d -and $d.ObjectName) { $d.ObjectName } else { $e.ObjectName })
-        app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
+        timeUtc = ConvertTo-STIso $e.TimeUtc; recordId = $e.RecordId; type = $Item.Type
+        object = $obj; app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
         reason = $Item.Message; live = $e.Live
     }
+
     $inc = $script:Incidents[$key]
+    if (-not $inc -and $isRelaunch -and $Item.Hot) { $inc = Find-STIncidentById ([string]$Item.Hot.IncidentId) }
     $isNew = $false
     if (-not $inc) {
         $isNew = $true
-        $s = $Item.Snapshot
-        $inc = [pscustomobject][ordered]@{
-            id = ''; key = $key; severity = $sev; kind = $Item.Type; mode = $Mode
-            firstUtc = $e.TimeUtc.ToString('o'); lastUtc = $e.TimeUtc.ToString('o'); detectedUtc = [datetime]::UtcNow.ToString('o')
-            process = [pscustomobject][ordered]@{
-                pid = $e.ProcessId; image = $(if ($d -and $d.Image) { $d.Image } else { $e.ProcessName })
-                commandLine = $(if ($s) { $s.CommandLine } else { $null })
-                startedUtc = $(if ($s -and $s.CreatedUtc -ne [datetime]::MinValue) { $s.CreatedUtc.ToString('o') } else { $null })
-                parentPid = $(if ($s) { $s.ParentPid } else { $null }); parentImage = $(if ($s) { $s.ParentImage } else { $null })
-                parentCommandLine = $(if ($s) { $s.ParentCommandLine } else { $null })
-                ancestry = $(if ($s) { @($s.Ancestry) } else { @() }); snapshotError = $(if ($s) { $s.Error } else { $null })
-                user = $(if ($e.SubjectDomain) { "$($e.SubjectDomain)\$($e.SubjectUser)" } else { $e.SubjectUser })
-                userSid = $e.SubjectSid; logonId = $e.LogonId
-                signature = $null; sha256 = $null
-            }
-            verdict = ''; targets = @(); events = @(); eventCount = 0; actions = @()
-            reportBase = $null; dirty = $true; written = $false; liveDetection = $e.Live
-        }
-        $inc.reportBase = if ($NoReportFile) { $null } else { Get-STNewReportBase ([datetime]::UtcNow) }
-        $inc.id = if ($inc.reportBase) { Split-Path -Leaf $inc.reportBase } else { "incident-$($e.ProcessId)" }
-        $inc.actions = @(Get-STPlannedActions -Severity $sev -Mode $Mode -Item $Item)
-        Add-STEnrichment $inc
+        $inc = New-STIncident -Item $Item -Mode $Mode -Key $key -Severity $sev -NoReportFile:$NoReportFile
         $script:Incidents[$key] = $inc
+    }
+    if ($isRelaunch) {
+        $rr = ConvertFrom-STResponse $Item.Response
+        $inc.relaunches = @($inc.relaunches) + [pscustomobject][ordered]@{
+            timeUtc = ConvertTo-STIso $e.TimeUtc; pid = $e.NewProcessId; image = $e.NewProcessName; commandLine = $e.CommandLine
+            creatorPid = $e.ProcessId; creatorImage = $e.ParentProcessName; mechanism = $(if ($rr) { $rr.mechanism } else { $null })
+            match = $Item.Message; killed = $(if ($rr) { $rr.killed } else { $false }); eventToKillMs = $(if ($rr) { $rr.eventToKillMs } else { $null })
+        }
+        if (-not $isNew -and $Item.Response) { $inc.actions = @($inc.actions) + @(ConvertFrom-STResponseActions $Item.Response) }
     }
     if ($sev -eq 'high' -and $inc.severity -ne 'high') { $inc.severity = 'high'; $inc.kind = $Item.Type; $inc.dirty = $true }
     $inc.eventCount++
-    $inc.lastUtc = $e.TimeUtc.ToString('o')
+    $inc.lastUtc = ConvertTo-STIso $e.TimeUtc
     if (@($inc.events).Count -lt $script:MaxEventsPerIncident) { $inc.events = @($inc.events) + $evt }
-    $tgt = if ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
-    if (@($inc.targets) -notcontains $tgt) { $inc.targets = @($inc.targets) + $tgt }
+    if (-not $isRelaunch) {
+        $tgt = if ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
+        if (@($inc.targets) -notcontains $tgt) { $inc.targets = @($inc.targets) + $tgt }
+    }
     $inc.verdict = Get-STVerdictLine $inc
     $inc.dirty = $true
     $inc | Add-Member -NotePropertyName isNew -NotePropertyValue $isNew -Force
@@ -96,6 +214,7 @@ function Add-STIncidentItem {
 }
 
 function Get-STPlannedActions {
+    <# Actions for items that did not go through the responder (low severity, backlog replay, responder off). #>
     param([string]$Severity, [string]$Mode, $Item)
     $now = [datetime]::UtcNow.ToString('o')
     if ($Severity -eq 'low') {
@@ -108,41 +227,173 @@ function Get-STPlannedActions {
     if ($Mode -eq 'Test') {
         return [pscustomobject]@{ utc = $now; action = 'none (Test mode)'; result = "Armed mode would $what" }
     }
-    return [pscustomobject]@{ utc = $now; action = 'none'; result = "response actions are not implemented yet (milestone 3); Armed mode will $what" }
-}
-
-function Add-STEnrichment {
-    <# Signature and hash of the offender image. Bounded: skipped for files over 256 MB. #>
-    param($Incident)
-    $img = $Incident.process.image
-    try {
-        if ($img -and [IO.File]::Exists($img) -and (New-Object IO.FileInfo $img).Length -lt 256MB) {
-            $r = [StealerTrap.Core.Authenticode]::Verify($img)
-            $Incident.process.signature = if ($r.SignerName) { "$($r.Status) ($($r.Kind), signer: $($r.SignerName))" } else { "$($r.Status)" }
-            $Incident.process.sha256 = (Get-FileHash -LiteralPath $img -Algorithm SHA256).Hash
-        }
-    } catch { $Incident.process.signature = "could not check: $($_.Exception.Message)" }
+    return [pscustomobject]@{ utc = $now; action = 'none'; result = "no response was run for this event ($($Item.Message))" }
 }
 
 function Get-STVerdictLine {
     param($Incident)
     $p = $Incident.process
     $sig = if ($p.signature -and $p.signature -match '^Valid') { 'Signed' } elseif ($p.signature) { 'Unsigned/unverified' } else { 'Unknown' }
+    if ($Incident.kind -eq 'verify-failed') { $sig = 'Tampered or wrongly signed' }
     $what = (@($Incident.targets) | Select-Object -First 3) -join '; '
     if (@($Incident.targets).Count -gt 3) { $what += " (+$(@($Incident.targets).Count - 3) more)" }
+    if (-not $what -and $Incident.kind -eq 'relaunch') { $what = 'nothing yet (it was started again after being killed)' }
+    $r = $Incident.response
     $tail = if ($Incident.severity -eq 'low') { 'Low severity: reported only.' }
-            elseif ($Incident.mode -eq 'Test') { 'Test mode: no action taken.' }
-            else { 'Response not implemented yet (milestone 3).' }
+            elseif ($Incident.mode -eq 'Test') { 'Test mode: no action taken (Armed mode would kill it and block the network).' }
+            elseif ($r -and $r.armed) {
+                $k = if ($r.offenderProtected) { 'Protected Windows process: not killed' }
+                     elseif ($r.offenderGone) { 'Process had already exited' }
+                     elseif ($r.killed) { 'Process killed' } else { 'KILL FAILED (process left suspended)' }
+                $n = if ($r.lockdownOk -or $r.lockdownAlreadyActive) { 'network blocked' }
+                     elseif (@($Incident.actions | Where-Object { $_.action -eq 'disable adapters' -and $_.result -like 'ok*' }).Count) { 'network adapters disabled' }
+                     elseif ($r.lockdownAttempted) { 'NETWORK LOCKDOWN FAILED' } else { 'network not blocked' }
+                "$k, $n."
+            } else { 'No response was run.' }
+    $rl = @($Incident.relaunches).Count
+    if ($rl) { $tail += " Restarted $rl time(s) and stopped again." }
     return "$sig process '$($p.image)' (PID $($p.pid)) read $what. $tail"
 }
 
+# ------------------------------------------------------------------ enrichment (after containment)
+function Find-STPersistence {
+    <#
+        Autostart entries that reference the image: Run/RunOnce (machine + loaded user hives),
+        Startup folders, scheduled tasks, services, WMI command-line consumers.
+        match = path (full path found) | name (only the file name).
+    #>
+    param([Parameter(Mandatory)][string]$Image)
+    $name = [IO.Path]::GetFileName($Image)
+    $out = New-Object System.Collections.Generic.List[object]
+    function Test-Ref([string]$Text) {
+        if (-not $Text) { return $null }
+        if ($Text.IndexOf($Image, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return 'path' }
+        if ($Text -match ('(?i)(^|[\\/"\s])' + [regex]::Escape($name) + '($|["\s,])')) { return 'name' }
+        return $null
+    }
+    function Add([string]$Type, [string]$Where, [string]$Entry, [string]$Cmd, [string]$M) { $out.Add([pscustomobject][ordered]@{ type = $Type; location = $Where; name = $Entry; command = $Cmd; match = $M }) }
+
+    $runKeys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    $hives = @(@{ Root = [Microsoft.Win32.Registry]::LocalMachine; Label = 'HKLM' })
+    try { foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { if ($sid -match '^S-1-(5-21|12-1)-[\d-]+$') { $hives += @{ Root = [Microsoft.Win32.Registry]::Users.OpenSubKey($sid); Label = "HKU\$sid" } } } } catch { }
+    foreach ($h in $hives) {
+        if (-not $h.Root) { continue }
+        foreach ($rk in $runKeys) {
+            try {
+                $k = $h.Root.OpenSubKey($rk); if (-not $k) { continue }
+                foreach ($v in $k.GetValueNames()) { $c = [string]$k.GetValue($v); $m = Test-Ref $c; if ($m) { Add 'Run key' "$($h.Label)\$rk" $v $c $m } }
+                $k.Close()
+            } catch { }
+        }
+    }
+    try {
+        $svc = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
+        foreach ($n in $svc.GetSubKeyNames()) {
+            $k = $svc.OpenSubKey($n); if (-not $k) { continue }
+            $c = [string]$k.GetValue('ImagePath', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $k.Close()
+            $m = Test-Ref $c; if ($m) { Add 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c $m }
+        }
+        $svc.Close()
+    } catch { }
+    $startups = @([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonStartup))
+    try {
+        foreach ($u in Get-STUserProfiles) {
+            $ad = if ($u.HiveLoaded) { (Get-STUserFolders -User $u).AppData } else { Join-Path $u.ProfilePath 'AppData\Roaming' }
+            $startups += Join-Path $ad 'Microsoft\Windows\Start Menu\Programs\Startup'
+        }
+    } catch { }
+    $shell = $null; try { $shell = New-Object -ComObject WScript.Shell } catch { }
+    foreach ($dir in ($startups | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($f in Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue) {
+            $text = $null
+            if ($f.Extension -ieq '.lnk' -and $shell) { try { $l = $shell.CreateShortcut($f.FullName); $text = "$($l.TargetPath) $($l.Arguments)" } catch { } }
+            elseif ($f.Length -lt 64KB) { try { $text = [IO.File]::ReadAllText($f.FullName) } catch { } }
+            if ($f.FullName -ieq $Image) { $text = $Image }
+            $m = Test-Ref $text; if ($m) { Add 'Startup folder' $dir $f.Name $text $m }
+        }
+    }
+    try {
+        $ts = New-Object -ComObject Schedule.Service; $ts.Connect()
+        $stack = New-Object System.Collections.Stack; $stack.Push($ts.GetFolder('\'))
+        while ($stack.Count) {
+            $fo = $stack.Pop()
+            foreach ($sub in @($fo.GetFolders(0))) { $stack.Push($sub) }
+            foreach ($t in @($fo.GetTasks(1))) {
+                try {
+                    foreach ($a in @($t.Definition.Actions)) {
+                        if ($a.Type -ne 0) { continue }
+                        $c = "$($a.Path) $($a.Arguments)"; $m = Test-Ref $c
+                        if ($m) { Add 'Scheduled task' $fo.Path $t.Path $c $m }
+                    }
+                } catch { }
+            }
+        }
+    } catch { }
+    try {
+        foreach ($c in @(Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction Stop)) {
+            $cmd = "$($c.ExecutablePath) $($c.CommandLineTemplate)"; $m = Test-Ref $cmd
+            if ($m) { Add 'WMI subscription' 'root\subscription' $c.Name $cmd $m }
+        }
+    } catch { }
+    return $out.ToArray()
+}
+
+function Get-STLogonInfo {
+    <# Logon type / source of the offender's logon session (Security 4624). #>
+    param([string]$LogonId)
+    if (-not $LogonId -or $LogonId -notmatch '^0x[0-9a-fA-F]+$') { return $null }
+    $lo = '0x' + $LogonId.Substring(2).ToLowerInvariant(); $up = '0x' + $LogonId.Substring(2).ToUpperInvariant()
+    $q = "*[System[EventID=4624] and EventData[Data[@Name='TargetLogonId']='$lo' or Data[@Name='TargetLogonId']='$up']]"
+    try { $ev = Get-WinEvent -LogName Security -FilterXPath $q -MaxEvents 1 -ErrorAction Stop } catch { return $null }
+    $x = [xml]$ev.ToXml(); $data = @{}
+    foreach ($n in $x.Event.EventData.Data) { $data[$n.Name] = $n.'#text' }
+    $types = @{ '2' = 'interactive (console)'; '3' = 'network'; '4' = 'batch (scheduled task)'; '5' = 'service'; '7' = 'unlock'; '8' = 'network (cleartext)'; '9' = 'new credentials (runas /netonly)'; '10' = 'remote interactive (RDP)'; '11' = 'cached interactive' }
+    [pscustomobject][ordered]@{
+        logonUtc = $ev.TimeCreated.ToUniversalTime().ToString('o'); logonType = "$($data['LogonType']) $($types[[string]$data['LogonType']])"
+        account = "$($data['TargetDomainName'])\$($data['TargetUserName'])"; sourceIp = $data['IpAddress']; workstation = $data['WorkstationName']
+        authPackage = $data['AuthenticationPackageName']; process = $data['ProcessName']
+    }
+}
+
+function Invoke-STIncidentEnrichment {
+    <# Everything that may take seconds; runs after the threat is contained. $Pump: for 4688 children. #>
+    param([Parameter(Mandatory)]$Incident, $Pump)
+    $p = $Incident.process; $img = $p.image
+    $en = [ordered]@{ persistence = @(); logon = $null; sessions = @(); spawned = @(); errors = @() }
+    try {
+        if ($img -and [IO.File]::Exists($img)) {
+            $fi = New-Object IO.FileInfo $img
+            $p.size = $fi.Length; $p.fileCreatedUtc = $fi.CreationTimeUtc.ToString('o')
+            $r = [SpyCut.Core.Authenticode]::Verify($img)
+            $p.signature = if ($r.SignerName) { "$($r.Status) ($($r.Kind), signer: $($r.SignerName))" } else { "$($r.Status)" }
+            if ($fi.Length -lt 512MB) { $p.sha256 = (Get-FileHash -LiteralPath $img -Algorithm SHA256).Hash }
+            $mw = Get-STZoneIdentifier $img
+            if ($mw) { $p.downloadedFrom = [pscustomobject]@{ zoneId = $mw.zoneId; hostUrl = $mw.hostUrl; referrerUrl = $mw.referrerUrl } }
+        } elseif ($img) { $p.signature = 'file not found (already removed?)' }
+    } catch { $en.errors += "file: $($_.Exception.Message)" }
+    try { if ($img) { $en.persistence = @(Find-STPersistence -Image $img) } } catch { $en.errors += "persistence: $($_.Exception.Message)" }
+    try { $en.logon = Get-STLogonInfo $p.logonId } catch { $en.errors += "logon: $($_.Exception.Message)" }
+    try { $en.sessions = @([SpyCut.Core.Sessions]::List() | ForEach-Object { [pscustomobject]@{ id = $_.SessionId; state = $_.State; user = $_.User; protocol = $_.Protocol; client = $_.ClientName; clientAddress = $_.ClientAddress } }) } catch { }
+    try {
+        if ($Pump -and $p.pid) {
+            $created = if ($p.startedUtc) { [Nullable[datetime]]([datetime]::Parse($p.startedUtc, $null, 'RoundtripKind').ToUniversalTime()) } else { [Nullable[datetime]]$null }
+            $en.spawned = @($Pump.Map.ChildrenOf([int]$p.pid, $created) | ForEach-Object { [pscustomobject]@{ utc = ConvertTo-STIso $_.CreatedUtc; pid = $_.Pid; image = $_.Image; commandLine = $_.CommandLine } })
+        }
+    } catch { $en.errors += "spawned: $($_.Exception.Message)" }
+    $Incident.enrichment = [pscustomobject]$en
+    $Incident.verdict = Get-STVerdictLine $Incident
+    $Incident.dirty = $true
+}
+
+# ------------------------------------------------------------------ report text
 function Format-STIncidentText {
     param([Parameter(Mandatory)]$Incident)
-    $i = $Incident; $p = $i.process
+    $i = $Incident; $p = $i.process; $r = Get-Prop $i 'response'; $en = Get-Prop $i 'enrichment'
     $sb = New-Object Text.StringBuilder
     $L = { param($s) [void]$sb.AppendLine($s) }
     $loc = { param($u) if ($u) { ([datetime]::Parse($u, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss.fff') } else { '-' } }
-    & $L "StealerTrap ALERT  ($($i.severity) severity, mode: $($i.mode))"
+    & $L "SpyCut ALERT  ($($i.severity) severity, mode: $($i.mode))"
     & $L ('=' * 78)
     & $L ''
     & $L '1. VERDICT'
@@ -158,36 +409,81 @@ function Format-STIncidentText {
     & $L "   Started:        $(& $loc $p.startedUtc)"
     & $L "   Signature:      $($p.signature)"
     & $L "   SHA-256:        $($p.sha256)"
-    & $L "   User:           $($p.user)  ($($p.userSid), logon $($p.logonId))"
+    if (Get-Prop $p 'size') { & $L "   Size:           $($p.size) bytes, file created $(& $loc $p.fileCreatedUtc)" }
+    $dl = Get-Prop $p 'downloadedFrom'
+    if ($dl) { & $L "   Downloaded from: $($dl.hostUrl)$(if ($dl.referrerUrl) { "  (page: $($dl.referrerUrl))" })  [zone $($dl.zoneId)]" }
+    & $L "   User:           $($p.user)  ($($p.userSid), logon $($p.logonId), session $(Get-Prop $p 'sessionId'))"
     & $L "   Parent:         $($p.parentPid)  $($p.parentImage)"
     & $L "   Parent cmdline: $($p.parentCommandLine)"
     if (@($p.ancestry).Count) { & $L "   Ancestry:       $((@($p.ancestry) | ForEach-Object { $_ -replace '\|', ' ' }) -join '  <-  ')" }
     if ($p.snapshotError) { & $L "   Note:           $($p.snapshotError)" }
+    if ($en -and $en.logon) { & $L "   Logon session:  $($en.logon.logonType), account $($en.logon.account), from $($en.logon.sourceIp) $($en.logon.workstation) at $(& $loc $en.logon.logonUtc)" }
+    if ($r -and @($r.connections).Count) {
+        & $L '   Network connections at detection:'
+        foreach ($c in @($r.connections) | Select-Object -First 30) { & $L "     PID $($c.pid)  $($c.local) -> $($c.remote)  $($c.state)" }
+    }
+    if ($r -and @($r.members | Where-Object { $_.role -ne 'offender' }).Count) {
+        & $L '   Related processes:'
+        foreach ($m in @($r.members | Where-Object { $_.role -ne 'offender' })) {
+            & $L "     $($m.role) PID $($m.pid)  $($m.image)  [$(if ($m.killed) { 'killed' } elseif ($m.frozen) { 'was frozen' } else { 'running' })]$(if ($m.note) { " - $($m.note)" })"
+        }
+    }
+    if ($en -and @($en.spawned).Count) {
+        & $L '   Processes it started:'
+        foreach ($c in @($en.spawned) | Select-Object -First 20) { & $L "     $(& $loc $c.utc)  PID $($c.pid)  $($c.commandLine)" }
+    }
+    if ($en -and @($en.persistence).Count) {
+        & $L '   AUTOSTART ENTRIES pointing to this file (remove them):'
+        foreach ($x in @($en.persistence)) { & $L "     [$($x.type)] $($x.location) : $($x.name)  ->  $($x.command)$(if ($x.match -eq 'name') { '  (file name match only)' })" }
+    }
     & $L ''
     & $L "4. TIMELINE ($($i.eventCount) event(s); first $(@($i.events).Count) listed)"
     foreach ($e in @($i.events)) { & $L "   $(& $loc $e.timeUtc)  $($e.type)  $($e.object)" ; if ($e.reason) { & $L "        reason: $($e.reason)" } }
+    foreach ($x in @(Get-Prop $i 'relaunches' @())) {
+        & $L "   $(& $loc $x.timeUtc)  RELAUNCH  PID $($x.pid) $($x.image)"
+        & $L "        started by: $($x.creatorImage) (PID $($x.creatorPid)) - $($x.mechanism)"
+    }
     & $L ''
     & $L '5. ACTIONS TAKEN'
     foreach ($a in @($i.actions)) { & $L "   $(& $loc $a.utc)  $($a.action): $($a.result)" }
+    if ($r -and $r.armed -and $r.eventToKillMs -ge 0) {
+        & $L ("   Timing from the audit event: freeze {0} ms, kill {1} ms, network blocked {2} ms." -f $r.eventToFreezeMs, $r.eventToKillMs, $(if ($r.eventToLockdownMs -ge 0) { $r.eventToLockdownMs } else { '-' }))
+    }
+    foreach ($q in @(Get-Prop $i 'quarantine' @())) {
+        & $L "   quarantine: $($q.status) - $($q.originalPath)$(if ($q.reason) { " ($($q.reason))" })$(if ($q.quarantinePath) { " -> $($q.quarantinePath)" })"
+    }
     & $L ''
     & $L '6. WHAT TO DO NOW'
     if ($i.severity -eq 'low') {
         & $L '   A known, validly signed app read another app''s data (e.g. a browser importing passwords).'
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
-        & $L '   - Run a full Microsoft Defender Offline scan.'
-        & $L '   - Delete the file shown above and any autostart entry that points to it.'
+        & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
+        & $L '   - Delete the file shown above and every autostart entry listed for it.'
         & $L '   - If the theft may have succeeded, from ANOTHER device: change your passwords;'
-        & $L '     Telegram: Settings > Devices > terminate other sessions; Discord: change password;'
+        & $L '     Telegram: Settings > Devices > terminate other sessions; Discord: change password (revokes the token);'
         & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'
+        if ($r -and $r.armed -and ($r.lockdownOk -or $r.lockdownAlreadyActive)) {
+            & $L '   - The network stays OFF until you restore it. Restore only after reading this report:'
+            & $L '     double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for'
+            & $L '     administrator rights), or from an elevated prompt:'
+            & $L '     netsh advfirewall firewall set rule group="SpyCut" new enable=no'
+        }
     }
     & $L ''
     & $L '7. COULD THIS BE A FALSE POSITIVE?'
     & $L '   Is the process signed by a vendor you know? Did you just install or update it? Is it a backup,'
-    & $L '   sync or security tool? If so it can be whitelisted (path + signature) from the Restore UI (milestone 4).'
+    & $L '   sync or security tool? If so it can be whitelisted (path + signature) from the Restore UI.'
+    & $L '   A quarantined file is kept (not deleted) and can be restored from there.'
     & $L ''
     & $L "Incident id: $($i.id)   detected: $(& $loc $i.detectedUtc)"
     return $sb.ToString()
+}
+
+function Get-STIncidentJson {
+    param([Parameter(Mandatory)]$Incident)
+    $copy = $Incident | Select-Object -Property * -ExcludeProperty dirty, written, isNew, reportBase, notified
+    return ($copy | ConvertTo-Json -Depth 8)
 }
 
 function Write-STIncidentReport {
@@ -197,10 +493,11 @@ function Write-STIncidentReport {
     Assert-STRuntimePath $txt; Assert-STRuntimePath $json
     $dir = Split-Path -Parent $txt
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $enc = New-Object Text.UTF8Encoding($true)     # BOM so Notepad shows non-ASCII paths correctly
-    [IO.File]::WriteAllText($txt, (Format-STIncidentText $Incident), $enc)
-    $copy = $Incident | Select-Object -Property * -ExcludeProperty dirty, written, isNew, reportBase
-    [IO.File]::WriteAllText($json, ($copy | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+    $text = Format-STIncidentText $Incident
+    $jsonText = Get-STIncidentJson $Incident
+    [IO.File]::WriteAllText($txt, $text, (New-Object Text.UTF8Encoding($true)))     # BOM so Notepad shows non-ASCII paths correctly
+    [IO.File]::WriteAllText($json, $jsonText, (New-Object Text.UTF8Encoding($false)))
+    if ($script:DesktopEnabled) { try { Publish-STIncidentToDesktops -Incident $Incident -Text $text -Json $jsonText } catch { Write-STLog ERROR "desktop copy failed: $_" } }
     $Incident.dirty = $false; $Incident.written = $true
 }
 
@@ -214,6 +511,209 @@ function Sync-STIncidentReports {
     }
 }
 
+# ------------------------------------------------------------------ Desktop copies, message box, event log
+function Get-STSessionDesktops {
+    <# Interactive sessions with their user's Desktop folder (from the user's own hive; cached 10 min). #>
+    $out = @()
+    $profiles = $null
+    foreach ($s in [SpyCut.Core.Sessions]::List()) {
+        if (-not $s.UserSid) { continue }
+        $c = $script:DesktopCache[$s.UserSid]
+        if (-not $c -or ([datetime]::UtcNow - $c.Utc).TotalMinutes -gt 10) {
+            if (-not $profiles) { $profiles = @(Get-STUserProfiles) }
+            $u = $profiles | Where-Object { $_.Sid -eq $s.UserSid } | Select-Object -First 1
+            if (-not $u) { continue }
+            $c = @{ Utc = [datetime]::UtcNow; Desktop = (Get-STUserFolders -User $u).Desktop }
+            $script:DesktopCache[$s.UserSid] = $c
+        }
+        $out += [pscustomobject]@{ SessionId = $s.SessionId; State = $s.State; UserSid = $s.UserSid; User = $s.User; Desktop = $c.Desktop }
+    }
+    return $out
+}
+
+function Publish-STIncidentToDesktops {
+    <#
+        Copies the report to the Desktop of every logged-on user, written with THAT USER's rights
+        (WTSQueryUserToken + impersonation): a redirected or junctioned Desktop can never turn this into
+        a privileged write. One copy per user, rewritten as the incident grows.
+    #>
+    param([Parameter(Mandatory)]$Incident, [string]$Text, [string]$Json)
+    $leaf = Split-Path -Leaf $Incident.reportBase
+    $copies = @($Incident.desktopCopies)
+    $bytesTxt = (New-Object Text.UTF8Encoding($true)).GetPreamble() + [Text.Encoding]::UTF8.GetBytes($Text)
+    $bytesJson = [Text.Encoding]::UTF8.GetBytes($Json)
+    $doneSids = @{}
+    foreach ($d in Get-STSessionDesktops) {
+        if (-not $d.Desktop -or $doneSids.ContainsKey($d.UserSid)) { continue }
+        $doneSids[$d.UserSid] = 1
+        $prev = $copies | Where-Object { $_.userSid -eq $d.UserSid } | Select-Object -First 1
+        $txt = Join-Path $d.Desktop "$leaf.txt"; $json = Join-Path $d.Desktop "$leaf.json"
+        $e1 = [SpyCut.Core.Sessions]::WriteFileAsUser($d.SessionId, $d.UserSid, $txt, [byte[]]$bytesTxt, [bool]$prev)
+        $e2 = [SpyCut.Core.Sessions]::WriteFileAsUser($d.SessionId, $d.UserSid, $json, [byte[]]$bytesJson, [bool]$prev)
+        if (-not $prev) {
+            $copies += [pscustomobject]@{ userSid = $d.UserSid; user = $d.User; path = $txt; ok = (-not $e1); error = $(if ($e1) { $e1 } elseif ($e2) { "json: $e2" } else { $null }) }
+            if ($e1) { Write-STLog WARN "desktop report for $($d.User) not written: $e1" }
+        }
+    }
+    $Incident.desktopCopies = $copies
+}
+
+function Get-STAlertText {
+    param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
+    $p = $Incident.process; $r = $Incident.response
+    $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
+    $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report on your Desktop: $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
+    if ($Incident.severity -eq 'low') {
+        return @{ Title = 'SpyCut: one app read another app''s saved data'
+                  Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }
+    }
+    if ($Incident.mode -ne 'Armed' -or -not $r -or -not $r.armed) {
+        return @{ Title = 'SpyCut (Test mode): suspicious access to saved passwords'
+                  Text = "A program read your saved passwords or session data:`n  $($p.image)`n  $what`n`nTest mode: nothing was stopped. In Armed mode it would have been killed and the network blocked.`nRead $report." }
+    }
+    $net = if ($r.lockdownOk -or $r.lockdownAlreadyActive) { 'The network is now OFF to block the upload.' } else { 'WARNING: the network could not be blocked.' }
+    $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { 'The program had already exited.' } else { 'The program could NOT be stopped.' }
+    $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for administrator rights)' }
+    return @{ Title = 'SpyCut: possible password theft stopped'
+              Text = "A program read your saved passwords or session data:`n  $($p.image)`n  $what`n`n$k $net`n`nRead $report.`nTo get the network back after reading it: $hint." }
+}
+
+function Send-STIncidentAlert {
+    <# One non-blocking message box per active session (WTSSendMessage from the SYSTEM watcher). #>
+    param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
+    if ($Incident.notified -or -not $script:MessageBoxEnabled) { return 0 }
+    $m = Get-STAlertText -Incident $Incident -RestoreHint $RestoreHint
+    $n = 0
+    foreach ($s in [SpyCut.Core.Sessions]::List()) {
+        if ($s.State -ne 'Active') { continue }
+        if ([SpyCut.Core.Sessions]::SendMessage($s.SessionId, $m.Title, $m.Text)) { $n++ }
+    }
+    $Incident.notified = $true
+    return $n
+}
+
+function Write-STEventLogEntry {
+    <# Application log, source SpyCut. Ids: 2001 low, 3001 high (Armed), 3002 high (Test), 3010 relaunch, 3100 tamper/health. #>
+    param([Parameter(Mandatory)][int]$Id, [Parameter(Mandatory)][string]$Message, [ValidateSet('Information', 'Warning', 'Error')][string]$Type = 'Warning')
+    if (-not $script:EventLogEnabled) { return }
+    try {
+        if ($Message.Length -gt 31000) { $Message = $Message.Substring(0, 31000) + ' [...]' }
+        [Diagnostics.EventLog]::WriteEntry($script:EventSource, $Message, [Diagnostics.EventLogEntryType]$Type, $Id)
+    } catch { Write-STLog WARN "event log write failed: $($_.Exception.Message)" }
+}
+
+function Write-STIncidentEventLog {
+    param([Parameter(Mandatory)]$Incident, [switch]$Relaunch)
+    $id = if ($Relaunch) { 3010 } elseif ($Incident.severity -eq 'low') { 2001 } elseif ($Incident.mode -eq 'Armed') { 3001 } else { 3002 }
+    $type = if ($Incident.severity -eq 'low') { 'Warning' } else { 'Error' }
+    Write-STEventLogEntry -Id $id -Type $type -Message ("$($Incident.verdict)`r`n`r`n" + (Get-STIncidentJson $Incident))
+}
+
+# ------------------------------------------------------------------ state.json: lockdown record, hotlist, quarantine
+function Save-STResponseState {
+    <# Lockdown record (extended, never restarted), relaunch hotlist (while a lockdown is active), quarantine records. #>
+    param([string]$IncidentId, $Response, [object[]]$Adapters = @(), $Hotlist, [object[]]$Quarantine = @())
+    $paths = Get-STPaths
+    Invoke-STLocked {
+        $state = Read-STJson $paths.State
+        if (-not $state) { $state = [pscustomobject]@{ schemaVersion = 1; armed = @() } }
+        $lockedNow = $Response -and $Response.Armed -and ($Response.LockdownOk -or @($Adapters | Where-Object { $_.ok }).Count)
+        if ($lockedNow) {
+            $method = if ($Response.LockdownOk) { 'firewall' } else { 'adapters' }
+            $rules = if ($Response.Lockdown) { [string[]]@($Response.Lockdown.RulesEnabled) } else { @() }
+            $prof = if ($Response.Lockdown) { [int[]]@($Response.Lockdown.ProfilesTurnedOn) } else { @() }
+            [void](Set-STLockdownRecord -State $state -IncidentId $IncidentId -Method $method -Rules $rules -ProfilesTurnedOn $prof -Adapters $Adapters)
+        }
+        if ($Hotlist -and (Test-STLockdownActive $state)) {
+            $state | Add-Member -NotePropertyName hotlist -NotePropertyValue @($Hotlist.Snapshot() | ForEach-Object { ConvertTo-STHotRecord $_ }) -Force
+        }
+        if (@($Quarantine).Count) {
+            $q = @(); if ($state.PSObject.Properties['quarantine']) { $q = @($state.quarantine) }
+            foreach ($x in $Quarantine) { if ($x -and $x.status -in 'quarantined', 'locked') { $q += $x } }
+            $state | Add-Member -NotePropertyName quarantine -NotePropertyValue $q -Force
+        }
+        Save-STJson -InputObject $state -Path $paths.State -Depth 12
+    }
+}
+
+# ------------------------------------------------------------------ orchestration (called by the watcher per item)
+function Invoke-STIncidentPipeline {
+    <#
+        Everything after containment for one pump item. Order: adapter fallback -> state -> report +
+        Desktop -> message box -> event log -> enrichment -> quarantine -> report update.
+        Returns the incident.
+    #>
+    param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, $Pump, $Options)
+    $inc = Add-STIncidentItem -Item $Item -Mode $Mode
+    $r = $Item.Response
+    $relaunch = $Item.Type -eq 'relaunch'
+    # A further event of a known incident: the 1-second flush (Sync-STIncidentReports) rewrites the report.
+    if (-not $inc.isNew -and -not $r -and -not $relaunch) { return $inc }
+    $adapters = @()
+
+    # 1. fallback: firewall lockdown failed -> disable adapters (slow, CIM; only when needed)
+    if ($r -and $r.Armed -and $r.LockdownAttempted -and -not $r.LockdownOk -and -not $r.LockdownAlreadyActive) {
+        try {
+            $adapters = @(Invoke-STAdapterLockdown)
+            $ok = @($adapters | Where-Object { $_.ok })
+            $inc.actions = @($inc.actions) + [pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); action = 'disable adapters'
+                result = $(if ($ok.Count) { "ok - $(($ok | ForEach-Object { $_.name }) -join ', ')" } else { "FAILED - $(($adapters | ForEach-Object { $_.error }) -join '; ')" }) }
+            if ($ok.Count) { $Pump.Responder.LockdownActive = $true }
+        } catch { $inc.actions = @($inc.actions) + [pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); action = 'disable adapters'; result = "FAILED - $($_.Exception.Message)" } }
+        $inc.verdict = Get-STVerdictLine $inc
+    }
+
+    # 2. hotlist <-> incident link, state.json
+    if ($r -and $r.Armed -and $Pump) {
+        if ($r.Key) { [void]$Pump.Hot.SetIncidentId($r.Key, $inc.id) }
+        try { Save-STResponseState -IncidentId $inc.id -Response $r -Adapters $adapters -Hotlist $Pump.Hot } catch { Write-STLog ERROR "state update failed: $_" }
+    }
+
+    # 3. report (+ Desktop copies), message box, event log
+    Write-STIncidentReport $inc
+    if ($inc.isNew -and -not $relaunch) {
+        $hint = if ($Options -and $Options.restoreShortcut) { "double-click the '$($Options.restoreShortcut)' shortcut on your Desktop" } else { $null }
+        try { [void](Send-STIncidentAlert -Incident $inc -RestoreHint $hint) } catch { Write-STLog ERROR "message box failed: $_" }
+    }
+    if ($inc.isNew -or $relaunch) { Write-STIncidentEventLog -Incident $inc -Relaunch:$relaunch }
+
+    # 4. enrichment
+    if ($inc.isNew) {
+        try { Invoke-STIncidentEnrichment -Incident $inc -Pump $Pump } catch { Write-STLog ERROR "enrichment failed: $_" }
+        if ($Pump -and $inc.process.sha256 -and $inc.process.image) { $Pump.Hot.SetHash([string]$inc.process.image, [string]$inc.process.sha256, [int64]$inc.process.size) }
+    }
+
+    # 5. quarantine: killed images (Armed, option on) or what would be quarantined (Test)
+    $doQ = [bool]$r -and ($null -eq $Options -or $Options.quarantine)
+    if ($doQ) {
+        $images = @()
+        foreach ($m in @($r.Members)) {
+            $eligibleRole = $m.Role -eq 'offender' -or ($m.Role -eq 'ancestor' -and ($m.Killed -or (-not $r.Armed -and -not $m.Note)))
+            if ($eligibleRole -and $m.Image -and ((-not $r.Armed) -or $m.Killed)) { $images += [string]$m.Image }
+        }
+        if ($r.OffenderGone -and $r.Offender -and $r.Offender.Image) { $images += [string]$r.Offender.Image }
+        $qrecs = @()
+        foreach ($img in ($images | Select-Object -Unique)) {
+            if (@($inc.quarantine | Where-Object { $_.originalPath -eq $img -and $_.status -in 'quarantined', 'locked' }).Count) { continue }
+            # A killed process may need a moment until its image is unmapped.
+            $q = $null
+            for ($try = 0; $try -lt 3; $try++) {
+                $q = Invoke-STQuarantine -Image $img -IncidentId $inc.id -Filter $(if ($Pump) { $Pump.Filter } else { $null }) -Test:(-not $r.Armed)
+                if ($q.status -ne 'locked' -or -not $r.Armed) { break }
+                Start-Sleep -Milliseconds 300
+            }
+            $qrecs += $q
+            $inc.quarantine = @($inc.quarantine) + $q
+        }
+        if ($r.Armed -and @($qrecs | Where-Object { $_.status -in 'quarantined', 'locked' }).Count) {
+            try { Save-STResponseState -IncidentId $inc.id -Quarantine $qrecs } catch { Write-STLog ERROR "state (quarantine) update failed: $_" }
+        }
+    }
+    $inc.verdict = Get-STVerdictLine $inc
+    Write-STIncidentReport $inc
+    return $inc
+}
+
 function Write-STSystemAlert {
     <# Alerts that are not about a process: tampering with the tool, audit policy, SACLs. #>
     param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @())
@@ -222,13 +722,17 @@ function Write-STSystemAlert {
     Assert-STRuntimePath $txt
     $dir = Split-Path -Parent $txt
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $body = @("StealerTrap ALERT  (tamper / health)", ('=' * 78), '', $Title, '') + ($Details | ForEach-Object { "  - $_" }) +
-            @('', 'If you did not change StealerTrap yourself, something on this PC is trying to disable it.',
-              'Run a full Microsoft Defender Offline scan. Reinstall StealerTrap afterwards.')
+    $body = @("SpyCut ALERT  (tamper / health)", ('=' * 78), '', $Title, '') + ($Details | ForEach-Object { "  - $_" }) +
+            @('', 'If you did not change SpyCut yourself, something on this PC is trying to disable it.',
+              'Run a full Microsoft Defender Offline scan. Reinstall SpyCut afterwards.')
     [IO.File]::WriteAllText($txt, ($body -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
     Write-STLog ALERT "$Title $(($Details -join '; '))"
+    Write-STEventLogEntry -Id 3100 -Type Error -Message ("$Title`r`n" + ($Details -join "`r`n"))
     return $txt
 }
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
-    Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine
+    Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine, Enable-STIncidentOutputs,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STLogonInfo,
+    Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
+    Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById

@@ -4,7 +4,7 @@
     powershell.exe, like a stealer's Telegram module. Nothing is written or sent anywhere.
 
 .DESCRIPTION
-    Run as your normal user while StealerTrap is installed. Uses the installer location
+    Run as your normal user while SpyCut is installed. Uses the installer location
     (%APPDATA%\Telegram Desktop) unless -TdataPath points to a portable install's tdata folder.
     Expected: an alert report naming powershell.exe and Telegram Desktop.
 #>

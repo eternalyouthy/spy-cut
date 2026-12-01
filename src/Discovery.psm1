@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    StealerTrap - discovery. Driven entirely by src\targets.json: finds installed apps per user,
+    SpyCut - discovery. Driven entirely by src\targets.json: finds installed apps per user,
     their profiles and sensitive files, the folders/files to arm with audit SACLs, and the
     legitimate executables (with signature verification through a cache).
 

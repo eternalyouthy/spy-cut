@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    StealerTrap - install/rediscover plumbing shared by install.ps1 and rediscover.ps1:
+    SpyCut - install/rediscover plumbing shared by install.ps1 and rediscover.ps1:
     copying the code into the protected install folder, building the core DLL, running a
     discovery pass and turning it into config.json.
 #>
@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '0.2.0'
+$script:Version = '0.3.0'
 
 function Get-STVersion { $script:Version }
 
@@ -34,7 +34,7 @@ function Copy-STAppFiles {
 }
 
 function Get-STVerifier {
-    return { param($p) [StealerTrap.Core.Authenticode]::Verify($p) }
+    return { param($p) [SpyCut.Core.Authenticode]::Verify($p) }
 }
 
 function Invoke-STDiscoveryPass {
@@ -59,21 +59,27 @@ function Invoke-STDiscoveryPass {
 
     $accepted = @()
     $userWl = @()
+    $response = $null
     if ($Previous) {
         $wl = if ($Previous.PSObject.Properties['whitelist']) { $Previous.whitelist } else { $null }
         if ($wl -and $wl.PSObject.Properties['acceptedReaders']) { $accepted = @($wl.acceptedReaders) }
         if ($wl -and $wl.PSObject.Properties['user']) { $userWl = @($wl.user) }
         if ($Previous.PSObject.Properties['mode']) { $Mode = $Previous.mode }
+        if ($Previous.PSObject.Properties['response']) { $response = $Previous.response }
+    }
+    if (-not $response) {
+        $response = [pscustomobject][ordered]@{ killAncestors = $true; maxAncestorKill = 1; quarantine = $true; keepRdpFromLan = $false; firewallRules = @(); restoreShortcut = '' }
     }
     foreach ($r in $disc.readers) { if ($accepted -contains $r.id) { $r.accepted = $true } }
 
     [pscustomobject][ordered]@{
         schemaVersion = 1
-        product       = 'StealerTrap'
+        product       = 'SpyCut'
         version       = $script:Version
         mode          = $Mode
         updatedUtc    = [datetime]::UtcNow.ToString('o')
         core          = $null
+        response      = $response
         whitelist     = [pscustomobject]@{ acceptedReaders = $accepted; user = $userWl }
         unknownAntivirus = @(Get-STUnknownAntivirus -Catalog $catalog)
         discovery     = $disc

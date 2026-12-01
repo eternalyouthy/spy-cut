@@ -12,13 +12,13 @@ $gitDir = (& git rev-parse --git-path hooks 2>$null)
 if (-not $gitDir) { throw 'Not inside a git repository.' }
 $hooks = [IO.Path]::GetFullPath($gitDir.Trim())
 $hook  = Join-Path $hooks 'pre-commit'
-$marker = '# StealerTrap privacy hook'
+$marker = '# SpyCut privacy hook'
 
 if ($Uninstall) {
     if ((Test-Path -LiteralPath $hook) -and ((Get-Content -LiteralPath $hook -Raw) -match [regex]::Escape($marker))) {
         Remove-Item -LiteralPath $hook -Force
         Write-Host 'pre-commit hook removed.'
-    } else { Write-Host 'No StealerTrap pre-commit hook installed.' }
+    } else { Write-Host 'No SpyCut pre-commit hook installed.' }
     return
 }
 

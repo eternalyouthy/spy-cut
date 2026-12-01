@@ -17,7 +17,7 @@ foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming') {
 if (-not (Test-STAdmin)) { throw 'rediscover.ps1 needs an elevated prompt.' }
 $paths = Get-STPaths
 $previous = Read-STJson $paths.Config
-if (-not $previous) { throw "StealerTrap is not installed ($($paths.Config) missing). Run install.ps1 first." }
+if (-not $previous) { throw "SpyCut is not installed ($($paths.Config) missing). Run install.ps1 first." }
 Enable-STFileLog
 
 $core = $previous.core

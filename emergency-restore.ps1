@@ -1,31 +1,31 @@
 <#
 .SYNOPSIS
-    EMERGENCY: turns the network back on after a StealerTrap lockdown, without the Restore
+    EMERGENCY: turns the network back on after a SpyCut lockdown, without the Restore
     shortcut and without the Restore UI.
 
 .DESCRIPTION
     Use this when a lockdown was a false positive and the Restore shortcut is missing, broken,
     or was never created. It needs administrator rights (it asks via UAC) and nothing else:
-    no network, no compiled core, no other StealerTrap file. It even works after a partial
+    no network, no compiled core, no other SpyCut file. It even works after a partial
     uninstall or with a damaged state.json.
 
     In order, it:
-      1. switches StealerTrap to Test mode (report only), so the same false positive cannot
+      1. switches SpyCut to Test mode (report only), so the same false positive cannot
          lock the network again a second later. -KeepProtection skips this;
-      2. disables every StealerTrap firewall block rule (group "StealerTrap"). Disabling a
+      2. disables every SpyCut firewall block rule (group "SpyCut"). Disabling a
          block rule never opens anything that Windows would otherwise block;
       3. re-enables the network adapters a lockdown disabled (from the lockdown record in
          state.json; without a record it lists disabled adapters and asks);
       4. turns firewall profiles back off only if the lockdown record says the lockdown
          turned them on (leaving them on never blocks the internet);
       5. marks the lockdown as ended in state.json and clears the relaunch hotlist;
-      6. writes a line to the StealerTrap log and a note to the reports folder.
+      6. writes a line to the SpyCut log and a note to the reports folder.
 
     It never deletes reports, quarantined files, SACLs or tasks. To re-arm afterwards:
         powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Armed
 
     If even this file is gone, the same core step works from any elevated prompt:
-        netsh advfirewall firewall set rule group="StealerTrap" new enable=no
+        netsh advfirewall firewall set rule group="SpyCut" new enable=no
 
 .PARAMETER KeepProtection
     Do not switch to Test mode. The next detection will lock the network again.
@@ -46,9 +46,9 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # ---- Contract with the lockdown code (milestone 3 must keep these; see docs/DECISIONS.md D19) ----
-$script:Product = 'StealerTrap'
-$script:FirewallGroup = 'StealerTrap'           # Grouping of every lockdown firewall rule
-$script:MutexName = 'Global\StealerTrap.Data'  # same lock as Invoke-STLocked in Common.psm1
+$script:Product = 'SpyCut'
+$script:FirewallGroup = 'SpyCut'           # Grouping of every lockdown firewall rule
+$script:MutexName = 'Global\SpyCut.Data'  # same lock as Invoke-STLocked in Common.psm1
 $script:ProfileNames = @{ 1 = 'Domain'; 2 = 'Private'; 4 = 'Public' }   # NET_FW_PROFILE2_*
 
 # ------------------------------------------------------------------------------------- helpers
@@ -123,7 +123,7 @@ function Get-ERLockdownRecord {
 }
 
 function Select-ERLockdownRules {
-    <# Enabled block rules that belong to StealerTrap (group, or name prefix as a safety net). #>
+    <# Enabled block rules that belong to SpyCut (group, or name prefix as a safety net). #>
     param($Rules)
     foreach ($r in @($Rules)) {
         if ($null -eq $r) { continue }
@@ -170,7 +170,7 @@ function Invoke-EmergencyRestore {
     function Bad([string]$m) { $problems.Add($m); Write-Host "    $m" -ForegroundColor Yellow }
 
     Write-Host ''
-    Write-Host 'StealerTrap EMERGENCY network restore' -ForegroundColor Red
+    Write-Host 'SpyCut EMERGENCY network restore' -ForegroundColor Red
     Write-Host ''
 
     $installed = Test-Path -LiteralPath $paths.Root
@@ -191,7 +191,7 @@ function Invoke-EmergencyRestore {
     # ---- 1. Test mode first, so nothing re-locks while we restore
     $modeSwitched = $false
     if ($installed -and -not $KeepProtection) {
-        Step 'Switching StealerTrap to Test mode (report only)'
+        Step 'Switching SpyCut to Test mode (report only)'
         try {
             $r = Invoke-ERLocked {
                 $cfg = Read-ERJson $paths.Config
@@ -211,12 +211,12 @@ function Invoke-EmergencyRestore {
     }
 
     # ---- 2. firewall block rules
-    Step "Disabling StealerTrap firewall block rules (group '$script:FirewallGroup')"
+    Step "Disabling SpyCut firewall block rules (group '$script:FirewallGroup')"
     $fw = $null
     try {
         $fw = New-Object -ComObject HNetCfg.FwPolicy2
         $hits = @(Select-ERLockdownRules $fw.Rules)
-        if (-not $hits.Count) { Ok 'no enabled StealerTrap block rule found.' }
+        if (-not $hits.Count) { Ok 'no enabled SpyCut block rule found.' }
         foreach ($rule in $hits) {
             if ($PSCmdlet.ShouldProcess($rule.Name, 'disable firewall rule')) { $rule.Enabled = $false }
             Ok "disabled: $($rule.Name)"
@@ -309,18 +309,18 @@ function Invoke-EmergencyRestore {
         } catch { }
     }
 
-    # ---- 7. log + note (never into the repository: only under %ProgramData%\StealerTrap)
+    # ---- 7. log + note (never into the repository: only under %ProgramData%\SpyCut)
     if ($installed -and -not $WhatIfPreference) {
         try {
             $summary = "EMERGENCY RESTORE by $([Security.Principal.WindowsIdentity]::GetCurrent().Name): " +
                        "$($done.Count) action(s), $($problems.Count) problem(s). " + ($done -join '; ')
             if (Test-Path -LiteralPath $paths.Logs) {
                 $line = '{0:yyyy-MM-ddTHH:mm:ss.fffK} [ALERT] {1}' -f (Get-Date), $summary
-                [IO.File]::AppendAllText((Join-Path $paths.Logs 'stealertrap.log'), $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
+                [IO.File]::AppendAllText((Join-Path $paths.Logs 'spycut.log'), $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
             }
             if (Test-Path -LiteralPath $paths.Reports) {
-                $note = Join-Path $paths.Reports ('StealerTrap_EMERGENCY_RESTORE_{0:yyyyMMdd-HHmmss}.txt' -f (Get-Date))
-                $body = @('StealerTrap emergency network restore', ('=' * 60), "Time (UTC): $utc", '',
+                $note = Join-Path $paths.Reports ('SpyCut_EMERGENCY_RESTORE_{0:yyyyMMdd-HHmmss}.txt' -f (Get-Date))
+                $body = @('SpyCut emergency network restore', ('=' * 60), "Time (UTC): $utc", '',
                           'Done:') + ($done | ForEach-Object { "  - $_" }) + @('', 'Problems:') +
                         $(if ($problems.Count) { $problems | ForEach-Object { "  - $_" } } else { '  none' })
                 [IO.File]::WriteAllText($note, ($body -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
@@ -338,7 +338,7 @@ function Invoke-EmergencyRestore {
         Write-Host 'Network restored.' -ForegroundColor Green
     }
     if ($modeSwitched) {
-        Write-Host 'StealerTrap is now in Test mode (it still detects and writes reports, but kills and blocks nothing).'
+        Write-Host 'SpyCut is now in Test mode (it still detects and writes reports, but kills and blocks nothing).'
         Write-Host 'Read the report first. To re-arm later:  powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Armed'
     }
     return [int]($problems.Count -gt 0)

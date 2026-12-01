@@ -1,4 +1,4 @@
-// StealerTrap.Core - native helpers: token privileges, process inspection and
+// SpyCut.Core - native helpers: token privileges, process inspection and
 // suspend/resume, user-writable test, NT device path -> DOS path mapping.
 
 using System;
@@ -9,7 +9,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 
-namespace StealerTrap.Core
+namespace SpyCut.Core
 {
     public static class Privileges
     {
@@ -55,8 +55,35 @@ namespace StealerTrap.Core
         public string ParentImage;
         public string ParentCommandLine;
         public List<string> Ancestry = new List<string>();   // "pid|image", parent first, up to 5
+        public string UserSid;
+        public int SessionId = -1;
         public DateTime TakenUtc;
         public string Error;
+    }
+
+    /// <summary>One row of a Toolhelp process snapshot.</summary>
+    public sealed class ProcEntry
+    {
+        public int Pid;
+        public int ParentPid;
+        public string Name;
+    }
+
+    /// <summary>
+    /// A process handle held for the whole response. Acting only through it (never by PID again)
+    /// rules out PID reuse: an open handle keeps the PID from being recycled.
+    /// </summary>
+    public sealed class Held : IDisposable
+    {
+        public int Pid;
+        public IntPtr Handle;
+        public string Image;
+        public DateTime? CreatedUtc;
+        public int ParentPid;
+        public int Depth;
+        public bool Frozen;
+        public bool Killed;
+        public void Dispose() { if (Handle != IntPtr.Zero) { Proc.Close(Handle); Handle = IntPtr.Zero; } }
     }
 
     public static class Proc
@@ -169,6 +196,8 @@ namespace StealerTrap.Core
                 childCreated = s.CreatedUtc;
             }
             finally { CloseHandle(h); }
+            s.UserSid = UserSidOf(pid);
+            s.SessionId = SessionOf(pid);
 
             int cur = s.ParentPid;
             for (int depth = 0; depth < 5 && cur > 4; depth++)
@@ -200,6 +229,119 @@ namespace StealerTrap.Core
             if (h == IntPtr.Zero) return false;
             try { return (suspend ? NtSuspendProcess(h) : NtResumeProcess(h)) == 0; }
             finally { CloseHandle(h); }
+        }
+
+        // ------------------------------------------------------------ held handles (response pipeline)
+        const uint SYNCHRONIZE = 0x00100000;
+        const uint TOKEN_QUERY = 0x0008;
+
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+        [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int pid, out int session);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr buf, int len, out int ret);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32FirstW(IntPtr snap, ref PROCESSENTRY32W e);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32NextW(IntPtr snap, ref PROCESSENTRY32W e);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct PROCESSENTRY32W
+        {
+            public uint dwSize; public uint cntUsage; public uint th32ProcessID; public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID; public uint cntThreads; public uint th32ParentProcessID; public int pcPriClassBase;
+            public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+        }
+
+        internal static void Close(IntPtr h) { CloseHandle(h); }
+
+        /// <summary>
+        /// Opens a process for the response: suspend/resume, terminate, query, wait. No VM_READ: the
+        /// command line comes from NtQueryInformationProcess(ProcessCommandLineInformation), which
+        /// needs only limited query rights. Returns null if the process is gone or inaccessible.
+        /// </summary>
+        public static Held OpenHeld(int pid)
+        {
+            if (pid <= 4) return null;
+            IntPtr h = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
+            if (h == IntPtr.Zero) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);   // still useful for the snapshot
+            if (h == IntPtr.Zero) return null;
+            var held = new Held { Pid = pid, Handle = h, Image = ImageOf(h), CreatedUtc = CreationOf(h), ParentPid = ParentOf(h) };
+            if (WaitForSingleObject(h, 0) == 0) { held.Dispose(); return null; }      // already exited
+            return held;
+        }
+
+        public static bool Freeze(Held h) { if (h == null || h.Handle == IntPtr.Zero) return false; h.Frozen = NtSuspendProcess(h.Handle) == 0; return h.Frozen; }
+        public static bool Thaw(Held h) { if (h == null || h.Handle == IntPtr.Zero) return false; bool ok = NtResumeProcess(h.Handle) == 0; if (ok) h.Frozen = false; return ok; }
+
+        /// <summary>TerminateProcess works on suspended processes. Waits up to waitMs for the exit.</summary>
+        public static bool Kill(Held h, int waitMs)
+        {
+            if (h == null || h.Handle == IntPtr.Zero) return false;
+            if (WaitForSingleObject(h.Handle, 0) == 0) { h.Killed = true; return true; }   // already gone
+            if (!TerminateProcess(h.Handle, 0xC0DE5719)) return false;
+            // Terminate was accepted; the exit itself is asynchronous, so wait a little for it.
+            h.Killed = WaitForSingleObject(h.Handle, (uint)Math.Max(0, waitMs)) == 0;
+            return true;
+        }
+
+        public static bool HasExited(Held h) { return h == null || h.Handle == IntPtr.Zero || WaitForSingleObject(h.Handle, 0) == 0; }
+
+        /// <summary>Snapshot through an already-held handle (process frozen or not).</summary>
+        public static ProcSnapshot SnapshotHeld(Held h)
+        {
+            if (h == null) return new ProcSnapshot { TakenUtc = DateTime.UtcNow, Error = "no handle" };
+            var s = Snapshot(h.Pid);
+            if (s.Error != null && h.Handle != IntPtr.Zero)
+            {
+                // The PID-based open can fail where our handle still works (e.g. rights).
+                s.Error = null; s.Image = h.Image; s.CommandLine = CommandLineOf(h.Handle); s.ParentPid = h.ParentPid;
+                if (h.CreatedUtc.HasValue) s.CreatedUtc = h.CreatedUtc.Value;
+            }
+            return s;
+        }
+
+        internal static string CommandLineOfHandle(IntPtr h) { return CommandLineOf(h); }
+
+        public static int SessionOf(int pid) { int s; return ProcessIdToSessionId(pid, out s) ? s : -1; }
+
+        public static string UserSidOf(int pid)
+        {
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return null;
+            IntPtr tok = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(h, TOKEN_QUERY, out tok)) return null;
+                int len;
+                GetTokenInformation(tok, 1, IntPtr.Zero, 0, out len);                   // TokenUser
+                if (len <= 0) return null;
+                IntPtr buf = Marshal.AllocHGlobal(len);
+                try
+                {
+                    if (!GetTokenInformation(tok, 1, buf, len, out len)) return null;
+                    return new SecurityIdentifier(Marshal.ReadIntPtr(buf)).Value;
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            catch { return null; }
+            finally { if (tok != IntPtr.Zero) CloseHandle(tok); CloseHandle(h); }
+        }
+
+        /// <summary>All processes (Toolhelp snapshot): PID, parent PID, file name. A few ms.</summary>
+        public static List<ProcEntry> ListAll()
+        {
+            var list = new List<ProcEntry>();
+            IntPtr snap = CreateToolhelp32Snapshot(0x2, 0);           // TH32CS_SNAPPROCESS
+            if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return list;
+            try
+            {
+                var e = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W)) };
+                if (!Process32FirstW(snap, ref e)) return list;
+                do { list.Add(new ProcEntry { Pid = (int)e.th32ProcessID, ParentPid = (int)e.th32ParentProcessID, Name = e.szExeFile }); }
+                while (Process32NextW(snap, ref e));
+            }
+            finally { CloseHandle(snap); }
+            return list;
         }
 
         /// <summary>

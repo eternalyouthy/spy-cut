@@ -6,7 +6,7 @@ This repository is public. **Nothing from your own machine may end up in it.** T
 includes your user name, computer name, SIDs, real paths, installed apps, process lists,
 scan results, logs, reports, IP addresses and email addresses.
 
-* The code writes runtime data only to `%ProgramData%\StealerTrap` and refuses to write
+* The code writes runtime data only to `%ProgramData%\SpyCut` and refuses to write
   under its own folder. Don't work around that.
 * Test fixtures are synthetic. Use placeholders such as `TESTPC\alice`,
   `S-1-5-21-1111111111-2222222222-3333333333-1001` and `C:\Users\<user>\...`. Never

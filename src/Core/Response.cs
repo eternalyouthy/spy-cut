@@ -1,0 +1,505 @@
+// SpyCut.Core - the response pipeline (milestone 3), run on its own thread by the pump:
+//
+//   1. freeze: open handles to the offender and its descendants (and to a candidate parent),
+//      check each start time (PID reuse), NtSuspendProcess children first;
+//   2. snapshot while frozen (command line, ancestry, user, session, TCP connections);
+//   3. kill through the held handles; lock the network down (pre-created firewall rules);
+//   4. decide about the parent (unsigned + user-writable + started earlier + not a barrier),
+//      kill or resume it; hotlist what was killed.
+// Test mode runs the same analysis and records what WOULD have been done.
+// Policy holds the pure decision rules (unit-tested with synthetic facts).
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading.Tasks;
+
+namespace SpyCut.Core
+{
+    public sealed class ImageFacts
+    {
+        public string Image;
+        public string SigStatus;          // Valid | NotSigned | Invalid | Error | null (unknown)
+        public string Signer;
+        public bool UserWritable;
+        public bool Whitelisted;          // matches a whitelisted app/reader pattern with a trusted signature
+        public DateTime? CreatedUtc;
+    }
+
+    public static class Policy
+    {
+        /// <summary>Script hosts and LOLBins: killed as offenders, never quarantined, hotlisted only with their exact command line.</summary>
+        public static readonly string[] Interpreters = {
+            "powershell.exe", "powershell_ise.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+            "rundll32.exe", "regsvr32.exe", "python.exe", "pythonw.exe", "py.exe", "pyw.exe", "node.exe", "java.exe",
+            "javaw.exe", "msiexec.exe", "wmic.exe", "bash.exe", "wsl.exe", "msbuild.exe", "installutil.exe", "regasm.exe",
+            "regsvcs.exe", "cmstp.exe", "certutil.exe", "bitsadmin.exe", "forfiles.exe", "conhost.exe", "dotnet.exe" };
+
+        public static bool IsUnder(string path, string folder)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(folder)) return false;
+            return path.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsMicrosoftSigner(string signer)
+        {
+            return signer != null && (signer.Equals("Microsoft Windows", StringComparison.OrdinalIgnoreCase)
+                || signer.Equals("Microsoft Windows Publisher", StringComparison.OrdinalIgnoreCase)
+                || signer.Equals("Microsoft Corporation", StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static bool IsInterpreter(string image)
+        {
+            if (string.IsNullOrEmpty(image)) return false;
+            string n = Path.GetFileName(image);
+            foreach (var i in Interpreters) if (string.Equals(i, n, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// A barrier is a Microsoft-signed image under %SystemRoot% (explorer, svchost, services, WmiPrvSE,
+        /// taskhostw, ...): identified by path AND signature, never by name, so a renamed copy in %TEMP% is not one.
+        /// </summary>
+        public static bool IsBarrier(ImageFacts f, string systemRoot)
+        {
+            return f != null && IsUnder(f.Image, systemRoot) && f.SigStatus == "Valid" && IsMicrosoftSigner(f.Signer);
+        }
+
+        /// <summary>Ancestor kill rule. Returns null to kill, otherwise the reason not to.</summary>
+        public static string AncestorVeto(ImageFacts parent, DateTime? childCreatedUtc, string systemRoot)
+        {
+            if (parent == null || string.IsNullOrEmpty(parent.Image)) return "parent image unknown";
+            if (!parent.CreatedUtc.HasValue || !childCreatedUtc.HasValue) return "start time unknown";
+            if (parent.CreatedUtc.Value >= childCreatedUtc.Value) return "parent started after the child (PID reused)";
+            if (IsBarrier(parent, systemRoot)) return "barrier process (Microsoft-signed, under the Windows folder)";
+            if (parent.Whitelisted) return "whitelisted application";
+            if (!parent.UserWritable) return "not in a user-writable folder";
+            if (parent.SigStatus == "Valid") return "validly signed";
+            if (parent.SigStatus != "NotSigned" && parent.SigStatus != "Invalid") return "signature could not be checked";
+            return null;
+        }
+
+        /// <summary>Auto-quarantine eligibility. Returns null if eligible, otherwise the reason.</summary>
+        public static string QuarantineVeto(ImageFacts f, string[] protectedRoots)
+        {
+            if (f == null || string.IsNullOrEmpty(f.Image)) return "image unknown";
+            if (f.SigStatus == "Valid") return "validly signed (signed files are never quarantined)";
+            if (f.SigStatus != "NotSigned" && f.SigStatus != "Invalid") return "signature could not be checked";
+            if (!f.UserWritable) return "not in a user-writable folder";
+            if (f.Whitelisted) return "whitelisted";
+            if (IsInterpreter(f.Image)) return "interpreter / system tool";
+            if (protectedRoots != null) foreach (var r in protectedRoots) if (IsUnder(f.Image, r)) return "under a system folder";
+            return null;
+        }
+
+        /// <summary>How a relaunch was started, judged from its creator.</summary>
+        public static string Mechanism(string creatorImage)
+        {
+            string n = string.IsNullOrEmpty(creatorImage) ? "" : Path.GetFileName(creatorImage).ToLowerInvariant();
+            switch (n)
+            {
+                case "svchost.exe": return "automatic restart by a Windows service host (Task Scheduler or a service)";
+                case "taskhostw.exe": case "taskeng.exe": return "automatic restart via Task Scheduler";
+                case "services.exe": return "automatic restart as a Windows service";
+                case "wmiprvse.exe": case "scrcons.exe": return "automatic restart via WMI";
+                case "explorer.exe": return "restart via a Run key, the Startup folder or the user shell";
+                case "userinit.exe": case "winlogon.exe": return "restart at logon (Winlogon / Userinit)";
+                default: return "restart by the process " + (string.IsNullOrEmpty(creatorImage) ? "(unknown)" : creatorImage);
+            }
+        }
+    }
+
+    public sealed class ActionRecord
+    {
+        public DateTime Utc = DateTime.UtcNow;
+        public string Action;
+        public string Target;
+        public bool Ok;
+        public string Detail;
+    }
+
+    public sealed class Member
+    {
+        public int Pid;
+        public string Image;
+        public string CommandLine;
+        public DateTime? CreatedUtc;
+        public int ParentPid;
+        public string Role;               // offender | descendant | ancestor | creator
+        public int Depth;
+        public bool Frozen;
+        public bool Killed;
+        public string SigStatus;
+        public string Signer;
+        public string Note;
+    }
+
+    public sealed class ResponseResult
+    {
+        public string Trigger;            // alert | verify-failed | relaunch
+        public string Key;                // incident key: pid|createdTicks|image
+        public bool Armed;
+        public DateTime EventUtc;
+        public DateTime StartUtc;
+        public DateTime EndUtc;
+        public ProcSnapshot Offender;
+        public List<Member> Members = new List<Member>();
+        public List<TcpConn> Connections = new List<TcpConn>();
+        public List<ActionRecord> Actions = new List<ActionRecord>();
+        public double EventToFreezeMs = -1, EventToKillMs = -1, EventToLockdownMs = -1, FreezeToKillMs = -1;
+        public bool OffenderGone;
+        public bool OffenderProtected;
+        public bool Killed;
+        public bool LockdownAttempted;
+        public bool LockdownOk;
+        public bool LockdownAlreadyActive;
+        public LockdownResult Lockdown;
+        public string CreatorImage;
+        public int CreatorPid;
+        public string Mechanism;
+        public List<HotEntry> Hotlisted = new List<HotEntry>();
+
+        public void Act(string action, string target, bool ok, string detail)
+        {
+            Actions.Add(new ActionRecord { Action = action, Target = target, Ok = ok, Detail = detail });
+        }
+    }
+
+    public sealed class Responder
+    {
+        public bool Armed;
+        public bool KillAncestors = true;
+        public int MaxAncestorKill = 1;               // 0..3
+        public int VerifyBudgetMs = 10000;
+        public int MaxMembers = 64;
+        public bool LockdownEnabled = true;
+        public bool LockdownActive;                   // set after a successful lockdown, or from state.json at start
+        public ILockdown Lockdown = new FirewallLockdown();
+        public readonly ProcMap Map;
+        public readonly Hotlist Hot;
+        public long Responses, Kills, LockdownsApplied;
+        readonly Func<TargetFilter> _filter;
+        readonly string _systemRoot;
+        readonly object _lock = new object();
+        public string[] ProtectedRoots = new string[0];   // %SystemRoot%, Program Files (quarantine never touches them)
+
+        public Responder(string systemRoot, ProcMap map, Hotlist hot, Func<TargetFilter> filter)
+        {
+            _systemRoot = systemRoot; Map = map ?? new ProcMap(); Hot = hot ?? new Hotlist(); _filter = filter;
+        }
+
+        public static string KeyOf(int pid, DateTime? created, string image)
+        {
+            return pid + "|" + (created.HasValue ? created.Value.Ticks : 0) + "|" + image;
+        }
+
+        static double Ms(DateTime from) { return (DateTime.UtcNow - from).TotalMilliseconds; }
+
+        bool SameImage(string a, string b)
+        {
+            return string.Equals(PathNorm.Normalize(a), PathNorm.Normalize(b), StringComparison.OrdinalIgnoreCase);
+        }
+
+        TargetFilter Filter { get { return _filter != null ? _filter() : null; } }
+
+        /// <summary>Whitelisted = matches a principal's pattern AND the cached signature is trusted for it.</summary>
+        bool IsTrustedWhitelisted(string image)
+        {
+            var f = Filter;
+            if (f == null || string.IsNullOrEmpty(image)) return false;
+            var ids = f.MatchProcess(image);
+            if (ids.Length == 0) return false;
+            var sig = f.Cache.GetFresh(image);
+            foreach (var id in ids) if (SigCache.IsTrusted(sig, f.GetPrincipal(id))) return true;
+            return false;
+        }
+
+        SigInfo Signature(string image, int budgetMs)
+        {
+            var f = Filter;
+            if (f != null)
+            {
+                var s = f.Cache.GetFresh(image);
+                if (s != null) return s;
+            }
+            try
+            {
+                var cache = f != null ? f.Cache : new SigCache();
+                var t = Task.Run(() => cache.VerifyAndStore(image));
+                return t.Wait(budgetMs) ? t.Result : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// Full response for one offender. pid/expectedImage/notAfterUtc come from the event; a process whose
+        /// image differs, or that started after the event, is a reused PID and is left alone.
+        /// </summary>
+        public ResponseResult Respond(string trigger, int pid, string expectedImage, DateTime eventUtc, bool alreadySuspended)
+        {
+            lock (_lock)
+            {
+                var r = new ResponseResult { Trigger = trigger, Armed = Armed, EventUtc = eventUtc, StartUtc = DateTime.UtcNow };
+                Responses++;
+                var held = new List<Held>();
+                try { Run(r, pid, expectedImage, eventUtc, alreadySuspended, held); }
+                catch (Exception ex) { r.Act("error", null, false, ex.GetType().Name + ": " + ex.Message); }
+                finally
+                {
+                    foreach (var h in held) h.Dispose();
+                    r.EndUtc = DateTime.UtcNow;
+                }
+                return r;
+            }
+        }
+
+        void Run(ResponseResult r, int pid, string expectedImage, DateTime eventUtc, bool alreadySuspended, List<Held> held)
+        {
+            // ---- the offender
+            Held off = Proc.OpenHeld(pid);
+            if (off != null && ((expectedImage != null && !SameImage(off.Image, expectedImage)) ||
+                                (off.CreatedUtc.HasValue && off.CreatedUtc.Value > eventUtc.AddSeconds(2))))
+            { off.Dispose(); off = null; }                                                 // PID reused
+            if (off == null)
+            {
+                r.OffenderGone = true;
+                r.Offender = new ProcSnapshot { Pid = pid, Image = expectedImage, TakenUtc = DateTime.UtcNow, Error = "process already exited (or PID reused) before the response" };
+                var known = Map.Get(pid);
+                if (known != null && SameImage(known.Image, expectedImage)) { r.Offender.CommandLine = known.CommandLine; r.Offender.ParentPid = known.ParentPid; r.Offender.ParentImage = known.ParentImage; }
+                r.Key = KeyOf(pid, null, expectedImage);
+                r.Act(Armed ? "kill" : "would kill", pid + " " + expectedImage, false, "process already gone");
+                LockdownStep(r);
+                return;
+            }
+            held.Add(off);
+            r.Key = KeyOf(pid, off.CreatedUtc, expectedImage ?? off.Image);
+            r.OffenderProtected = Proc.IsProtected(pid, off.Image, _systemRoot);
+
+            // ---- descendants (4688 map + live Toolhelp walk), parent before child, start time checked
+            var desc = r.OffenderProtected ? new List<Held>() : Descendants(off, held);
+
+            // ---- parent candidates (frozen with the tree; killed only if the rules allow, after verification)
+            var anc = (r.OffenderProtected || !KillAncestors || MaxAncestorKill <= 0) ? new List<Held>() : AncestorCandidates(off, r, held);
+
+            // ---- 1. freeze: children first (deepest first), then the offender, then parent candidates
+            if (Armed && !r.OffenderProtected)
+            {
+                desc.Sort((a, b) => b.Depth.CompareTo(a.Depth));
+                foreach (var d in desc) Proc.Freeze(d);
+                bool fo = alreadySuspended || Proc.Freeze(off);
+                if (alreadySuspended) off.Frozen = true;
+                r.EventToFreezeMs = (DateTime.UtcNow - eventUtc).TotalMilliseconds;
+                r.Act("freeze", pid + " " + off.Image, fo, fo ? (alreadySuspended ? "already suspended during signature verification" : null) : "NtSuspendProcess failed");
+                // Anything spawned while we were enumerating is caught by one more pass, now that the tree cannot grow.
+                foreach (var d in Descendants(off, held, desc)) { Proc.Freeze(d); desc.Add(d); }
+                foreach (var d in desc) r.Act("freeze", d.Pid + " " + d.Image, d.Frozen, d.Frozen ? "descendant" : "descendant; could not suspend");
+                foreach (var a in anc) Proc.Freeze(a);
+            }
+            DateTime frozenAt = DateTime.UtcNow;
+
+            // ---- 2. snapshot while frozen
+            r.Offender = Proc.SnapshotHeld(off);
+            AddMember(r, off, "offender", 0);
+            foreach (var d in desc) AddMember(r, d, "descendant", d.Depth);
+            try
+            {
+                var pids = new HashSet<int>(); pids.Add(off.Pid); foreach (var d in desc) pids.Add(d.Pid);
+                r.Connections = TcpTable.ForPids(pids);
+            }
+            catch (Exception ex) { r.Act("snapshot", "tcp", false, ex.Message); }
+
+            // ---- 3. kill (through the held handles) and lock the network down
+            if (r.OffenderProtected)
+            {
+                r.Act(Armed ? "kill" : "would kill", pid + " " + off.Image, false, "protected Windows process: never killed; network lockdown only");
+            }
+            else if (Armed)
+            {
+                foreach (var d in desc) { bool k = Proc.Kill(d, 0); r.Act("kill", d.Pid + " " + d.Image, k, "descendant"); if (k) Kills++; }
+                bool ko = Proc.Kill(off, 500);
+                r.Killed = ko; if (ko) Kills++;
+                r.EventToKillMs = (DateTime.UtcNow - eventUtc).TotalMilliseconds;
+                r.FreezeToKillMs = (DateTime.UtcNow - frozenAt).TotalMilliseconds;
+                r.Act("kill", pid + " " + off.Image, ko, ko ? null : "TerminateProcess failed (access denied?); the process stays suspended");
+                foreach (var d in desc) if (!Proc.HasExited(d)) Proc.Kill(d, 200);
+            }
+            else
+            {
+                r.Act("would kill", pid + " " + off.Image + (desc.Count > 0 ? " and " + desc.Count + " child process(es)" : ""), true, "Test mode");
+            }
+            LockdownStep(r);
+
+            // ---- 4. parent candidates: verify, then kill or resume (one level at a time)
+            bool chain = r.Killed || !Armed;
+            DateTime? childCreated = off.CreatedUtc;
+            Held survivingParent = null;
+            for (int i = 0; i < anc.Count; i++)
+            {
+                var a = anc[i];
+                var sig = Signature(a.Image, VerifyBudgetMs);
+                var facts = new ImageFacts
+                {
+                    Image = a.Image, CreatedUtc = a.CreatedUtc, UserWritable = Acl.IsUserWritable(a.Image),
+                    SigStatus = sig != null ? sig.Status : "Error", Signer = sig != null ? sig.Signer : null, Whitelisted = IsTrustedWhitelisted(a.Image)
+                };
+                string veto = chain ? Policy.AncestorVeto(facts, childCreated, _systemRoot) : "a lower level was not killed";
+                var m = AddMember(r, a, "ancestor", -(i + 1));
+                m.SigStatus = facts.SigStatus; m.Signer = facts.Signer;
+                if (veto == null && Armed)
+                {
+                    bool k = Proc.Kill(a, 500); m.Killed = k; if (k) Kills++;
+                    r.Act("kill", a.Pid + " " + a.Image, k, "parent (level " + (i + 1) + "): unsigned, in a user-writable folder");
+                }
+                else if (veto == null)
+                {
+                    r.Act("would kill", a.Pid + " " + a.Image, true, "parent (level " + (i + 1) + "): unsigned, in a user-writable folder");
+                }
+                else
+                {
+                    if (a.Frozen) Proc.Thaw(a);
+                    m.Note = veto; chain = false;
+                    if (survivingParent == null) survivingParent = a;
+                    r.Act("parent left alone", a.Pid + " " + a.Image, true, veto);
+                }
+                childCreated = a.CreatedUtc;
+            }
+            if (survivingParent == null)
+            {
+                // Everything walked was killed (or nothing was walked): the survivor is the next one up.
+                Held top = anc.Count > 0 ? anc[anc.Count - 1] : off;
+                if (top.ParentPid > 4)
+                {
+                    var p = Proc.OpenHeld(top.ParentPid);
+                    if (p != null) { held.Add(p); if (p.CreatedUtc.HasValue && top.CreatedUtc.HasValue && p.CreatedUtc < top.CreatedUtc) survivingParent = p; }
+                }
+            }
+            if (survivingParent != null) { r.CreatorPid = survivingParent.Pid; r.CreatorImage = survivingParent.Image; }
+            if (r.Trigger == "relaunch") r.Mechanism = Policy.Mechanism(r.CreatorImage);
+
+            // ---- 5. hotlist what was killed (Armed only; nothing relaunches what was never killed)
+            if (Armed && r.Killed) Hotlist(r, off, survivingParent);
+            foreach (var m in r.Members) if (m.Role == "ancestor" && m.Killed)
+            {
+                foreach (var a in anc) if (a.Pid == m.Pid) { Hotlist(r, a, survivingParent); break; }
+            }
+
+            // ---- final state of every member, read through its handle
+            foreach (var m in r.Members)
+                foreach (var h in held)
+                    if (h.Pid == m.Pid) { m.Frozen = h.Frozen; if (Armed) m.Killed = Proc.HasExited(h); break; }
+        }
+
+        void LockdownStep(ResponseResult r)
+        {
+            if (!Armed) { r.Act("would lock down network", null, true, "Test mode"); return; }
+            if (!LockdownEnabled || Lockdown == null) { r.Act("lock down network", null, false, "lockdown disabled in this run"); return; }
+            r.LockdownAttempted = true;
+            r.LockdownAlreadyActive = LockdownActive;
+            var lr = Lockdown.Apply();
+            r.Lockdown = lr;
+            r.LockdownOk = lr.Ok;
+            r.EventToLockdownMs = (DateTime.UtcNow - r.EventUtc).TotalMilliseconds;
+            if (lr.Ok) { LockdownActive = true; LockdownsApplied++; }
+            r.Act("lock down network", lr.Method, lr.Ok,
+                lr.Ok ? "block rules enabled: " + string.Join(", ", lr.RulesEnabled.ToArray()) + (lr.ProfilesTurnedOn.Count > 0 ? "; firewall profiles turned on: " + string.Join(",", lr.ProfilesTurnedOn.ConvertAll(x => x.ToString()).ToArray()) : "")
+                      : lr.Error);
+        }
+
+        Member AddMember(ResponseResult r, Held h, string role, int depth)
+        {
+            var m = new Member
+            {
+                Pid = h.Pid, Image = h.Image, CreatedUtc = h.CreatedUtc, ParentPid = h.ParentPid, Role = role, Depth = depth,
+                Frozen = h.Frozen, Killed = h.Killed, CommandLine = Proc.CommandLineOfHandle(h.Handle)
+            };
+            r.Members.Add(m);
+            return m;
+        }
+
+        /// <summary>Descendants of 'root' (excluding 'known'), each opened and checked: started after its parent, not protected.</summary>
+        List<Held> Descendants(Held root, List<Held> held, List<Held> known = null)
+        {
+            var result = new List<Held>();
+            var seen = new HashSet<int>(); seen.Add(root.Pid);
+            if (known != null) foreach (var k in known) seen.Add(k.Pid);
+            var byParent = new Dictionary<int, List<int>>();
+            foreach (var e in Proc.ListAll())
+            {
+                List<int> l; if (!byParent.TryGetValue(e.ParentPid, out l)) byParent[e.ParentPid] = l = new List<int>();
+                l.Add(e.Pid);
+            }
+            var queue = new Queue<Held>();
+            queue.Enqueue(root);
+            if (known != null) foreach (var k in known) queue.Enqueue(k);
+            while (queue.Count > 0 && result.Count + (known != null ? known.Count : 0) < MaxMembers)
+            {
+                var p = queue.Dequeue();
+                var kids = new List<int>();
+                List<int> live; if (byParent.TryGetValue(p.Pid, out live)) kids.AddRange(live);
+                foreach (var c in Map.ChildrenOf(p.Pid, p.CreatedUtc)) if (!c.ExitedUtc.HasValue && !kids.Contains(c.Pid)) kids.Add(c.Pid);
+                foreach (int cpid in kids)
+                {
+                    if (seen.Contains(cpid)) continue;
+                    seen.Add(cpid);
+                    var h = Proc.OpenHeld(cpid);
+                    if (h == null) continue;
+                    // A child must have started after its parent and name it as parent; otherwise the PPID is stale.
+                    if (h.ParentPid != p.Pid || (p.CreatedUtc.HasValue && h.CreatedUtc.HasValue && h.CreatedUtc.Value < p.CreatedUtc.Value) ||
+                        Proc.IsProtected(cpid, h.Image, _systemRoot))
+                    { h.Dispose(); continue; }
+                    h.Depth = p.Depth + 1;
+                    held.Add(h); result.Add(h); queue.Enqueue(h);
+                }
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Parents that MIGHT be killed (up to MaxAncestorKill levels): started before the child, in a
+        /// user-writable folder, not a whitelisted app. Barriers (Microsoft-signed under %SystemRoot%) are
+        /// never in user-writable folders, so the walk stops at them without touching them.
+        /// </summary>
+        List<Held> AncestorCandidates(Held off, ResponseResult r, List<Held> held)
+        {
+            var list = new List<Held>();
+            Held cur = off;
+            for (int level = 1; level <= Math.Min(3, MaxAncestorKill); level++)
+            {
+                if (cur.ParentPid <= 4) break;
+                var p = Proc.OpenHeld(cur.ParentPid);
+                if (p == null) break;
+                held.Add(p);
+                if (string.IsNullOrEmpty(p.Image)) break;
+                if (!p.CreatedUtc.HasValue || !cur.CreatedUtc.HasValue || p.CreatedUtc.Value >= cur.CreatedUtc.Value) break;   // reused PID
+                if (Proc.IsProtected(p.Pid, p.Image, _systemRoot)) break;
+                if (Policy.IsUnder(p.Image, _systemRoot) && !Acl.IsUserWritable(p.Image)) break;       // Windows binary: barrier or not eligible
+                if (IsTrustedWhitelisted(p.Image)) break;
+                if (!Acl.IsUserWritable(p.Image)) break;
+                list.Add(p);
+                cur = p;
+            }
+            return list;
+        }
+
+        void Hotlist(ResponseResult r, Held h, Held parent)
+        {
+            try
+            {
+                var fi = new FileInfo(h.Image);
+                bool exact = Policy.IsInterpreter(h.Image) || Policy.IsUnder(h.Image, _systemRoot);
+                var e = new HotEntry
+                {
+                    Image = h.Image, Size = fi.Exists ? fi.Length : 0, MatchCommandLine = exact,
+                    CommandLine = exact ? Proc.CommandLineOfHandle(h.Handle) ?? (r.Offender != null && r.Offender.Pid == h.Pid ? r.Offender.CommandLine : null) : null,
+                    ParentPid = parent != null ? parent.Pid : 0, ParentCreatedUtc = parent != null ? parent.CreatedUtc : null,
+                    ParentImage = parent != null ? parent.Image : null, IncidentKey = r.Key, AddedUtc = DateTime.UtcNow
+                };
+                if (exact && string.IsNullOrEmpty(e.CommandLine)) return;    // never hotlist a bare interpreter
+                Hot.Add(e);
+                r.Hotlisted.Add(e);
+            }
+            catch (Exception ex) { r.Act("hotlist", h.Image, false, ex.Message); }
+        }
+    }
+}

@@ -1,12 +1,14 @@
 <#
 .SYNOPSIS
-    StealerTrap watchdog (scheduled task, SYSTEM, every 5 minutes and at boot).
+    SpyCut watchdog (scheduled task, SYSTEM, every 5 minutes and at boot).
 
 .DESCRIPTION
     Keeps the moving parts in place and raises a tamper alert when something was removed:
       * install folder ACL, core DLL hash
-      * File System audit policy (re-enabled + alert if turned off)
+      * audit policy: File System, Process Creation, command-line logging (re-enabled + alert)
       * SACLs on every armed target (re-armed; losses counted per path, alert on mass removal)
+      * the pre-created lockdown firewall rules (recreated + alert if deleted; never re-enabled:
+        a lockdown lifted by hand is a human decision)
       * scheduled tasks (re-registered + alert if deleted)
       * watcher liveness (heartbeat older than 3 min -> restart) and planned restart every 24 h
 #>
@@ -15,7 +17,7 @@ param([switch]$Console)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Engine', 'Arming', 'Response') {
+foreach ($m in 'Common', 'Engine', 'Arming', 'Lockdown', 'Response') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -24,6 +26,7 @@ if (-not (Test-STAdmin)) { throw 'Watchdog needs elevation.' }
 
 $paths = Get-STPaths
 Enable-STFileLog
+Enable-STIncidentOutputs -EventLog
 $cfg = Read-STJson $paths.Config
 if (-not $cfg) { Write-STLog ERROR 'watchdog: config.json missing'; exit 3 }
 $notes = New-Object System.Collections.Generic.List[string]
@@ -33,7 +36,7 @@ function Note([string]$s) { $notes.Add($s); if ($Console) { Write-Host $s } }
 try {
     if (-not (Test-STProtectedAcl -Path $paths.Root)) {
         Set-STProtectedAcl -Path $paths.Root
-        Write-STSystemAlert 'The permissions of the StealerTrap folder were changed; they have been reset.' @($paths.Root) | Out-Null
+        Write-STSystemAlert 'The permissions of the SpyCut folder were changed; they have been reset.' @($paths.Root) | Out-Null
     }
 } catch { Note "ACL check failed: $_" }
 
@@ -41,18 +44,47 @@ try {
 try {
     if ($cfg.core -and $cfg.core.loadMode -eq 'dll') {
         $h = if (Test-Path -LiteralPath $cfg.core.dll) { (Get-FileHash -LiteralPath $cfg.core.dll -Algorithm SHA256).Hash } else { 'missing' }
-        if ($h -ne $cfg.core.sha256) { Write-STSystemAlert 'The StealerTrap core DLL was modified or deleted. The watcher will refuse to load it; reinstall StealerTrap.' @("expected $($cfg.core.sha256)", "found $h") | Out-Null }
+        if ($h -ne $cfg.core.sha256) { Write-STSystemAlert 'The SpyCut core DLL was modified or deleted. The watcher will refuse to load it; reinstall SpyCut.' @("expected $($cfg.core.sha256)", "found $h") | Out-Null }
     }
 } catch { Note "DLL check failed: $_" }
 
 # 3. audit policy
 try {
-    if (-not (Test-STAuditPolicy)) {
+    $a = Get-STAuditStatus
+    if (-not $a.FileSystem) {
         $v = Get-STAuditSetting (Get-STAuditGuid FileSystem)
         Set-STAuditSetting (Get-STAuditGuid FileSystem) ([int]$v -bor 1)
-        Write-STSystemAlert 'File System auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it StealerTrap is blind to file reads.') | Out-Null
+        Write-STSystemAlert 'File System auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it SpyCut is blind to file reads.') | Out-Null
+    }
+    if (-not $a.ProcessCreation) {
+        $v = Get-STAuditSetting (Get-STAuditGuid ProcessCreation)
+        Set-STAuditSetting (Get-STAuditGuid ProcessCreation) ([int]$v -bor 1)
+        Write-STSystemAlert 'Process Creation auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it SpyCut cannot see a killed stealer being restarted.') | Out-Null
+    }
+    if (-not $a.CommandLine) {
+        Set-STCmdLineLogging 1
+        Write-STSystemAlert 'Command-line logging for process creation was turned off. It has been turned back on.' @() | Out-Null
     }
 } catch { Note "audit policy check failed: $_" }
+
+# 3b. lockdown firewall rules
+try {
+    $opt = Get-STResponseOptions $cfg
+    if (@($opt.firewallRules).Count) {
+        if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore }
+        $q =[SpyCut.Core.FirewallLockdown]::Query([string[]]@($opt.firewallRules))
+        $missing = @($opt.firewallRules | Where-Object { -not $q.ContainsKey($_) })
+        $state0 = Read-STJson $paths.State
+        $active = Test-STLockdownActive $state0
+        if ($missing.Count) {
+            [void](Install-STFirewallRules -Specs (Get-STFirewallRuleSpecs -KeepRdpFromLan:([bool]$opt.keepRdpFromLan)) -Enabled:$active)
+            Write-STSystemAlert "SpyCut lockdown firewall rule(s) were deleted: $($missing -join ', '). They have been recreated$(if ($active) { ' (enabled: a lockdown is active)' } else { ' (disabled)' })." @() | Out-Null
+        } elseif ($active -and [string]$state0.lockdown.method -like 'firewall*') {
+            $off = @($opt.firewallRules | Where-Object { $q.ContainsKey($_) -and -not $q[$_] })
+            if ($off.Count) { Write-STLog WARN "watchdog: lockdown recorded as active but $($off.Count) rule(s) are disabled (lifted by hand); left as they are" }
+        }
+    }
+} catch { Note "firewall rule check failed: $_" }
 
 # 4. SACLs (under the data lock: rediscover may be updating state at the same time)
 try {
@@ -82,7 +114,7 @@ try {
     $missing = @('Watcher', 'Watchdog', 'Rediscover' | Where-Object { -not (Get-STTask $_) })
     if ($missing.Count -gt 0) {
         Register-STTasks -AppDir $paths.App
-        Write-STSystemAlert "StealerTrap scheduled task(s) were deleted: $($missing -join ', '). They have been recreated." @() | Out-Null
+        Write-STSystemAlert "SpyCut scheduled task(s) were deleted: $($missing -join ', '). They have been recreated." @() | Out-Null
     }
 } catch { Note "task check failed: $_" }
 

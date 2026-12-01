@@ -1,12 +1,12 @@
 # emergency-restore.ps1: lockdown-record parsing, rule selection, state/config edits (synthetic data).
 # The end-to-end test creates a harmless block rule (TEST-NET-1 only) and runs only elevated AND
-# with STEALERTRAP_E2E=1 (CI, a throw-away VM).
+# with SPYCUT_E2E=1 (CI, a throw-away VM).
 $repo = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $repo 'emergency-restore.ps1'
 . $script
 $ErrorActionPreference = 'Continue'
 $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-$e2e = $p.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544') -and ($env:STEALERTRAP_E2E -eq '1')
+$e2e = $p.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544') -and ($env:SPYCUT_E2E -eq '1')
 
 function New-FakeRule($Name, $Group, $Action, $Enabled) {
     [pscustomobject]@{ Name = $Name; Grouping = $Group; Action = $Action; Enabled = $Enabled }
@@ -22,26 +22,26 @@ Describe 'emergency-restore.ps1 source' {
         $bytes = [IO.File]::ReadAllBytes($script)
         @($bytes | Where-Object { $_ -gt 127 }).Count | Should Be 0
     }
-    It 'imports no StealerTrap module (must work with nothing else installed)' {
+    It 'imports no SpyCut module (must work with nothing else installed)' {
         (Get-Content -LiteralPath $script -Raw) -match 'Import-Module' | Should Be $false
     }
 }
 
 Describe 'Select-ERLockdownRules' {
-    It 'selects enabled block rules in the StealerTrap group' {
+    It 'selects enabled block rules in the SpyCut group' {
         $r = @(Select-ERLockdownRules @(
-            (New-FakeRule 'StealerTrap Lockdown Out' 'StealerTrap' 0 $true),
-            (New-FakeRule 'StealerTrap Lockdown In' 'StealerTrap' 0 $false),
-            (New-FakeRule 'Some allow' 'StealerTrap' 1 $true),
+            (New-FakeRule 'SpyCut Lockdown Out' 'SpyCut' 0 $true),
+            (New-FakeRule 'SpyCut Lockdown In' 'SpyCut' 0 $false),
+            (New-FakeRule 'Some allow' 'SpyCut' 1 $true),
             (New-FakeRule 'Core Networking' '@FirewallAPI.dll,-25000' 0 $true)))
         $r.Count | Should Be 1
-        $r[0].Name | Should Be 'StealerTrap Lockdown Out'
+        $r[0].Name | Should Be 'SpyCut Lockdown Out'
     }
     It 'also catches our rules by name prefix if the group was changed' {
-        @(Select-ERLockdownRules @((New-FakeRule 'StealerTrap Lockdown Out' '' 0 $true))).Count | Should Be 1
+        @(Select-ERLockdownRules @((New-FakeRule 'SpyCut Lockdown Out' '' 0 $true))).Count | Should Be 1
     }
     It 'does not catch look-alike names of other software' {
-        @(Select-ERLockdownRules @((New-FakeRule 'StealerTrapper block' 'Other' 0 $true))).Count | Should Be 0
+        @(Select-ERLockdownRules @((New-FakeRule 'SpyCutper block' 'Other' 0 $true))).Count | Should Be 0
     }
     It 'tolerates null and empty input' {
         @(Select-ERLockdownRules @($null)).Count | Should Be 0
@@ -110,10 +110,10 @@ Describe 'Set-ERConfigTestMode and JSON round trip' {
 }
 
 Describe 'emergency restore end to end (elevated CI only)' {
-    It 'disables an enabled StealerTrap block rule' -Skip:(-not $e2e) {
+    It 'disables an enabled SpyCut block rule' -Skip:(-not $e2e) {
         $fw = New-Object -ComObject HNetCfg.FwPolicy2
         $rule = New-Object -ComObject HNetCfg.FWRule
-        $rule.Name = 'StealerTrap E2E test'; $rule.Grouping = 'StealerTrap'
+        $rule.Name = 'SpyCut E2E test'; $rule.Grouping = 'SpyCut'
         $rule.Direction = 2; $rule.Action = 0; $rule.Protocol = 256
         $rule.RemoteAddresses = '192.0.2.1'          # TEST-NET-1, never routed
         $rule.Enabled = $true
@@ -121,7 +121,7 @@ Describe 'emergency restore end to end (elevated CI only)' {
         try {
             $ps = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
             & $ps -NoProfile -ExecutionPolicy Bypass -File $script -NonInteractive -KeepProtection | Out-Null
-            ($fw.Rules | Where-Object { $_.Name -eq 'StealerTrap E2E test' }).Enabled | Should Be $false
-        } finally { $fw.Rules.Remove('StealerTrap E2E test') }
+            ($fw.Rules | Where-Object { $_.Name -eq 'SpyCut E2E test' }).Enabled | Should Be $false
+        } finally { $fw.Rules.Remove('SpyCut E2E test') }
     }
 }

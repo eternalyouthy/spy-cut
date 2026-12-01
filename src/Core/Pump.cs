@@ -1,4 +1,4 @@
-// StealerTrap.Core - the event pump.
+// SpyCut.Core - the event pump.
 //
 // EventLogWatcher raises EventRecordWritten on a .NET thread-pool thread that has no
 // PowerShell runspace, so a scriptblock handler would crash Windows PowerShell 5.1. This shim
@@ -19,22 +19,26 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace StealerTrap.Core
+namespace SpyCut.Core
 {
     public sealed class PumpItem
     {
-        public string Type;            // alert | crossapp | verified | verify-failed | error
+        public string Type;            // alert | crossapp | verified | verify-failed | relaunch | error
         public RawEvent Event;
         public Decision Decision;
         public ProcSnapshot Snapshot;
-        public bool Held;              // process is still suspended (Armed mode, milestone 3)
+        public bool Held;              // process is still suspended
         public string Message;
+        public ResponseResult Response;   // freeze/kill/lockdown result (alerts handled by the responder)
+        public string IncidentKey;        // pid|createdTicks|image of the offender, shared by all its items
+        public HotEntry Hot;              // relaunch: the hotlist entry that matched
         public DateTime QueuedUtc = DateTime.UtcNow;
     }
 
     public sealed class Pump : IDisposable
     {
         sealed class VerifyJob { public RawEvent Event; public Decision Decision; public bool Suspended; public DateTime? Created; public ProcSnapshot Snapshot; }
+        sealed class RespondJob { public string Type; public RawEvent Event; public Decision Decision; public bool Suspended; public HotEntry Hot; public string Message; public bool HashCheck; }
 
         static readonly EventLogPropertySelector Selector = new EventLogPropertySelector(new[] {
             "Event/EventData/Data[@Name='SubjectUserSid']",
@@ -44,7 +48,11 @@ namespace StealerTrap.Core
             "Event/EventData/Data[@Name='ObjectName']",
             "Event/EventData/Data[@Name='AccessMask']",
             "Event/EventData/Data[@Name='ProcessId']",
-            "Event/EventData/Data[@Name='ProcessName']" });
+            "Event/EventData/Data[@Name='ProcessName']",
+            "Event/EventData/Data[@Name='NewProcessId']",
+            "Event/EventData/Data[@Name='NewProcessName']",
+            "Event/EventData/Data[@Name='CommandLine']",
+            "Event/EventData/Data[@Name='ParentProcessName']" });
 
         public readonly BlockingCollection<PumpItem> Queue = new BlockingCollection<PumpItem>(new ConcurrentQueue<PumpItem>(), 20000);
         readonly BlockingCollection<VerifyJob> _verify = new BlockingCollection<VerifyJob>(2000);
@@ -57,36 +65,58 @@ namespace StealerTrap.Core
         volatile TargetFilter _filter;
         EventLogWatcher _watcher;
         Thread _verifier;
+        Thread _responderThread;
+        readonly BlockingCollection<RespondJob> _respond = new BlockingCollection<RespondJob>(1000);
+        // pid|image -> incident key: later items of an offender (even after it was killed) join its incident
+        readonly ConcurrentDictionary<string, KeyValuePair<string, DateTime>> _keys = new ConcurrentDictionary<string, KeyValuePair<string, DateTime>>(StringComparer.OrdinalIgnoreCase);
 
         public long Received, Dropped, Allowed, Enqueued, Overflow, Errors, Verified, VerifyFailed, Suspends, LastRecordId;
+        public long Received4663, Received4688, Relaunches, HashChecks;
         public DateTime StartedUtc;
         public bool SuspendOnVerify = true;
-        public bool HoldOnVerifyFailure = false;     // set by Armed mode once kill exists (milestone 3)
+        public bool HoldOnVerifyFailure = false;     // Armed mode: a failed verification goes to the responder still suspended
+        public bool RespondEnabled = true;           // live alerts go through the responder (freeze/kill in Armed, analysis in Test)
         public int VerifyTimeoutMs = 10000;
         public string LastError;
+        public readonly ProcMap Map = new ProcMap();
+        public readonly Hotlist Hot = new Hotlist();
+        public readonly Responder Responder;
 
         public Pump(TargetFilter filter, string ledgerPath, string systemRoot)
         {
             _filter = filter; _ledgerPath = ledgerPath; _systemRoot = systemRoot;
             StartedUtc = DateTime.UtcNow;
+            Responder = new Responder(systemRoot, Map, Hot, () => _filter);
         }
 
         public TargetFilter Filter { get { return _filter; } set { _filter = value; } }
         public int PendingVerifications { get { return _pending.Count; } }
+        public int PendingResponses { get { return _respond.Count; } }
 
         // ---------------------------------------------------------------- lifecycle
         public void StartVerifier()
         {
             if (_verifier != null) return;
-            _verifier = new Thread(VerifyLoop) { IsBackground = true, Name = "StealerTrap.Verify" };
+            _verifier = new Thread(VerifyLoop) { IsBackground = true, Name = "SpyCut.Verify" };
             _verifier.Start();
         }
 
+        public void StartResponder()
+        {
+            if (_responderThread != null) return;
+            _responderThread = new Thread(RespondLoop) { IsBackground = true, Name = "SpyCut.Respond" };
+            _responderThread.SetApartmentState(ApartmentState.MTA);
+            _responderThread.Start();
+        }
+
+        /// <summary>xpath: an XPath for the Security log, or a structured &lt;QueryList&gt; (then the log comes from it).</summary>
         public void Start(string xpath, bool readExisting)
         {
             StartedUtc = DateTime.UtcNow;
             StartVerifier();
-            var q = new EventLogQuery("Security", PathType.LogName, xpath);
+            StartResponder();
+            bool structured = xpath != null && xpath.TrimStart().StartsWith("<", StringComparison.Ordinal);
+            var q = new EventLogQuery(structured ? null : "Security", PathType.LogName, xpath);
             _watcher = new EventLogWatcher(q, null, readExisting);
             _watcher.EventRecordWritten += OnRecord;
             _watcher.Enabled = true;
@@ -96,6 +126,8 @@ namespace StealerTrap.Core
         {
             try { if (_watcher != null) { _watcher.Enabled = false; _watcher.Dispose(); _watcher = null; } } catch { }
             try { _verify.CompleteAdding(); } catch { }
+            try { _respond.CompleteAdding(); } catch { }
+            if (_responderThread != null) _responderThread.Join(15000);
             foreach (var kv in _pending) if (kv.Value.Suspended) ResumeTracked(kv.Key);
         }
 
@@ -147,6 +179,7 @@ namespace StealerTrap.Core
             e.SubjectSid = Str(v[0]); e.SubjectUser = Str(v[1]); e.SubjectDomain = Str(v[2]);
             e.LogonId = v[3] is ulong ? "0x" + ((ulong)v[3]).ToString("X") : Str(v[3]);
             e.ObjectName = Str(v[4]); e.AccessMask = ToLong(v[5]); e.ProcessId = (int)ToLong(v[6]); e.ProcessName = Str(v[7]);
+            e.NewProcessId = (int)ToLong(v[8]); e.NewProcessName = Str(v[9]); e.CommandLine = Str(v[10]); e.ParentProcessName = Str(v[11]);
             return e;
         }
 
@@ -157,6 +190,8 @@ namespace StealerTrap.Core
             if (e.RecordId > Interlocked.Read(ref LastRecordId)) Interlocked.Exchange(ref LastRecordId, e.RecordId);
             // Events replayed from the backlog (watcher was down) are reported but never acted on.
             e.Live = (DateTime.UtcNow - e.TimeUtc).TotalSeconds < 30;
+            if (e.EventId == 4688) { ProcessCreated(e); return; }
+            Interlocked.Increment(ref Received4663);
             Decision d;
             try { d = _filter.Evaluate(e); }
             catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = ex.Message; return; }
@@ -165,8 +200,114 @@ namespace StealerTrap.Core
                 case Verdict.Drop: Interlocked.Increment(ref Dropped); return;
                 case Verdict.Allowed: Interlocked.Increment(ref Allowed); return;
                 case Verdict.NeedsVerify: StartVerify(e, d); return;
-                default: Raise(d.Verdict == Verdict.CrossApp ? "crossapp" : "alert", e, d, null, false, null); return;
+                case Verdict.CrossApp: Raise("crossapp", e, d, null, false, null); return;
+                default: Alert("alert", e, d, false, null); return;
             }
+        }
+
+        // ---------------------------------------------------------------- 4688: PID map + relaunch hotlist
+        void ProcessCreated(RawEvent e)
+        {
+            Interlocked.Increment(ref Received4688);
+            if (e.NewProcessId <= 4) return;
+            string img = PathNorm.Normalize(e.NewProcessName);
+            Map.Add(new ProcInfo
+            {
+                Pid = e.NewProcessId, ParentPid = e.ProcessId, Image = img, ParentImage = PathNorm.Normalize(e.ParentProcessName),
+                CommandLine = e.CommandLine, CreatedUtc = e.TimeUtc, Source = "event", UserSid = e.SubjectSid, LogonId = e.LogonId
+            });
+            if (!e.Live || Hot.Count == 0) return;
+            var hit = Hot.MatchExact(img, e.CommandLine);
+            if (hit != null) { QueueRelaunch(e, hit, false); return; }
+            // Renamed copy? Same size as a hotlisted image, not a whitelisted app: hash it on the responder thread.
+            try
+            {
+                var fi = new FileInfo(img);
+                if (fi.Exists && Hot.SizeCandidate(fi.Length) && _filter.MatchProcess(img).Length == 0) QueueRelaunch(e, null, true);
+            }
+            catch { }
+        }
+
+        void QueueRelaunch(RawEvent e, HotEntry hit, bool hashCheck)
+        {
+            var job = new RespondJob { Type = "relaunch", Event = e, Hot = hit, HashCheck = hashCheck };
+            if (!_respond.TryAdd(job)) { Interlocked.Increment(ref Overflow); LastError = "response queue full (relaunch)"; }
+        }
+
+        /// <summary>A live alert goes to the responder (once per offender); everything else is reported directly.</summary>
+        void Alert(string type, RawEvent e, Decision d, bool suspended, string msg)
+        {
+            string pk = e.ProcessId + "|" + e.ProcessName;
+            if (e.Live && RespondEnabled && !_keys.ContainsKey(pk))
+            {
+                _keys[pk] = new KeyValuePair<string, DateTime>(null, DateTime.UtcNow);      // claimed; key filled in by the responder
+                if (_respond.TryAdd(new RespondJob { Type = type, Event = e, Decision = d, Suspended = suspended, Message = msg })) return;
+                KeyValuePair<string, DateTime> dummy; _keys.TryRemove(pk, out dummy);
+                msg = (msg == null ? "" : msg + "; ") + "response queue full";
+            }
+            if (suspended) ResumeTracked(e.ProcessId);       // never leave a process frozen without a responder
+            Raise(type, e, d, null, false, msg);
+        }
+
+        void RespondLoop()
+        {
+            foreach (var job in _respond.GetConsumingEnumerable())
+            {
+                try
+                {
+                    var e = job.Event;
+                    if (job.Type == "relaunch")
+                    {
+                        HotEntry hit = job.Hot;
+                        string img = PathNorm.Normalize(e.NewProcessName);
+                        if (job.HashCheck)
+                        {
+                            Interlocked.Increment(ref HashChecks);
+                            if (Acl.IsUserWritable(img))
+                            {
+                                long size = new FileInfo(img).Length;
+                                hit = Hot.MatchHash(Hotlist.Sha256Of(img, Hot.MaxHashBytes), size);
+                            }
+                            if (hit == null) continue;
+                        }
+                        Interlocked.Increment(ref Relaunches);
+                        Hot.CountRelaunch(hit);
+                        var rr = Responder.Respond("relaunch", e.NewProcessId, img, e.TimeUtc, false);
+                        if (string.IsNullOrEmpty(rr.CreatorImage)) { rr.CreatorPid = e.ProcessId; rr.CreatorImage = PathNorm.Normalize(e.ParentProcessName); rr.Mechanism = Policy.Mechanism(rr.CreatorImage); }
+                        TryEnqueue(new PumpItem { Type = "relaunch", Event = e, Snapshot = rr.Offender, Response = rr, Hot = hit, IncidentKey = hit.IncidentKey,
+                                                  Message = (hit.Image.Equals(img, StringComparison.OrdinalIgnoreCase) ? "relaunch of " : "renamed copy (same SHA-256) of ") + hit.Image + ": " + rr.Mechanism });
+                        continue;
+                    }
+                    var r = Responder.Respond(job.Type, e.ProcessId, e.ProcessName, e.TimeUtc, job.Suspended);
+                    string pk = e.ProcessId + "|" + e.ProcessName;
+                    _keys[pk] = new KeyValuePair<string, DateTime>(r.Key, DateTime.UtcNow);
+                    if (job.Suspended)
+                    {
+                        if (r.Killed || !Responder.Armed || r.OffenderGone) LedgerRemove(e.ProcessId);   // else stays suspended, ledger resumes it on restart
+                    }
+                    TryEnqueue(new PumpItem { Type = job.Type, Event = e, Decision = job.Decision, Snapshot = r.Offender, Response = r, IncidentKey = r.Key,
+                                              Message = job.Message ?? (job.Decision != null ? job.Decision.Reason : null) });
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.Increment(ref Errors); LastError = "responder: " + ex.Message;
+                    TryEnqueue(new PumpItem { Type = "error", Event = job.Event, Decision = job.Decision, Message = "response failed: " + ex.Message });
+                }
+                PruneKeys();
+            }
+        }
+
+        void PruneKeys()
+        {
+            if (_keys.Count < 2000) return;
+            foreach (var kv in _keys) if ((DateTime.UtcNow - kv.Value.Value).TotalMinutes > 30) { KeyValuePair<string, DateTime> d; _keys.TryRemove(kv.Key, out d); }
+        }
+
+        /// <summary>The incident key the responder assigned to this offender, if any.</summary>
+        public string KeyFor(int pid, string processName)
+        {
+            KeyValuePair<string, DateTime> v;
+            return _keys.TryGetValue(pid + "|" + processName, out v) ? v.Key : null;
         }
 
         // ---------------------------------------------------------------- suspend -> verify -> resume
@@ -201,7 +342,7 @@ namespace StealerTrap.Core
             {
                 VerifyJob dummy; _pending.TryRemove(e.ProcessId, out dummy);
                 if (job.Suspended) ResumeTracked(e.ProcessId);
-                Raise("alert", e, d, job.Snapshot, false, "verification queue full");
+                Alert("alert", e, d, false, "verification queue full");
             }
         }
 
@@ -232,7 +373,8 @@ namespace StealerTrap.Core
                         string why = !done ? "signature check timed out after " + VerifyTimeoutMs + " ms"
                                    : (d2 == null || d2.Verdict == Verdict.NeedsVerify) ? "signature could not be verified (file missing or changed)"
                                    : d2.Reason;
-                        Raise("verify-failed", job.Event, d2 ?? job.Decision, job.Snapshot, hold, why);
+                        if (job.Event.Live) Alert("verify-failed", job.Event, d2 ?? job.Decision, hold, why);
+                        else Raise("verify-failed", job.Event, d2 ?? job.Decision, job.Snapshot, false, why);
                     }
                 }
                 catch (Exception ex)
@@ -305,9 +447,10 @@ namespace StealerTrap.Core
 
         void Raise(string type, RawEvent e, Decision d, ProcSnapshot snap, bool held, string msg)
         {
-            if (snap == null && e != null && e.Live && (type == "alert" || type == "crossapp" || type == "verify-failed"))
+            string key = e != null ? KeyFor(e.ProcessId, e.ProcessName) : null;
+            if (snap == null && key == null && e != null && e.Live && (type == "alert" || type == "crossapp" || type == "verify-failed"))
                 snap = SnapshotCached(e.ProcessId);
-            TryEnqueue(new PumpItem { Type = type, Event = e, Decision = d, Snapshot = snap, Held = held, Message = msg ?? (d != null ? d.Reason : null) });
+            TryEnqueue(new PumpItem { Type = type, Event = e, Decision = d, Snapshot = snap, Held = held, IncidentKey = key, Message = msg ?? (d != null ? d.Reason : null) });
         }
 
         void TryEnqueue(PumpItem item)
@@ -378,7 +521,7 @@ namespace StealerTrap.Core
                 }
                 catch { }
             }
-            _thread = new Thread(Loop) { IsBackground = true, Name = "StealerTrap.Warm" };
+            _thread = new Thread(Loop) { IsBackground = true, Name = "SpyCut.Warm" };
             _thread.Start();
         }
 

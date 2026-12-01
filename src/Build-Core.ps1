@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Compiles src\Core\*.cs into StealerTrap.Core.dll. Called by install.ps1 in a child process
+    Compiles src\Core\*.cs into SpyCut.Core.dll. Called by install.ps1 in a child process
     (New-STCoreAssembly); not meant to be run by hand, but harmless if you do.
 #>
 param(

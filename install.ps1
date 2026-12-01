@@ -1,21 +1,32 @@
 <#
 .SYNOPSIS
-    Installs StealerTrap (milestone 2: discovery, audit SACLs, watcher and watchdog, report-only).
+    Installs SpyCut (milestone 3: detection + response).
 
 .DESCRIPTION
     Run from an elevated Windows PowerShell 5.1 prompt in the repository folder. It:
-      * creates %ProgramData%\StealerTrap (SYSTEM + Administrators only) and copies the code there
-      * compiles the C# core once (StealerTrap.Core.dll) and records its SHA-256
+      * creates %ProgramData%\SpyCut (SYSTEM + Administrators only) and copies the code there
+      * compiles the C# core once (SpyCut.Core.dll) and records its SHA-256
       * discovers apps for every user profile and verifies their executables' signatures
-      * turns on File System success auditing and adds audit SACLs to the discovered files
+      * turns on File System and Process Creation success auditing and command-line logging,
+        and adds audit SACLs to the discovered files
       * offers to enlarge the Security log (only with your consent; restored on uninstall)
+      * pre-creates the network lockdown firewall rules (DISABLED until a detection in Armed mode)
+      * registers the event source "SpyCut" in the Application log
       * registers three SYSTEM tasks (Watcher, Watchdog, Rediscover) and starts the watcher
-    Milestone 2 only REPORTS: no process is killed and the network is never blocked.
     Everything is undone by uninstall.ps1.
 
 .PARAMETER Mode
-    Test  = detect and report only (no kill, no network lockdown). Default until v1.0.
-    Armed = full response (kill + lockdown arrive in milestone 3; until then Armed also only reports).
+    Test  = detect, report, alert; no kill, no lockdown, no quarantine. Default until v1.0.
+    Armed = full response: freeze + kill the offender (and an unsigned parent in a user-writable
+            folder), block the network, quarantine the unsigned image.
+.PARAMETER KeepRdpFromLan
+    Lockdown rules leave TCP/UDP 3389 from private address ranges open, so an RDP session from the
+    LAN survives a lockdown. Other remote-access tools are cut off in any case.
+.PARAMETER NoQuarantine
+    Never move the offender's file into quarantine (kill + lockdown only).
+.PARAMETER MaxAncestorKill
+    How many parent levels may be killed when they are unsigned and in a user-writable folder
+    (0 = never kill a parent; default 1; max 3).
 .PARAMETER DryRun
     Discovery + summary only; writes nothing and needs no elevation. Without elevation only the
     current user is scanned (other users' registry hives cannot be loaded).
@@ -31,7 +42,10 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Test', 'Armed')][string]$Mode = 'Test',
+    [ValidateSet('Test', 'Armed')][string]$Mode,
+    [switch]$KeepRdpFromLan,
+    [switch]$NoQuarantine,
+    [ValidateRange(0, 3)][int]$MaxAncestorKill = -1,
     [switch]$DryRun,
     [string[]]$AcceptReaders = @(),
     [ValidateRange(-1, 4096)][int]$SecurityLogSizeMB = 0,
@@ -49,7 +63,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 }
 
 $repo = $PSScriptRoot
-foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine') {
+foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown') {
     Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking
 }
 
@@ -57,12 +71,13 @@ $admin = Test-STAdmin
 if (-not $DryRun -and -not $admin) { throw 'Installation needs an elevated prompt (Run as administrator). Use -DryRun to only see what would be monitored.' }
 
 function Write-Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
+function Write-Warn([string]$m) { Write-Host "  WARNING: $m" -ForegroundColor Yellow }
 
 if ($DryRun) {
     Write-Step 'Dry run: discovery only, nothing is written.'
     Import-STCore
     $cache = @{}
-    $cfg = Invoke-STDiscoveryPass -SigCache $cache -CurrentUserOnly:(-not $admin) -SearchBudgetSec $SearchBudgetSec -Mode $Mode
+    $cfg = Invoke-STDiscoveryPass -SigCache $cache -CurrentUserOnly:(-not $admin) -SearchBudgetSec $SearchBudgetSec -Mode $(if ($Mode) { $Mode } else { 'Test' })
     if (-not $admin) { Write-Host 'Not elevated: only the current user was scanned.' -ForegroundColor Yellow }
     Write-Host (Format-STDiscoverySummary $cfg.discovery)
     $n = (Get-STDesiredTargets $cfg).Count
@@ -77,31 +92,33 @@ $paths = Get-STPaths
 if (Get-STTask 'Watcher') {
     Write-Step 'Stopping the running watcher (upgrade / reinstall)'
     Stop-STTask 'Watcher'
-    for ($i = 0; $i -lt 20 -and (Get-STTask 'Watcher').State -eq 4; $i++) { Start-Sleep -Milliseconds 250 }
+    for ($i = 0; $i -lt 40 -and (Get-STTask 'Watcher').State -eq 4; $i++) { Start-Sleep -Milliseconds 250 }
 }
 
 # ---------------------------------------------------------------- install folder
 Write-Step "Preparing $($paths.Root) (SYSTEM and Administrators only)"
 Set-STProtectedAcl -Path $paths.Root
-foreach ($d in $paths.App, $paths.Data, $paths.Logs, $paths.Reports) {
+foreach ($d in $paths.App, $paths.Data, $paths.Logs, $paths.Reports, $paths.Quarantine) {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
 if (-not (Test-STProtectedAcl -Path $paths.Root)) { throw "Could not lock down $($paths.Root)." }
 Enable-STFileLog
+$previous = Read-STJson $paths.Config
+if (-not $Mode) { $Mode = if ($previous -and $previous.PSObject.Properties['mode']) { [string]$previous.mode } else { 'Test' } }
 Write-STLog INFO "install started (version $(Get-STVersion), mode $Mode)"
 
 Write-Step 'Copying code'
 Copy-STAppFiles -RepoRoot $repo -AppDir $paths.App
 
-Write-Step 'Compiling the C# core once (StealerTrap.Core.dll)'
+Write-Step 'Compiling the C# core once (SpyCut.Core.dll)'
 $core = [ordered]@{ dll = $paths.CoreDll; sha256 = $null; loadMode = 'dll'; note = $null }
 try {
     $core.sha256 = New-STCoreAssembly -OutputAssembly $paths.CoreDll -SourceDir (Join-Path $paths.App 'src\Core')
     # Load it in a child process: proves the DLL is loadable (e.g. not blocked by Smart App Control)
     # without pinning this session to it.
     $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
-    $probe = & $ps -NoProfile -NonInteractive -Command "[void][Reflection.Assembly]::LoadFrom('$($paths.CoreDll -replace "'", "''")'); [StealerTrap.Core.Pump].FullName" 2>&1
-    if ("$probe" -notmatch 'StealerTrap\.Core\.Pump') { throw "the compiled DLL could not be loaded: $probe" }
+    $probe = & $ps -NoProfile -NonInteractive -Command "[void][Reflection.Assembly]::LoadFrom('$($paths.CoreDll -replace "'", "''")'); [SpyCut.Core.Pump].FullName" 2>&1
+    if ("$probe" -notmatch 'SpyCut\.Core\.Pump') { throw "the compiled DLL could not be loaded: $probe" }
 } catch {
     Write-STLog WARN "core DLL not usable, falling back to in-memory compile: $_"
     Write-Host "Warning: the compiled core is not usable ($($_.Exception.Message)); the watcher will compile in memory at start." -ForegroundColor Yellow
@@ -111,7 +128,6 @@ Import-STCore      # in-memory copy for this installer session
 
 # ---------------------------------------------------------------- discovery
 Write-Step 'Discovering apps for every user profile (this verifies signatures, may take a minute)'
-$previous = Read-STJson $paths.Config
 $cache = Import-STSigCache -Path $paths.SigCache
 $cfg = Invoke-STDiscoveryPass -Previous $previous -SigCache $cache -SearchBudgetSec $SearchBudgetSec -Mode $Mode
 $cfg.mode = $Mode
@@ -129,6 +145,48 @@ foreach ($r in @($cfg.discovery.readers | Where-Object { $_.source -eq 'thirdPar
 $cfg.whitelist.acceptedReaders = @($accepted | Select-Object -Unique)
 $cfg | Add-Member -NotePropertyName installedUtc -NotePropertyValue $(if ($previous -and $previous.PSObject.Properties['installedUtc']) { $previous.installedUtc } else { [datetime]::UtcNow.ToString('o') })
 
+# ---------------------------------------------------------------- response options
+$resp = $cfg.response
+if ($PSBoundParameters.ContainsKey('KeepRdpFromLan')) { $resp.keepRdpFromLan = [bool]$KeepRdpFromLan }
+if ($PSBoundParameters.ContainsKey('NoQuarantine')) { $resp.quarantine = -not $NoQuarantine }
+if ($MaxAncestorKill -ge 0) { $resp.maxAncestorKill = $MaxAncestorKill; $resp.killAncestors = $MaxAncestorKill -gt 0 }
+
+Write-Step 'Remote access check (a lockdown cuts the network)'
+$rdp = Get-STRdpStatus
+if ($rdp.OverRdp -and -not $resp.keepRdpFromLan) {
+    Write-Warn 'You are connected over RDP. A lockdown would cut this session and you could not restore remotely.'
+    if (-not $NonInteractive) {
+        $ans = Read-Host '  Keep RDP (TCP/UDP 3389) reachable from the local network during a lockdown? [Y/n]'
+        if ($ans -notmatch '^(n|no|nein)$') { $resp.keepRdpFromLan = $true }
+    }
+}
+if ($rdp.Enabled -and -not $resp.keepRdpFromLan) { Write-Warn 'Remote Desktop is enabled. A lockdown blocks it too (use -KeepRdpFromLan to keep it from the LAN).' }
+if ($resp.keepRdpFromLan) { Write-Host '  RDP from private address ranges stays reachable during a lockdown (-KeepRdpFromLan).' }
+$tools = @(Get-STRemoteAccessTools)
+if ($tools.Count) { Write-Warn "remote-access tools found: $($tools -join ', '). A lockdown cuts them off; there is no exemption for them." }
+Write-Host '  If the firewall cannot be used, the fallback disables network adapters: then NO exemption works, -KeepRdpFromLan included.'
+
+Write-Step 'Pre-creating the lockdown firewall rules (disabled)'
+$state0 = Read-STJson $paths.State
+$lockActive = Test-STLockdownActive $state0
+try {
+    $specs = Get-STFirewallRuleSpecs -KeepRdpFromLan:([bool]$resp.keepRdpFromLan)
+    $resp.firewallRules = @(Install-STFirewallRules -Specs $specs -Enabled:$lockActive)
+    Write-Host "  $(@($resp.firewallRules).Count) rule(s) in group '$(Get-STFirewallGroup)'$(if ($lockActive) { ' (ENABLED: a lockdown is active)' } else { ', disabled' })."
+    foreach ($w in @(Test-STFirewallUsable)) { Write-Warn $w }
+} catch {
+    $resp.firewallRules = @()
+    Write-Warn "could not create firewall rules ($($_.Exception.Message)). A lockdown will disable network adapters instead."
+    Write-STLog WARN "firewall rules not created: $_"
+}
+
+Write-Step 'Event log source'
+$sourceCreated = $false
+try {
+    if (-not [Diagnostics.EventLog]::SourceExists('SpyCut')) { [Diagnostics.EventLog]::CreateEventSource('SpyCut', 'Application'); $sourceCreated = $true }
+    Write-Host '  Application log, source SpyCut.'
+} catch { Write-Warn "could not register the event source: $($_.Exception.Message)" }
+
 # ---------------------------------------------------------------- arming
 $armResult = Invoke-STLocked {
     Save-STJson -InputObject $cfg -Path $paths.Config
@@ -136,18 +194,20 @@ $armResult = Invoke-STLocked {
 
     $state = Read-STJson $paths.State
     if (-not $state) { $state = [pscustomobject]@{ schemaVersion = 1; armed = @(); saclLosses = [pscustomobject]@{} } }
+    if ($sourceCreated) { $state | Add-Member -NotePropertyName eventSourceCreated -NotePropertyValue $true -Force }
 
-    Write-Step 'Turning on File System success auditing'
+    Write-Step 'Turning on File System + Process Creation auditing and command-line logging'
     $ap = Enable-STAuditPolicy
     # Keep the ORIGINAL values from the first install, so uninstall restores what the user had.
-    if (-not ($state.PSObject.Properties['auditPolicy'] -and $state.auditPolicy)) { $state | Add-Member -NotePropertyName auditPolicy -NotePropertyValue $ap -Force }
+    $existing = if ($state.PSObject.Properties['auditPolicy']) { $state.auditPolicy } else { $null }
+    $state | Add-Member -NotePropertyName auditPolicy -NotePropertyValue (Merge-STAuditPolicyRecord -Existing $existing -Current $ap) -Force
 
     Write-Step 'Security log size'
     $cur = Get-STSecurityLogMaxBytes
     $want = 0L
     if ($SecurityLogSizeMB -gt 0) { $want = [int64]$SecurityLogSizeMB * 1MB }
     elseif ($SecurityLogSizeMB -eq 0 -and $cur -lt 128MB -and -not $NonInteractive) {
-        Write-Host ("  The Security log is {0} MB. Auditing file reads adds events; at this size older audit history is overwritten quickly." -f [math]::Round($cur / 1MB))
+        Write-Host ("  The Security log is {0} MB. File-read and process-creation auditing add events; at this size older audit history is overwritten quickly." -f [math]::Round($cur / 1MB))
         $ans = Read-Host '  Raise it to 256 MB? (restored on uninstall) [Y/n]'
         if ($ans -notmatch '^(n|no|nein)$') { $want = 256MB }
     }
@@ -170,7 +230,7 @@ $armResult = Invoke-STLocked {
 $s = $armResult
 Write-Host ("  armed {0} new, {1} already in place, {2} failed, {3} removed (no longer discovered)" -f $s.armed, $s.already, $s.failed, $s.removed)
 foreach ($e in @($s.errors | Select-Object -First 10)) { Write-Host "  could not arm: $e" -ForegroundColor Yellow }
-Write-STLog INFO ("install: SACLs armed={0} already={1} failed={2}" -f $s.armed, $s.already, $s.failed)
+Write-STLog INFO ("install: SACLs armed={0} already={1} failed={2}; firewall rules={3}" -f $s.armed, $s.already, $s.failed, @($resp.firewallRules).Count)
 
 # ---------------------------------------------------------------- tasks
 Write-Step 'Registering scheduled tasks (Watcher, Watchdog, Rediscover) and starting the watcher'
@@ -190,11 +250,15 @@ Write-Host ''
 if ($ok) {
     Write-Host ("Watcher running (PID {0}): {1} target(s), {2} trusted principal(s), {3} cached signature(s)." -f $hb.pid, $hb.targets, $hb.principals, $hb.sigCache) -ForegroundColor Green
 } else {
-    Write-Host 'The watcher did not report a heartbeat within 30 s. Check status.ps1 and the log in %ProgramData%\StealerTrap\logs.' -ForegroundColor Yellow
+    Write-Host 'The watcher did not report a heartbeat within 30 s. Check status.ps1 and the log in %ProgramData%\SpyCut\logs.' -ForegroundColor Yellow
 }
-Write-Host "Mode: $Mode. Milestone 2 only REPORTS (reports in $($paths.Reports)); nothing is killed or blocked." -ForegroundColor Green
+if ($Mode -eq 'Armed') {
+    Write-Host "Mode: Armed. A detection KILLS the process, BLOCKS the network$(if ($resp.quarantine) { ' and QUARANTINES the unsigned file' })." -ForegroundColor Green
+} else {
+    Write-Host "Mode: Test. Detections are reported (Desktop report + message box), nothing is killed or blocked. Arm with: install.ps1 -Mode Armed" -ForegroundColor Green
+}
 Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
 Write-Host ''
 Write-Host 'EMERGENCY (false positive, no Restore shortcut): double-click emergency-restore.cmd in this folder,' -ForegroundColor Yellow
 Write-Host "or from an elevated prompt: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $paths.App 'emergency-restore.ps1')`"" -ForegroundColor Yellow
-Write-Host '(no files at all: netsh advfirewall firewall set rule group="StealerTrap" new enable=no)' -ForegroundColor Yellow
+Write-Host '(no files at all: netsh advfirewall firewall set rule group="SpyCut" new enable=no)' -ForegroundColor Yellow

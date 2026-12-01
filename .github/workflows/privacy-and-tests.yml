@@ -26,7 +26,7 @@ jobs:
         env:
           # The hosted runner is an elevated, throw-away VM: run the tests that set SACLs,
           # toggle File System auditing and read the Security log.
-          STEALERTRAP_E2E: '1'
+          SPYCUT_E2E: '1'
         run: |
           # Tests use Pester 3/4 syntax, which matches the Pester 3.4 that ships with Windows.
           Install-Module Pester -RequiredVersion 4.10.1 -Force -SkipPublisherCheck -Scope CurrentUser

@@ -1,12 +1,15 @@
 <#
 .SYNOPSIS
-    StealerTrap watcher: the long-running detection core (scheduled task, SYSTEM, at boot).
+    SpyCut watcher: the long-running detection and response core (scheduled task, SYSTEM, at boot).
 
 .DESCRIPTION
-    Subscribes to Security event 4663 through the C# pump (StealerTrap.Core.Pump), which filters
-    in the event callback and hands only relevant items to this loop. Writes a heartbeat every
-    60 s, persists newly verified signatures, reloads the filter when config.json changes, and
-    turns alerts into incident reports.
+    Subscribes to Security events 4663 (file read) and 4688 (process creation) through the C# pump
+    (SpyCut.Core.Pump). The pump filters in the event callback, keeps the PID map and the relaunch
+    hotlist, and runs the response (freeze -> snapshot -> kill -> network lockdown) on its own thread
+    in C#, before anything reaches this loop. This loop then does what may take seconds: state, reports
+    (install folder + Desktop), message boxes, the Application log, enrichment and quarantine.
+    It also writes a heartbeat every 60 s, persists newly verified signatures and reloads the filter
+    and the response options when config.json changes.
 
 .PARAMETER Console
     Elevated foreground run for testing: prints every item. The scheduled task must not be
@@ -19,7 +22,7 @@ param([switch]$Console, [int]$RunSeconds = 0)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Discovery', 'Engine', 'Response') {
+foreach ($m in 'Common', 'Discovery', 'Engine', 'Lockdown', 'Quarantine', 'Response') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 
@@ -29,7 +32,7 @@ if ($Console -and -not (Test-STAdmin)) { throw 'Watcher -Console needs an elevat
 if ($Console) {
     Import-Module (Join-Path $PSScriptRoot 'Arming.psm1') -Force -DisableNameChecking
     $t = Get-STTask 'Watcher'
-    if ($t -and $t.State -eq 4) { throw 'The scheduled watcher is running. Stop it first (Task Scheduler > StealerTrap > Watcher > End), then run -Console.' }
+    if ($t -and $t.State -eq 4) { throw 'The scheduled watcher is running. Stop it first (Task Scheduler > SpyCut > Watcher > End), then run -Console.' }
 }
 
 $paths = Get-STPaths
@@ -71,27 +74,58 @@ function Save-DirtySignatures($Pump) {
     Write-STLog INFO "persisted $($dirty.Count) newly verified signature(s)"
 }
 
+function Sync-LockdownState($Pump, [switch]$Startup) {
+    <# Lockdown + hotlist from state.json. A restore (Restore UI or emergency-restore) ends the lockdown: forget the hotlist. #>
+    $state = Read-STJson $paths.State
+    $active = Test-STLockdownActive $state
+    if ($active -and $Startup) {
+        $Pump.Responder.LockdownActive = $true
+        $hot = if ($state.PSObject.Properties['hotlist']) { @($state.hotlist) } else { @() }
+        foreach ($h in $hot) { if ($h -and $h.image) { $Pump.Hot.Add((ConvertTo-STHotEntry $h)) } }
+        Write-Out WARN "network lockdown is active (since $($state.lockdown.startedUtc)); $($Pump.Hot.Count) hotlisted image(s) loaded"
+        try {
+            $rules = @($state.lockdown.rules)
+            if ($rules.Count -and [string]$state.lockdown.method -like 'firewall*') {
+                $q = [SpyCut.Core.FirewallLockdown]::Query([string[]]$rules)
+                $off = @($rules | Where-Object { -not $q[$_] })
+                if ($off.Count) { Write-Out WARN "lockdown record is active but these rules are not enabled (lifted by hand?): $($off -join ', '). Not re-enabled: a human override wins." }
+            }
+        } catch { Write-STLog WARN "could not check lockdown rules: $_" }
+    } elseif (-not $active -and $Pump.Responder.LockdownActive) {
+        $Pump.Responder.LockdownActive = $false
+        $n = $Pump.Hot.Count; $Pump.Hot.Clear()
+        Write-Out INFO "lockdown ended (restored); relaunch hotlist cleared ($n entr$(if ($n -eq 1) { 'y' } else { 'ies' }))"
+    }
+}
+
 $started = [datetime]::UtcNow
 $filter = New-Filter
 $ledger = Join-Path $paths.Data 'suspended.txt'
-$pump = New-Object StealerTrap.Core.Pump($filter, $ledger, (Get-STMachineFolders).SystemRoot)
+$sysRoot = (Get-STMachineFolders).SystemRoot
+$pump = New-Object SpyCut.Core.Pump($filter, $ledger, $sysRoot)
+$options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
 $resumed = $pump.ResumeFromLedger()
 if ($resumed -gt 0) { Write-Out WARN "resumed $resumed process(es) left suspended by a previous watcher run" }
+$seeded = $pump.Map.Seed()
+Sync-LockdownState $pump -Startup
+Enable-STIncidentOutputs -Desktop -EventLog -MessageBox
 
 $hbPath = Get-STHeartbeatPath
 $hb = Read-STJson $hbPath
 $after = if ($hb -and $hb.PSObject.Properties['lastRecordId']) { [int64]$hb.lastRecordId } else { 0 }
-$xpath = New-STWatcherXPath -EventIds @(4663) -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs $(if ($after -gt 0) { 600000 } else { 0 })
-try { $pump.Start($xpath, ($after -gt 0)) }
-catch { Write-STLog ERROR "watcher: event subscription failed ($xpath): $_"; exit 5 }
+$query = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs $(if ($after -gt 0) { 600000 } else { 0 })
+try { $pump.Start($query, ($after -gt 0)) }
+catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exit 5 }
 
-$warmer = New-Object StealerTrap.Core.CacheWarmer($pump)
-$warmer.Start([StealerTrap.Core.CacheWarmer]::RootsFromPatterns($filter.Patterns))
-Write-Out INFO ("watcher started (mode {0}, pid {1}): {2} target(s), {3} principal(s), {4} cached signature(s), {5} folder(s) watched for updates{6}" -f
-    $mode, $PID, $filter.TargetCount, $filter.PrincipalCount, $filter.Cache.Count, $warmer.WatchCount, $(if ($after -gt 0) { ", replaying backlog after record $after" } else { '' }))
+$warmer = New-Object SpyCut.Core.CacheWarmer($pump)
+$warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($filter.Patterns))
+Write-Out INFO ("watcher started (mode {0}, pid {1}): {2} target(s), {3} principal(s), {4} cached signature(s), {5} folder(s) watched for updates, {6} running process(es) mapped, firewall rules {7}{8}" -f
+    $mode, $PID, $filter.TargetCount, $filter.PrincipalCount, $filter.Cache.Count, $warmer.WatchCount, $seeded, @($options.firewallRules).Count,
+    $(if ($after -gt 0) { ", replaying backlog after record $after" } else { '' }))
+if ($mode -eq 'Armed' -and @($options.firewallRules).Count -eq 0) { Write-Out WARN 'Armed mode without pre-created firewall rules: a lockdown falls back to disabling network adapters. Re-run install.ps1.' }
 
 $cfgStamp = (New-Object IO.FileInfo $paths.Config).LastWriteTimeUtc
-$nextBeat = [datetime]::MinValue; $nextCfgCheck = [datetime]::UtcNow.AddSeconds(10); $nextFlush = [datetime]::UtcNow
+$nextBeat = [datetime]::MinValue; $nextCfgCheck = [datetime]::UtcNow.AddSeconds(10); $nextFlush = [datetime]::UtcNow; $nextPrune = [datetime]::UtcNow.AddSeconds(60)
 
 try {
     while ($true) {
@@ -102,16 +136,16 @@ try {
                     'verified' { Write-Out INFO "verified + resumed: $($item.Decision.Image) (PID $($item.Event.ProcessId)) -> $($item.Decision.MatchedPrincipal)" }
                     'error'    { Write-Out WARN "pump: $($item.Message)" }
                     default {
-                        $inc = Add-STIncidentItem -Item $item -Mode $mode
-                        if ($inc.isNew) {
-                            Write-Out ALERT "[$($inc.severity)] $($inc.verdict)"
-                            Write-STIncidentReport $inc       # first write immediately
-                        } elseif ($Console) {
-                            Write-Host "    + $($item.Type) $($item.Event.ObjectName)"
+                        if ($item.Response) {
+                            $r = $item.Response
+                            Write-Out ALERT ("[{0}] {1} PID {2}: {3}" -f $item.Type, $(if ($r.Armed) { 'Armed' } else { 'Test' }), $r.Offender.Pid, (@($r.Actions | ForEach-Object { "$($_.Action)=$(if ($_.Ok) { 'ok' } else { 'FAILED' })" }) -join ', '))
                         }
+                        $inc = Invoke-STIncidentPipeline -Item $item -Mode $mode -Pump $pump -Options $options
+                        if ($inc.isNew) { Write-Out ALERT "[$($inc.severity)] $($inc.verdict)" }
+                        elseif ($Console) { Write-Host "    + $($item.Type) $($item.Event.ObjectName)" }
                     }
                 }
-            } catch { Write-STLog ERROR "item handling failed: $_" }
+            } catch { Write-STLog ERROR "item handling failed: $_ $($_.ScriptStackTrace)" }
         }
 
         $now = [datetime]::UtcNow
@@ -119,6 +153,7 @@ try {
 
         if ($now -ge $nextCfgCheck) {
             $nextCfgCheck = $now.AddSeconds(10)
+            try { Sync-LockdownState $pump } catch { Write-STLog ERROR "state check failed: $_" }
             $st = (New-Object IO.FileInfo $paths.Config).LastWriteTimeUtc
             if ($st -ne $cfgStamp) {
                 try {
@@ -127,12 +162,18 @@ try {
                     $mode = [string]$cfg.mode
                     Save-DirtySignatures $pump
                     $pump.Filter = New-Filter
+                    $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
                     $warmer.Dispose()
-                    $warmer = New-Object StealerTrap.Core.CacheWarmer($pump)
-                    $warmer.Start([StealerTrap.Core.CacheWarmer]::RootsFromPatterns($pump.Filter.Patterns))
-                    Write-Out INFO "config changed: filter reloaded ($($pump.Filter.TargetCount) targets, $($pump.Filter.PrincipalCount) principals)"
+                    $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
+                    $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($pump.Filter.Patterns))
+                    Write-Out INFO "config changed: mode $mode; filter reloaded ($($pump.Filter.TargetCount) targets, $($pump.Filter.PrincipalCount) principals)"
                 } catch { Write-STLog ERROR "config reload failed (keeping the old filter): $_" }
             }
+        }
+
+        if ($now -ge $nextPrune) {
+            $nextPrune = $now.AddSeconds(60)
+            try { [void]$pump.Map.Prune() } catch { Write-STLog WARN "PID map prune failed: $_" }
         }
 
         if ($now -ge $nextBeat) {
@@ -150,5 +191,5 @@ try {
     try { $pump.Dispose() } catch { }
     try { Sync-STIncidentReports } catch { }
     try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started) -Path $hbPath } catch { }
-    Write-STLog INFO "watcher stopped (received $($pump.Received), alerts/queued $($pump.Enqueued))"
+    Write-STLog INFO "watcher stopped (received $($pump.Received): 4663 $($pump.Received4663), 4688 $($pump.Received4688); queued $($pump.Enqueued); responses $($pump.Responder.Responses))"
 }

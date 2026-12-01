@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    StealerTrap - everything that changes system configuration, each with an exact undo:
+    SpyCut - everything that changes system configuration, each with an exact undo:
       * audit SACLs on target files/folders (only our own ACE is ever added or removed)
       * the "File System" audit subcategory (by GUID, so it works on localized Windows)
       * the Security log maximum size (only with the user's consent)
@@ -14,7 +14,7 @@ $script:AuditGuid = @{
     FileSystem      = '{0CCE921D-69AE-11D9-BED3-505054503030}'
     ProcessCreation = '{0CCE922B-69AE-11D9-BED3-505054503030}'
 }
-$script:TaskFolder = 'StealerTrap'
+$script:TaskFolder = 'SpyCut'
 
 # ------------------------------------------------------------------ SACLs
 function New-STAuditRule {
@@ -61,7 +61,7 @@ function Set-STTargetSecurity {
 
 function Enable-STSecurityPrivilege {
     Import-STCore
-    if (-not [StealerTrap.Core.Privileges]::Enable('SeSecurityPrivilege')) {
+    if (-not [SpyCut.Core.Privileges]::Enable('SeSecurityPrivilege')) {
         throw 'Could not enable SeSecurityPrivilege (needed to write audit SACLs). Run elevated.'
     }
 }
@@ -204,27 +204,80 @@ function Set-STAuditSetting {
     if ($LASTEXITCODE -ne 0) { throw "auditpol /set failed: $out" }
 }
 
+$script:CmdLineKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
+$script:CmdLineValue = 'ProcessCreationIncludeCmdLine_Enabled'
+
+function Get-STCmdLineLogging {
+    <# The ProcessCreationIncludeCmdLine_Enabled value, or $null when it is not set. #>
+    $v = Get-ItemProperty -LiteralPath $script:CmdLineKey -Name $script:CmdLineValue -ErrorAction SilentlyContinue
+    if ($v) { return [int]$v.($script:CmdLineValue) }
+    return $null
+}
+
+function Set-STCmdLineLogging {
+    param($Value)
+    if ($null -eq $Value) { Remove-ItemProperty -LiteralPath $script:CmdLineKey -Name $script:CmdLineValue -ErrorAction SilentlyContinue; return }
+    if (-not (Test-Path -LiteralPath $script:CmdLineKey)) { New-Item -Path $script:CmdLineKey -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $script:CmdLineKey -Name $script:CmdLineValue -Value ([int]$Value) -Type DWord
+}
+
 function Enable-STAuditPolicy {
-    <# Turns on File System success auditing. Returns what to restore on uninstall. #>
+    <#
+        Turns on File System and Process Creation success auditing (by GUID) and command-line logging
+        for process creation (4688 needs it for the PID map, enrichment and the relaunch hotlist).
+        Returns what to restore on uninstall.
+    #>
     $prev = Get-STAuditSetting $script:AuditGuid.FileSystem
     if ($null -eq $prev) { throw 'Could not read the File System audit setting.' }
     if (-not ($prev -band 1)) { Set-STAuditSetting $script:AuditGuid.FileSystem ($prev -bor 1) }
+    $pc = Get-STAuditSetting $script:AuditGuid.ProcessCreation
+    if ($null -eq $pc) { throw 'Could not read the Process Creation audit setting.' }
+    if (-not ($pc -band 1)) { Set-STAuditSetting $script:AuditGuid.ProcessCreation ($pc -bor 1) }
+    $cl = Get-STCmdLineLogging
+    if ($cl -ne 1) { Set-STCmdLineLogging 1 }
     # Make sure subcategory settings are not overridden by legacy category policy.
     $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
     $old = (Get-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -ErrorAction SilentlyContinue)
     $oldVal = if ($old) { [int]$old.SCENoApplyLegacyAuditPolicy } else { $null }
     if ($oldVal -ne 1) { Set-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -Value 1 -Type DWord }
-    [pscustomobject]@{ fileSystemPrevious = $prev; scenoapplyPrevious = $oldVal }
+    [pscustomobject]@{ fileSystemPrevious = $prev; scenoapplyPrevious = $oldVal; processCreationPrevious = $pc; cmdLinePrevious = $cl }
+}
+
+function Merge-STAuditPolicyRecord {
+    <#
+        Keeps the values recorded at the FIRST install (what the user had) and only adds fields that an
+        older install did not record yet (upgrade from a version without Process Creation auditing).
+    #>
+    param($Existing, [Parameter(Mandatory)]$Current)
+    if (-not $Existing) { return $Current }
+    foreach ($p in $Current.PSObject.Properties) {
+        if (-not $Existing.PSObject.Properties[$p.Name]) { $Existing | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value }
+    }
+    return $Existing
+}
+
+function Get-STAuditStatus {
+    $fs = Get-STAuditSetting $script:AuditGuid.FileSystem
+    $pc = Get-STAuditSetting $script:AuditGuid.ProcessCreation
+    [pscustomobject]@{
+        FileSystem      = ($null -ne $fs -and ($fs -band 1))
+        ProcessCreation = ($null -ne $pc -and ($pc -band 1))
+        CommandLine     = ((Get-STCmdLineLogging) -eq 1)
+    }
 }
 
 function Test-STAuditPolicy {
-    $v = Get-STAuditSetting $script:AuditGuid.FileSystem
-    return ($null -ne $v -and ($v -band 1))
+    $s = Get-STAuditStatus
+    return ($s.FileSystem -and $s.ProcessCreation -and $s.CommandLine)
 }
 
 function Restore-STAuditPolicy {
     param([Parameter(Mandatory)]$Saved)
     if ($null -ne $Saved.fileSystemPrevious) { Set-STAuditSetting $script:AuditGuid.FileSystem ([int]$Saved.fileSystemPrevious) }
+    if ($Saved.PSObject.Properties['processCreationPrevious'] -and $null -ne $Saved.processCreationPrevious) {
+        Set-STAuditSetting $script:AuditGuid.ProcessCreation ([int]$Saved.processCreationPrevious)
+    }
+    if ($Saved.PSObject.Properties['cmdLinePrevious']) { Set-STCmdLineLogging $Saved.cmdLinePrevious }
     $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
     if ($null -eq $Saved.scenoapplyPrevious) { Remove-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -ErrorAction SilentlyContinue }
     elseif ([int]$Saved.scenoapplyPrevious -ne 1) { Set-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -Value ([int]$Saved.scenoapplyPrevious) -Type DWord }
@@ -255,7 +308,7 @@ function New-STTaskXml {
     param(
         [Parameter(Mandatory)][string]$ScriptPath,
         [Parameter(Mandatory)][ValidateSet('Watcher', 'Watchdog', 'Rediscover')][string]$Kind,
-        [string]$Description = 'StealerTrap'
+        [string]$Description = 'SpyCut'
     )
     $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
     if ($ScriptPath.Contains('"')) { throw 'Script path must not contain quotes.' }
@@ -282,7 +335,7 @@ function New-STTaskXml {
 @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Author>StealerTrap</Author><Description>$(ConvertTo-STXmlText $Description)</Description></RegistrationInfo>
+  <RegistrationInfo><Author>SpyCut</Author><Description>$(ConvertTo-STXmlText $Description)</Description></RegistrationInfo>
   <Triggers>$triggers</Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
@@ -362,13 +415,14 @@ function Unregister-STTasks {
 function Register-STTasks {
     <# Watcher (boot, restart on failure), Watchdog (every 5 min), Rediscover (logon + daily). #>
     param([Parameter(Mandatory)][string]$AppDir)
-    Register-STTask 'Watcher'    (New-STTaskXml -Kind Watcher    -ScriptPath (Join-Path $AppDir 'src\Watcher.ps1')  -Description 'StealerTrap: watches credential-store access (Security event 4663).')
-    Register-STTask 'Watchdog'   (New-STTaskXml -Kind Watchdog   -ScriptPath (Join-Path $AppDir 'src\Watchdog.ps1') -Description 'StealerTrap: keeps the watcher, audit policy and SACLs in place.')
-    Register-STTask 'Rediscover' (New-STTaskXml -Kind Rediscover -ScriptPath (Join-Path $AppDir 'rediscover.ps1')   -Description 'StealerTrap: re-runs app discovery and re-arms SACLs.')
+    Register-STTask 'Watcher'    (New-STTaskXml -Kind Watcher    -ScriptPath (Join-Path $AppDir 'src\Watcher.ps1')  -Description 'SpyCut: watches credential-store access (Security events 4663 and 4688) and responds.')
+    Register-STTask 'Watchdog'   (New-STTaskXml -Kind Watchdog   -ScriptPath (Join-Path $AppDir 'src\Watchdog.ps1') -Description 'SpyCut: keeps the watcher, audit policy and SACLs in place.')
+    Register-STTask 'Rediscover' (New-STTaskXml -Kind Rediscover -ScriptPath (Join-Path $AppDir 'rediscover.ps1')   -Description 'SpyCut: re-runs app discovery and re-arms SACLs.')
 }
 
 Export-ModuleMember -Function New-STAuditRule, Test-STRuleInSecurity, Test-STTargetSacl, Set-STTargetSacl, Remove-STTargetSacl,
     Get-STDesiredTargets, Sync-STSacls, Clear-STSacls, Enable-STSecurityPrivilege,
     ConvertFrom-STAuditpolCsv, Get-STAuditSetting, Set-STAuditSetting, Enable-STAuditPolicy, Test-STAuditPolicy, Restore-STAuditPolicy, Get-STAuditGuid,
+    Get-STAuditStatus, Merge-STAuditPolicyRecord, Get-STCmdLineLogging, Set-STCmdLineLogging,
     Get-STSecurityLogMaxBytes, Set-STSecurityLogMaxBytes,
     New-STTaskXml, Register-STTask, Register-STTasks, Get-STTask, Start-STTask, Stop-STTask, Unregister-STTasks, Get-STTaskFolder

@@ -46,7 +46,7 @@ Describe 'Resolve-STShellFolder (Desktop resolution)' {
 }
 
 Describe 'Runtime write guard' {
-    $root = Join-Path $TestDrive 'pd\StealerTrap'
+    $root = Join-Path $TestDrive 'pd\SpyCut'
     Set-STInstallRootOverride $root
     $p = Get-STPaths
 
@@ -112,17 +112,17 @@ Describe 'File-system safety helpers' {
 Describe 'Core signature verifier' {
     Import-STCore
     It 'validates a catalog-signed Windows binary offline' {
-        $r = [StealerTrap.Core.Authenticode]::Verify((Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'))
+        $r = [SpyCut.Core.Authenticode]::Verify((Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'))
         [string]$r.Status | Should Be 'Valid'
         $r.SignerName | Should Be 'Microsoft Windows'
     }
     It 'reports an unsigned file as NotSigned' {
         $f = Join-Path $TestDrive 'unsigned.exe'
         [IO.File]::WriteAllBytes($f, [byte[]](0x4D, 0x5A) + (New-Object byte[] 64))
-        [string]([StealerTrap.Core.Authenticode]::Verify($f)).Status | Should Be 'NotSigned'
+        [string]([SpyCut.Core.Authenticode]::Verify($f)).Status | Should Be 'NotSigned'
     }
     It 'reports a missing file as Error' {
-        [string]([StealerTrap.Core.Authenticode]::Verify((Join-Path $TestDrive 'missing.exe'))).Status | Should Be 'Error'
+        [string]([SpyCut.Core.Authenticode]::Verify((Join-Path $TestDrive 'missing.exe'))).Status | Should Be 'Error'
     }
     It 'reports a tampered signed file as Invalid' {
         $embedded = Get-ChildItem (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe')
@@ -130,7 +130,7 @@ Describe 'Core signature verifier' {
         $b[4096] = $b[4096] -bxor 0xFF
         $f = Join-Path $TestDrive 'tampered.exe'
         [IO.File]::WriteAllBytes($f, $b)
-        $r = [StealerTrap.Core.Authenticode]::Verify($f)
+        $r = [SpyCut.Core.Authenticode]::Verify($f)
         [string]$r.Status | Should Not Be 'Valid'
     }
 }

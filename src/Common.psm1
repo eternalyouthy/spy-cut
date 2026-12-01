@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    StealerTrap - shared helpers: install paths, runtime-write guard, logging, JSON,
+    SpyCut - shared helpers: install paths, runtime-write guard, logging, JSON,
     per-user folder resolution (language independent, works for redirected folders),
     ACL helpers and loading of the locally compiled C# core.
 
@@ -10,7 +10,7 @@
 Set-StrictMode -Version 2.0
 
 # ------------------------------------------------------------------ constants
-$script:Product   = 'StealerTrap'
+$script:Product   = 'SpyCut'
 $script:SourceDir = $PSScriptRoot                                   # ...\src (repo checkout or installed copy)
 $script:SourceRoot = Split-Path -Parent $PSScriptRoot               # repo root or install\app
 $script:LogToFile = $false
@@ -58,7 +58,7 @@ function Get-STPaths {
         Config     = Join-Path $root 'data\config.json'
         State      = Join-Path $root 'data\state.json'
         SigCache   = Join-Path $root 'data\sigcache.json'
-        CoreDll    = Join-Path $root 'app\bin\StealerTrap.Core.dll'
+        CoreDll    = Join-Path $root 'app\bin\SpyCut.Core.dll'
     }
 }
 
@@ -105,7 +105,7 @@ function Write-STLog {
     Write-Verbose $line
     if (-not $script:LogToFile) { return }
     try {
-        $log = Join-Path (Get-STPaths).Logs 'stealertrap.log'
+        $log = Join-Path (Get-STPaths).Logs 'spycut.log'
         Assert-STRuntimePath $log
         $fi = New-Object IO.FileInfo $log
         if ($fi.Exists -and $fi.Length -gt 5MB) {
@@ -151,11 +151,11 @@ function Invoke-STLocked {
             (New-Object Security.Principal.SecurityIdentifier $s), [Security.AccessControl.MutexRights]::FullControl, 'Allow')))
     }
     $created = $false
-    $m = New-Object Threading.Mutex($false, 'Global\StealerTrap.Data', [ref]$created, $sec)
+    $m = New-Object Threading.Mutex($false, 'Global\SpyCut.Data', [ref]$created, $sec)
     $got = $false
     try {
         try { $got = $m.WaitOne($TimeoutMs) } catch [Threading.AbandonedMutexException] { $got = $true }
-        if (-not $got) { throw 'Timed out waiting for the StealerTrap data lock.' }
+        if (-not $got) { throw 'Timed out waiting for the SpyCut data lock.' }
         return (& $Script)
     } finally {
         if ($got) { $m.ReleaseMutex() }
@@ -280,7 +280,7 @@ function Invoke-STWithUserHive {
     if (-not (Test-STAdmin)) { return $null }
     $dat = Join-Path $User.ProfilePath 'NTUSER.DAT'
     if (-not (Test-Path -LiteralPath $dat)) { return $null }
-    $mount = 'StealerTrap_' + [guid]::NewGuid().ToString('N')
+    $mount = 'SpyCut_' + [guid]::NewGuid().ToString('N')
     $null = & reg.exe load "HKU\$mount" $dat 2>&1
     if ($LASTEXITCODE -ne 0) { return $null }
     try { return (& $Action $mount) }
@@ -475,7 +475,7 @@ function Import-STCore {
         compiled DLL. Without: compiles in memory (development, tests, dry runs).
     #>
     param([string]$DllPath, [string]$ExpectedSha256)
-    if ('StealerTrap.Core.Pump' -as [type]) { return }
+    if ('SpyCut.Core.Pump' -as [type]) { return }
     if ($DllPath) {
         if (-not (Test-Path -LiteralPath $DllPath)) { throw "Core DLL missing: $DllPath" }
         if ($ExpectedSha256) {

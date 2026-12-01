@@ -9,7 +9,7 @@ function New-File([string]$Path, [string]$Content = 'x') {
     [IO.File]::WriteAllText($Path, $Content)
 }
 function New-Ev([string]$Object, [string]$Image, [long]$Mask = 1, [int]$ProcessId = 999999) {
-    $e = New-Object StealerTrap.Core.RawEvent
+    $e = New-Object SpyCut.Core.RawEvent
     $e.EventId = 4663; $e.RecordId = 1; $e.TimeUtc = [datetime]::UtcNow; $e.ObjectName = $Object; $e.ProcessName = $Image
     $e.ProcessId = $ProcessId; $e.AccessMask = $Mask; $e.SubjectUser = 'alice'; $e.SubjectDomain = 'TESTPC'
     $e.SubjectSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
@@ -29,7 +29,7 @@ Describe 'TargetFilter.Evaluate' {
     New-File "$TestDrive\edge\msedge.exe" 'edge'; New-File "$TestDrive\reader\scan.exe" 'scan'
     New-File "$TestDrive\other\file.dat"
 
-    $f = New-Object StealerTrap.Core.TargetFilter
+    $f = New-Object SpyCut.Core.TargetFilter
     $chrome = $f.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Google Chrome', [string[]]@('Google LLC'))
     $f.AddPattern($chrome, "$TestDrive\app\*.exe"); $f.AddPattern($chrome, "$TestDrive\app\*\*.exe")
     $edge = $f.AddPrincipal('edge|S-1', 'app', 'edge', 'Microsoft Edge', [string[]]@('Microsoft Corporation'))
@@ -60,7 +60,7 @@ Describe 'TargetFilter.Evaluate' {
         [string]$f.Evaluate((New-Ev $login "$TestDrive\app\130\helper.exe")).Verdict | Should Be 'NeedsVerify'
     }
     It 'asks for verification when the cached entry is stale (file changed)' {
-        $g = New-Object StealerTrap.Core.TargetFilter
+        $g = New-Object SpyCut.Core.TargetFilter
         $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddPattern($p, "$TestDrive\app\*.exe")
         $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
         Set-Cached $g "$TestDrive\app\chrome.exe" 'Valid' 'Google LLC'
@@ -69,7 +69,7 @@ Describe 'TargetFilter.Evaluate' {
         Set-Cached $f "$TestDrive\app\chrome.exe" 'Valid' 'Google LLC'     # keep the shared filter consistent
     }
     It 'alerts when a whitelisted path carries the wrong signer' {
-        $g = New-Object StealerTrap.Core.TargetFilter
+        $g = New-Object SpyCut.Core.TargetFilter
         $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddPattern($p, "$TestDrive\app\*.exe")
         $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
         Set-Cached $g "$TestDrive\app\chrome.exe" 'Valid' 'Evil Ltd'
@@ -78,7 +78,7 @@ Describe 'TargetFilter.Evaluate' {
         $d.Reason | Should Match 'Evil Ltd'
     }
     It 'never trusts an unsigned binary in a user-writable folder, but does in an admin-only one' {
-        $g = New-Object StealerTrap.Core.TargetFilter
+        $g = New-Object SpyCut.Core.TargetFilter
         $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@()); $g.AddPattern($p, "$TestDrive\app\*.exe")
         $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
         Set-Cached $g "$TestDrive\app\chrome.exe" 'NotSigned' $null $true
@@ -116,13 +116,13 @@ Describe 'TargetFilter.Evaluate' {
         [string]$f.Evaluate((New-Ev $login.ToUpperInvariant() "$TestDrive\APP\CHROME.EXE")).Verdict | Should Be 'Allowed'
     }
     It 'never lets * cross a backslash' {
-        $g = New-Object StealerTrap.Core.TargetFilter
+        $g = New-Object SpyCut.Core.TargetFilter
         $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@()); $g.AddPattern($p, "$TestDrive\app\*.exe")
         $g.MatchProcess("$TestDrive\app\chrome.exe").Count | Should Be 1
         $g.MatchProcess("$TestDrive\app\sub\deep\x.exe").Count | Should Be 0
     }
     It 'maps \??\ prefixes and 8.3 short names to the canonical path' {
-        [StealerTrap.Core.PathNorm]::Normalize('\??\C:\x\y') | Should Be 'C:\x\y'
+        [SpyCut.Core.PathNorm]::Normalize('\??\C:\x\y') | Should Be 'C:\x\y'
         $short = (& cmd.exe /c "for %I in (""$login"") do @echo %~sI").Trim()
         if ($short -match '~') {
             $d = $f.Evaluate((New-Ev $short "$TestDrive\other\stealer.exe"))
@@ -135,7 +135,7 @@ Describe 'Pump (synthetic events)' {
     New-File "$TestDrive\t\Login Data"
     New-File "$TestDrive\fake\fake.exe" 'MZ not really a program'
     $sys = [Environment]::GetFolderPath('System')
-    $f = New-Object StealerTrap.Core.TargetFilter
+    $f = New-Object SpyCut.Core.TargetFilter
     $owner = $f.AddPrincipal('app|1', 'app', 'app', 'Test App', [string[]]@('Nobody'))
     $win = $f.AddPrincipal('reader:win', 'reader', 'win', 'Windows', [string[]]@('Microsoft Windows'))
     $f.AddPattern($win, "$sys\PING.EXE"); $f.AddPattern($win, "$sys\cmd.exe")
@@ -143,8 +143,10 @@ Describe 'Pump (synthetic events)' {
     $f.AddPattern($fake, "$TestDrive\fake\*.exe")
     $f.AddFileTarget("$TestDrive\t\Login Data", $owner, 'app|1', 'Login Data')
     $ledger = "$TestDrive\suspended.txt"
-    $pump = New-Object StealerTrap.Core.Pump($f, $ledger, [Environment]::GetFolderPath('Windows'))
+    $pump = New-Object SpyCut.Core.Pump($f, $ledger, [Environment]::GetFolderPath('Windows'))
+    $pump.Responder.KillAncestors = $false      # Test mode responder (default): snapshot only; no parent signature checks here
     $pump.StartVerifier()
+    $pump.StartResponder()
 
     function Wait-Item([string]$Type, [int]$TimeoutMs = 15000) {
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -155,12 +157,26 @@ Describe 'Pump (synthetic events)' {
         return $null
     }
 
-    It 'queues an alert with a process snapshot for an unknown reader' {
-        $pump.Process((New-Ev "$TestDrive\t\Login Data" "$TestDrive\x\stealer.exe" 1 $PID))
-        $it = Wait-Item 'alert' 2000
+    It 'queues an alert with a process snapshot for an unknown reader (through the Test-mode responder)' {
+        $me = (Get-Process -Id $PID).Path
+        $pump.Process((New-Ev "$TestDrive\t\Login Data" $me 1 $PID))
+        $it = Wait-Item 'alert' 5000
         $it | Should Not BeNullOrEmpty
         $it.Snapshot.Pid | Should Be $PID
         $it.Snapshot.CommandLine | Should Not BeNullOrEmpty
+        $it.Response.Armed | Should Be $false
+        $it.IncidentKey | Should Match "^$PID\|\d+\|"
+        @($it.Response.Actions | Where-Object { $_.Action -eq 'would kill' }).Count | Should Be 1
+        Get-Process -Id $PID | Should Not BeNullOrEmpty
+    }
+    It 'collapses later events of the same offender into its incident key without a second response' {
+        $me = (Get-Process -Id $PID).Path
+        $before = $pump.Responder.Responses
+        $pump.Process((New-Ev "$TestDrive\t\Login Data" $me 1 $PID))
+        $it = Wait-Item 'alert' 3000
+        $it.Response | Should BeNullOrEmpty
+        $it.IncidentKey | Should Match "^$PID\|\d+\|"
+        $pump.Responder.Responses | Should Be $before
     }
     It 'verifies a catalog-signed binary on a cache miss and reports it verified' {
         $pump.SuspendOnVerify = $false
@@ -191,20 +207,20 @@ Describe 'Pump (synthetic events)' {
         $ping = Start-Process -FilePath "$sys\PING.EXE" -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
         try {
             Start-Sleep -Milliseconds 300
-            [StealerTrap.Core.Proc]::Suspend($ping.Id) | Should Be $true
-            $c = [StealerTrap.Core.Proc]::GetCreationUtc($ping.Id)
+            [SpyCut.Core.Proc]::Suspend($ping.Id) | Should Be $true
+            $c = [SpyCut.Core.Proc]::GetCreationUtc($ping.Id)
             Set-Content -LiteralPath $ledger -Value "$($ping.Id)|$($c.Ticks)"
-            $p2 = New-Object StealerTrap.Core.Pump($null, $ledger, [Environment]::GetFolderPath('Windows'))
+            $p2 = New-Object SpyCut.Core.Pump($null, $ledger, [Environment]::GetFolderPath('Windows'))
             $p2.ResumeFromLedger() | Should Be 1
             Test-Path $ledger | Should Be $false
         } finally { if (-not $ping.HasExited) { $ping.Kill() } }
     }
     It 'never suspends protected Windows processes' {
         $win = [Environment]::GetFolderPath('Windows')
-        [StealerTrap.Core.Proc]::IsProtected(1234, "$sys\svchost.exe", $win) | Should Be $true
-        [StealerTrap.Core.Proc]::IsProtected(1234, "$win\explorer.exe", $win) | Should Be $true
-        [StealerTrap.Core.Proc]::IsProtected(1234, "$TestDrive\svchost.exe", $win) | Should Be $false
-        [StealerTrap.Core.Proc]::IsProtected(4, $null, $win) | Should Be $true
+        [SpyCut.Core.Proc]::IsProtected(1234, "$sys\svchost.exe", $win) | Should Be $true
+        [SpyCut.Core.Proc]::IsProtected(1234, "$win\explorer.exe", $win) | Should Be $true
+        [SpyCut.Core.Proc]::IsProtected(1234, "$TestDrive\svchost.exe", $win) | Should Be $false
+        [SpyCut.Core.Proc]::IsProtected(4, $null, $win) | Should Be $true
     }
     $pump.Dispose()
 }
@@ -212,7 +228,7 @@ Describe 'Pump (synthetic events)' {
 Describe 'CacheWarmer roots' {
     New-Item -ItemType Directory "$TestDrive\w\Chrome\Application" -Force | Out-Null
     It 'derives the deepest wildcard-free existing folders and drops nested ones' {
-        $r = [StealerTrap.Core.CacheWarmer]::RootsFromPatterns([string[]]@(
+        $r = [SpyCut.Core.CacheWarmer]::RootsFromPatterns([string[]]@(
             "$TestDrive\w\Chrome\Application\*.exe", "$TestDrive\w\Chrome\Application\*\*.exe",
             "$TestDrive\w\Chrome\*.exe", "$TestDrive\w\Missing\*.exe"))
         @($r).Count | Should Be 1

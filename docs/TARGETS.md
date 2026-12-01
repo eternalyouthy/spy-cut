@@ -1,6 +1,6 @@
 # `src/targets.json` — catalog schema
 
-Everything StealerTrap monitors is described here, so adding an app needs no code change.
+Everything SpyCut monitors is described here, so adding an app needs no code change.
 `tests/Discovery.Tests.ps1` validates the shipped file on every CI run (`Test-STCatalog`).
 
 ## Path tokens

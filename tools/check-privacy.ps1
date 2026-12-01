@@ -68,7 +68,8 @@ function Invoke-GitBytes([string[]]$GitArgs) {
     $null = $p.StandardError.ReadToEnd()
     $p.WaitForExit()
     if ($p.ExitCode -ne 0) { throw "git $($GitArgs -join ' ') failed with exit code $($p.ExitCode)" }
-    return $ms.ToArray()
+    # Unary comma: an empty byte[] would otherwise be unrolled to $null (e.g. nothing staged).
+    return ,$ms.ToArray()
 }
 
 function ConvertTo-Text([byte[]]$Bytes) {

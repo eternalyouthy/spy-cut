@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-    StealerTrap - glue between config.json and the C# core: builds the in-callback filter,
+    SpyCut - glue between config.json and the C# core: builds the in-callback filter,
     the event-log XPath query, and the watcher heartbeat.
 #>
 Set-StrictMode -Version 2.0
@@ -15,7 +15,7 @@ function New-STFilter {
         readers, confirmed third-party readers and user whitelist entries.
     #>
     param([Parameter(Mandatory)]$Config, [hashtable]$SigCache = @{})
-    $cache = New-Object StealerTrap.Core.SigCache
+    $cache = New-Object SpyCut.Core.SigCache
     foreach ($k in $SigCache.Keys) {
         $e = $SigCache[$k]
         $uw = [bool](Get-Prop $e 'userWritable' $true)          # unknown -> no path-only trust
@@ -23,7 +23,7 @@ function New-STFilter {
         if (-not $signer) { $signer = [NullString]::Value }
         $cache.Set([string]$e.path, [int64]$e.lastWriteTicks, [int64]$e.length, [string]$e.status, $signer, $uw)
     }
-    $f = New-Object StealerTrap.Core.TargetFilter($cache)
+    $f = New-Object SpyCut.Core.TargetFilter($cache)
 
     foreach ($a in @($Config.discovery.apps)) {
         if ($a.status -ne 'ready') { continue }
@@ -94,6 +94,54 @@ function New-STWatcherXPath {
     return $q + ']'
 }
 
+function New-STWatcherQuery {
+    <#
+        Structured query (QueryList) with one Select per event type. Separate selects are required:
+        the ProcessName exclusions only make sense for 4663, and a "Data[@Name='ProcessName']!=..."
+        test is FALSE for 4688 (which has no ProcessName field), so a shared expression would
+        silently drop every process-creation event.
+    #>
+    param([string]$LogName = 'Security', [string[]]$ExcludeProcess = @(), [int64]$AfterRecordId = 0, [int]$MaxAgeMs = 0, [switch]$NoProcessCreation)
+    $sel = @(New-STWatcherXPath -EventIds 4663 -ExcludeProcess $ExcludeProcess -AfterRecordId $AfterRecordId -MaxAgeMs $MaxAgeMs)
+    if (-not $NoProcessCreation) { $sel += New-STWatcherXPath -EventIds 4688 -AfterRecordId $AfterRecordId -MaxAgeMs $MaxAgeMs }
+    $log = [Security.SecurityElement]::Escape($LogName)
+    $body = ($sel | ForEach-Object { "<Select Path=`"$log`">$([Security.SecurityElement]::Escape($_))</Select>" }) -join ''
+    return "<QueryList><Query Id=`"0`" Path=`"$log`">$body</Query></QueryList>"
+}
+
+function Get-STResponseOptions {
+    <# config.response with defaults filled in (older configs have no such section). #>
+    param($Config)
+    $r = Get-Prop $Config 'response'
+    [pscustomobject][ordered]@{
+        killAncestors   = [bool](Get-Prop $r 'killAncestors' $true)
+        maxAncestorKill = [int](Get-Prop $r 'maxAncestorKill' 1)
+        quarantine      = [bool](Get-Prop $r 'quarantine' $true)
+        keepRdpFromLan  = [bool](Get-Prop $r 'keepRdpFromLan' $false)
+        firewallRules   = @(Get-Prop $r 'firewallRules' @())
+        restoreShortcut = [string](Get-Prop $r 'restoreShortcut' '')
+    }
+}
+
+function Set-STPumpOptions {
+    <# Applies mode + response options to a running pump (start-up and config reload). #>
+    param([Parameter(Mandatory)]$Pump, [Parameter(Mandatory)]$Config, [string]$SystemRoot)
+    $o = Get-STResponseOptions $Config
+    $armed = ([string]$Config.mode -eq 'Armed')
+    $rs = $Pump.Responder
+    $rs.Armed = $armed
+    $rs.KillAncestors = $o.killAncestors -and $o.maxAncestorKill -gt 0
+    $rs.MaxAncestorKill = [math]::Max(0, [math]::Min(3, $o.maxAncestorKill))
+    $fw = New-Object SpyCut.Core.FirewallLockdown
+    $fw.RuleNames = [string[]]@($o.firewallRules)
+    $rs.Lockdown = $fw
+    $rs.LockdownEnabled = (@($o.firewallRules).Count -gt 0)
+    $m = Get-STMachineFolders
+    $rs.ProtectedRoots = [string[]]@(@($m.SystemRoot, $m.ProgramFiles, $m.ProgramFilesX86) | Where-Object { $_ } | Select-Object -Unique)
+    $Pump.HoldOnVerifyFailure = $armed
+    return $o
+}
+
 function Get-STHeartbeatPath { Join-Path (Get-STPaths).Data 'heartbeat.json' }
 
 function New-STHeartbeat {
@@ -110,7 +158,11 @@ function New-STHeartbeat {
         lastRecordId = $Pump.LastRecordId; lastError = $Pump.LastError
         targets = $Pump.Filter.TargetCount; principals = $Pump.Filter.PrincipalCount; sigCache = $Pump.Filter.Cache.Count
         warmRoots = $(if ($Warmer) { $Warmer.WatchCount } else { 0 }); warmed = $(if ($Warmer) { $Warmer.Warmed } else { 0 })
+        received4663 = $Pump.Received4663; received4688 = $Pump.Received4688; procMap = $Pump.Map.Count
+        hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
+        lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
     }
 }
 
-Export-ModuleMember -Function New-STFilter, Get-STXPathExclusions, New-STWatcherXPath, Get-STHeartbeatPath, New-STHeartbeat
+Export-ModuleMember -Function New-STFilter, Get-STXPathExclusions, New-STWatcherXPath, New-STWatcherQuery, Get-STHeartbeatPath, New-STHeartbeat,
+    Get-STResponseOptions, Set-STPumpOptions

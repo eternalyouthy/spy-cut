@@ -59,10 +59,10 @@ contents does.
 ## D4 — Install folder layout and ACL
 
 ```
-%ProgramData%\StealerTrap\
-  app\     code copied from the checkout + app\bin\StealerTrap.Core.dll
+%ProgramData%\SpyCut\
+  app\     code copied from the checkout + app\bin\SpyCut.Core.dll
   data\    config.json, state.json, sigcache.json
-  logs\    stealertrap.log (rotated at 5 MB)
+  logs\    spycut.log (rotated at 5 MB)
   reports\ alert reports (milestone 3)
 ```
 
@@ -230,7 +230,7 @@ unknown, the event is an alert unless a trusted principal made the read. This cl
 
 Install, rediscover (SYSTEM task), the watchdog (SYSTEM task) and the watcher all
 read-modify-write files in `data\`. They serialize on the named mutex
-`Global\StealerTrap.Data`, whose ACL allows only SYSTEM and Administrators. Rediscovery
+`Global\SpyCut.Data`, whose ACL allows only SYSTEM and Administrators. Rediscovery
 runs its slow signature checks outside the lock and merges the cache inside it.
 
 ## D18 — Watcher restarts: crash, hang, and a planned one every 24 h
@@ -240,7 +240,7 @@ runs its slow signature checks outside the lock and merges the cache inside it.
   after 24 h of uptime to contain slow leaks in long-running PowerShell 5.1 processes.
 * The heartbeat records working set, private bytes, handles and all counters, so the 48 h
   soak test (milestone 5) can be read straight from it.
-* Report-only mode writes incident reports to `%ProgramData%\StealerTrap\reports`.
+* Report-only mode writes incident reports to `%ProgramData%\SpyCut\reports`.
   Desktop copies and the message box come with milestone 3.
 
 ## Open items
@@ -255,7 +255,7 @@ runs its slow signature checks outside the lock and merges the cache inside it.
   Telegram, WhatsApp, Discord and Steam were found. Their executables verified with the
   catalog's signers, after the Steam fix in D2.
 * **Milestone 2 elevated verification.** The parts that need elevation are covered by a
-  test that runs only elevated with `STEALERTRAP_E2E=1`:
+  test that runs only elevated with `SPYCUT_E2E=1`:
   * SACL writes;
   * audit policy;
   * Security-log subscription;
@@ -263,8 +263,10 @@ runs its slow signature checks outside the lock and merges the cache inside it.
 
   CI runs it. Event rates, latency and the atomic-replacement behaviour per app still need
   measuring on a real install (milestone 5).
-* **Pumping 4688 (process creation)** for a PID → parent map is deferred. Snapshots read
-  the parent and command line directly from the live process (`NtQueryInformationProcess`).
+* **Elevated end-to-end run of the response (milestone 3).** Freeze → kill, quarantine and the
+  relaunch watch are unit-tested on harmless test processes. Lockdown through COM is
+  covered by the `SPYCUT_E2E=1` test on a TEST-NET rule. A full Armed-mode run (simulator →
+  kill → lockdown → report → message box) on a clean VM belongs to milestone 5.
 * **WhatsApp.** It rotates numbered `nondb_settings*.dat` files, so its items are
   `replaced` (folder SACL + name filter). Which file actually holds the session key on
   current builds is still to be confirmed.
@@ -287,11 +289,119 @@ double-clickable `emergency-restore.cmd`) does that and depends on nothing gener
 
 This fixes a contract the lockdown code (milestone 3) must keep:
 
-* every lockdown firewall rule has `Grouping = "StealerTrap"` and a name starting with
-  `"StealerTrap "`, so `netsh advfirewall firewall set rule group="StealerTrap" new enable=no`
-  lifts the firewall part even with no StealerTrap file left;
+* every lockdown firewall rule has `Grouping = "SpyCut"` and a name starting with
+  `"SpyCut "`, so `netsh advfirewall firewall set rule group="SpyCut" new enable=no`
+  lifts the firewall part even with no SpyCut file left;
 * `state.json` gets `lockdown = { active, startedUtc, incidentId, disabledAdapters:
   [{ name, interfaceGuid }], profilesTurnedOn: [NET_FW_PROFILE2 values] }` and a top-level
   `hotlist` array. The emergency restore sets `active = false`, `endedUtc`,
   `endedBy = "emergency-restore"` and empties `hotlist`; the watcher and watchdog must treat
   that as a completed restore and never re-apply it.
+
+## D20 — Process creation auditing is part of v1.0
+
+The response needs to know each process's parent, start time and command line, and it
+needs to see a killed program being started again. So install turns on *Process Creation*
+success auditing (by GUID) and `ProcessCreationIncludeCmdLine_Enabled`, and the watcher
+subscribes to 4688 as well as 4663. The previous values are recorded and restored on
+uninstall.
+
+* The C# pump keeps a PID → (parent, image, command line, start time) map. It is bounded
+  (20 000 entries, trimmed to 90 %). Entries expire after the process exits. At start the
+  map is seeded with the processes already running.
+* For 4688, `ProcessId` is the **creator**. `ProcessName` is not set, so 4688 gets its own
+  XPath branch (D13's shared expression would drop it).
+* Detecting browser-launch abuse on 4688 (debugging flags, foreign `--user-data-dir`) stays
+  in v1.1. In v1.0, 4688 is used only for the map, enrichment and the relaunch watch (D23).
+
+## D21 — Freeze, snapshot, then kill, only through held handles
+
+The target set is the offender, its descendants (the 4688 map plus a live Toolhelp walk)
+and, if it qualifies (D22), its parent.
+
+* Each member is opened once, with suspend, terminate, query and synchronize rights. Its
+  start time is compared with the expected one; a mismatch means the PID was reused, and
+  that member is dropped. The held handle also keeps the PID from being reused while
+  SpyCut works.
+* Members are suspended children first, so two processes that restart each other cannot
+  do it in between. The snapshot (image, command line, tree, user, session, TCP
+  connections) is taken while they are frozen. Then they are terminated through the same
+  handles.
+* A failure on one member (protected process, access denied) is recorded and the pipeline
+  goes on.
+* **Signed interpreters are killed, not left frozen.** This covers `powershell.exe`,
+  `cmd.exe`, `wscript.exe`, `mshta.exe`, `rundll32.exe`, `python.exe`, `node.exe` and
+  similar. "Freeze only" was considered and rejected as the default, for three reasons:
+  * any process of the same user can resume a frozen process, so a surviving loader
+    undoes it;
+  * a frozen process keeps its file handles and locks;
+  * killing an interpreter costs little, because the network is cut anyway.
+
+## D22 — Killing a parent: barriers and the start-time check
+
+A parent is killed only if **all** of these hold:
+
+* it is unsigned or invalidly signed;
+* its image is user-writable (by ACL, as in D2);
+* it started **before** the child (otherwise its PID was reused by an unrelated process);
+* it is not a barrier.
+
+A barrier is any Microsoft-signed image under the Windows folder: `explorer.exe`,
+`svchost.exe`, `services.exe`, `WmiPrvSE.exe`, `taskhostw.exe` and so on. It is identified
+by path **and** signature, never by name, so a renamed `explorer.exe` in `%TEMP%` is a
+suspect, not a barrier. The walk never goes through a barrier and stops after
+`MaxAncestorKill` levels (default 1, at most 3, 0 turns it off). If the offender itself is
+a barrier, SpyCut only locks the network down.
+
+## D23 — Relaunch watch
+
+After a kill, the image goes on a hotlist: path, size, SHA-256 when known, the surviving
+parent and the incident id. The hotlist holds at most 64 entries, one per image. While a
+lockdown is active it is saved in `state.json`, so Run keys and logon tasks are caught after
+a reboot too. Any restore clears it.
+
+* Every 4688 is matched against the hotlist in the C# callback. A renamed copy is caught
+  if it is in a user-writable folder, is not whitelisted and has the same size; it is then
+  hashed off the hot path (only up to 64 MB) and compared.
+* On a match, the creator decides what happens:
+  * an unsigned, user-writable creator is a loader: both are frozen and killed;
+  * a barrier creator (Task Scheduler, a service, WMI, Explorer for Run keys) is never
+    touched; only the new child is killed, and the report names the mechanism and the
+    persistence entry.
+* Persistence entries are reported, not deleted or disabled. Quarantine (D24) makes the
+  relaunch fail anyway.
+* A bare interpreter (no command line) is never hotlisted, since that would kill every
+  later `powershell.exe`.
+* A relaunch adds to the existing incident and report; it does not raise a new message
+  box.
+
+## D24 — Auto-quarantine in Armed mode, on by default
+
+A quarantined file cannot be started by any task, service, Run key or watchdog. The image
+qualifies only if **all** hold:
+
+* it is unsigned or invalidly signed;
+* it is user-writable by ACL;
+* it is not whitelisted;
+* it is not an interpreter or system tool, and not under the Windows or Program Files
+  folders.
+
+Signed offenders are never quarantined; they rely on kill + relaunch watch.
+
+* The file is moved to `quarantine\<sha256>.bin` (SYSTEM + Administrators only, Deny
+  Execute). Its original ACL and `Zone.Identifier` go into the metadata, so the Restore UI
+  (milestone 4) can put it back.
+* If it is locked: Deny Execute in place, then a move at the next reboot. If Defender
+  already removed it, that is logged.
+* Test mode moves nothing; the report says what *would* have been quarantined.
+* `-NoQuarantine` turns it off.
+* Known gap: DLL side-loading. When a signed exe in a user-writable folder loads a
+  malicious DLL, the exe is not eligible, so quarantining stops nothing there.
+
+## D25 — Outputs outside the install folder are opt-in per process
+
+The response module writes Desktop copies, Application-log entries and **message boxes**
+only after the caller turns them on (`Enable-STIncidentOutputs -Desktop -EventLog
+-MessageBox`). Only the watcher does that; the watchdog enables only the event log. Tests
+and tools that run the incident pipeline therefore never put a real `WTSSendMessage` box
+on the developer's screen, nor a report on their Desktop.

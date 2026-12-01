@@ -1,4 +1,4 @@
-# StealerTrap
+# SpyCut
 
 A Windows tripwire against commodity infostealers (Lumma, RedLine, Vidar, StealC and
 similar). It watches the files where browsers, messengers and wallets keep passwords,
@@ -8,14 +8,16 @@ that process, cuts the network and leaves a report on your Desktop.
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: work in progress, milestone 2 of 5 toward v1.0.**
-> Detection works: discovery, audit SACLs, the event watcher and the watchdog. It only
-> **reports** so far: killing the process, cutting the network, the Desktop report and the
-> restore UI are **not implemented yet**. See [Roadmap](#roadmap).
+> **Status: work in progress, milestone 3 of 5 toward v1.0.**
+> Detection and response work: discovery, audit SACLs, the event watcher, the watchdog and, in
+> `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop report and the alert
+> message box. The default is still **Test mode** (report only). The Restore shortcut and UI
+> are **not implemented yet**; use the [emergency restore](#emergency-get-the-network-back-without-the-restore-shortcut)
+> until then. See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
-StealerTrap is a **tripwire, not an antivirus**. It complements Microsoft Defender and does
+SpyCut is a **tripwire, not an antivirus**. It complements Microsoft Defender and does
 not replace it.
 
 **Designed to catch**
@@ -30,7 +32,7 @@ not replace it.
 * Windows logs a file read (*event 4663*) *after* the read. A native stealer can read
   Chrome's `Local State` and `Login Data` in 50–200 ms. The realistic win is stopping the
   upload and the rest of the collection (Telegram, wallets, cookies), not the first read.
-  StealerTrap does **not** promise that nothing gets exfiltrated.
+  SpyCut does **not** promise that nothing gets exfiltrated.
 * Out of scope:
   * a targeted attacker with admin rights who disables the tool;
   * raw-disk or Volume Shadow Copy reads, which bypass file auditing;
@@ -49,12 +51,12 @@ automatically** (kill plus network cut) instead of only alerting.
 
 | Project | What it does | Difference |
 |---|---|---|
-| Splunk Security Content: *Non Chrome Process Accessing Chrome Default Dir*, *Credentials from Password Stores Chrome Login Data Access* | Security 4663 on Chrome files, with a process-*name* exclusion list | StealerTrap requires path **and** a valid signature from the expected publisher. A renamed `chrome.exe` in `%TEMP%` does not pass. |
+| Splunk Security Content: *Non Chrome Process Accessing Chrome Default Dir*, *Credentials from Password Stores Chrome Login Data Access* | Security 4663 on Chrome files, with a process-*name* exclusion list | SpyCut requires path **and** a valid signature from the expected publisher. A renamed `chrome.exe` in `%TEMP%` does not pass. |
 | Elastic: *Potential Cookies Theft via Browser Debugging*, *Access of Stored Browser Credentials* | Alerts on remote-debugging flags and credential-file access | Same signals (the flags arrive in v1.1), plus automatic response |
 | Palo Alto Cortex XDR: Credential Gathering Protection | Commercial EDR module | Free, local, auditable |
 | scidrow-hunter (hobby project, Python) | Polls every ~5 s for unverified processes holding Chrome / Telegram files with an external connection, then kills them | Event-driven (sub-second target), more apps, cuts the network |
 
-## Install (milestone 2)
+## Install (milestone 3)
 
 Requires Windows 10 22H2+ or Windows 11 and **Windows PowerShell 5.1** (`powershell.exe`,
 not PowerShell 7).
@@ -81,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\sim\sim-copy-login-d
 ```
 
 Then look at the result from an elevated prompt (watcher counters, recent reports). The
-reports are in `%ProgramData%\StealerTrap\reports`:
+reports are in `%ProgramData%\SpyCut\reports`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\status.ps1
@@ -107,20 +109,20 @@ never created), double-click **`emergency-restore.cmd`** in the repository folde
 confirm the Windows (UAC) prompt. Or, from an elevated prompt:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\StealerTrap\app\emergency-restore.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SpyCut\app\emergency-restore.ps1"
 ```
 
-It works offline and needs only administrator rights. It switches StealerTrap to **Test
+It works offline and needs only administrator rights. It switches SpyCut to **Test
 mode** first (so the same false positive cannot lock you out again a second later), disables
-StealerTrap's firewall block rules, re-enables network adapters the lockdown disabled, and
-notes what it did in `%ProgramData%\StealerTrap\reports`. `-KeepProtection` keeps the
+SpyCut's firewall block rules, re-enables network adapters the lockdown disabled, and
+notes what it did in `%ProgramData%\SpyCut\reports`. `-KeepProtection` keeps the
 current mode. Re-arm later with `install.ps1 -Mode Armed`.
 
 If even the scripts are gone, this one command from an elevated prompt lifts the firewall
 part of a lockdown:
 
 ```powershell
-netsh advfirewall firewall set rule group="StealerTrap" new enable=no
+netsh advfirewall firewall set rule group="SpyCut" new enable=no
 ```
 
 When the elevated script runs, it uses the copy in the protected install folder if it can, not
@@ -131,28 +133,66 @@ the prompt you start it from.
 
 Nothing is hidden, and `uninstall.ps1` undoes all of it:
 
-* **Install folder.** `%ProgramData%\StealerTrap`, accessible only to SYSTEM and
-  Administrators. It holds a copy of the scripts, `app\bin\StealerTrap.Core.dll` (compiled
+* **Install folder.** `%ProgramData%\SpyCut`, accessible only to SYSTEM and
+  Administrators. It holds a copy of the scripts, `app\bin\SpyCut.Core.dll` (compiled
   locally from `src\Core\*.cs`), `data\` (config, state, signature cache, heartbeat), `logs\`
   and `reports\`.
 * **Audit policy.** The *File System* subcategory gets *Success* auditing (by GUID, so it
   works on any language). `SCENoApplyLegacyAuditPolicy` is set to 1, so legacy category
   policy cannot override it. The previous values are restored on uninstall.
 * **Audit SACLs.** "Everyone, ReadData, Success" goes on the discovered files, or on their
-  folders as inherit-only (see [docs/TARGETS.md](docs/TARGETS.md)). Only StealerTrap's own
+  folders as inherit-only (see [docs/TARGETS.md](docs/TARGETS.md)). Only SpyCut's own
   entry is ever removed.
 * **Security log size.** Only if you agree at install: raised to 256 MB, restored on
   uninstall.
-* **Scheduled tasks** in the folder `\StealerTrap`, all running as SYSTEM:
+* **Scheduled tasks** in the folder `\SpyCut`, all running as SYSTEM:
   * `Watcher`: at boot, restarted on failure;
   * `Watchdog`: every 5 minutes;
   * `Rediscover`: at logon and daily.
 
-Later milestones add, and list here:
+* **Process creation auditing.** The *Process Creation* subcategory gets *Success* auditing
+  (event 4688) and `ProcessCreationIncludeCmdLine_Enabled` is set to 1, so the watcher knows
+  each process's parent, start time and command line. Previous values are restored on
+  uninstall.
+* **Firewall block rules**, pre-created **disabled** in the group `SpyCut`. Only a detection
+  in Armed mode enables them. With `-KeepRdpFromLan` they leave TCP/UDP 3389 from private
+  address ranges open.
+* **Event source** `SpyCut` in the Application log.
+* **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
+  used only in Armed mode.
 
-* pre-created, disabled firewall block rules;
-* command-line logging for process creation (v1.1);
-* a Desktop shortcut for restoring the network.
+Milestone 4 adds a Desktop shortcut for restoring the network.
+
+### What happens on a detection (Armed mode)
+
+In Test mode (the default) SpyCut only writes the report and shows the message box; the
+report says what Armed mode *would* have done.
+
+1. **Freeze.** The offending process and its children are suspended, children first, so
+   paired processes cannot restart each other. From here on SpyCut acts only through the
+   handles it holds, never by PID, and checks each process's start time to rule out PID
+   reuse.
+2. **Kill** the frozen set. Its parent is killed too only if it is unsigned, lives in a
+   user-writable folder, started before the child, and is not a system process such as
+   `explorer.exe` or `svchost.exe` (checked by path **and** Microsoft signature, never by
+   name). `-MaxAncestorKill` sets how many levels (default 1, 0 = never).
+3. **Network lockdown**: the pre-created block rules are switched on (tens of ms). If the
+   firewall cannot be used, network adapters are disabled instead.
+4. **Relaunch watch.** If the killed program is started again (by its loader, a scheduled
+   task, a service, a Run key), the new copy is killed and the report names who started it.
+   Persistence entries are reported, not deleted.
+5. **Quarantine** (`-NoQuarantine` turns it off): an unsigned image in a user-writable
+   folder that is not whitelisted is moved to the quarantine folder, so nothing can start
+   it again. Signed programs are never quarantined.
+6. **Report** on the Desktop of every logged-on user (and in `%ProgramData%\SpyCut\reports`),
+   a **message box** in every session, and an entry in the Application log.
+
+Windows logs process creation slightly *after* the process starts, so a relaunched copy can
+run for a fraction of a second before it is killed. By then the network is already off.
+
+**Remote access warning.** A lockdown cuts off Remote Desktop unless you installed with
+`-KeepRdpFromLan` (LAN only). Tailscale, ZeroTier, RustDesk, AnyDesk, TeamViewer and Parsec
+are always cut off. If the adapter fallback is used, no exemption works at all.
 
 ### How detection works
 
@@ -164,7 +204,7 @@ Later milestones add, and list here:
    * so are Defender, Windows Search, OneDrive and backup/AV tools you confirmed at install;
    * everything else is an alert.
 3. **App updated?** A whitelisted path whose binary changed (new timestamp or size) has no
-   valid cache entry yet. StealerTrap **suspends** that process, verifies its signature
+   valid cache entry yet. SpyCut **suspends** that process, verifies its signature
    offline within 10 s, then resumes it, so updates don't raise false alerts. If the
    signature is wrong or the check times out, it reports. A file-system watcher also
    pre-verifies new versions as soon as an updater writes them.
@@ -202,10 +242,10 @@ and caches the result.
 | 0 | Repo skeleton, privacy leak guard, CI | done |
 | 1 | Discovery, signature cache, `config.json`, install summary | done |
 | 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
-| 3 | Kill, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | next |
-| 4 | Restore shortcut + UI, false-positive whitelisting | |
+| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | **done** (not yet run elevated end-to-end on a clean VM) |
+| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | next |
 | 5 | Full test suite, measurements table, demo GIF, `v1.0` | |
-| v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine, Sysmon | |
+| v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 
 Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md).
 
@@ -213,9 +253,9 @@ Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md)
 
 * Tests: `Invoke-Pester -Path tests` (Pester 3.4, which ships with Windows, is enough).
   Tests that change the system (SACLs, audit policy, the Security-log end-to-end test) run
-  only elevated **and** with `STEALERTRAP_E2E=1`. CI sets this on its throw-away runner.
+  only elevated **and** with `SPYCUT_E2E=1`. CI sets this on its throw-away runner.
 * Foreground watcher for debugging (elevated, with the `Watcher` task stopped):
-  `Watcher.ps1 -Console` in `%ProgramData%\StealerTrap\app\src`.
+  `Watcher.ps1 -Console` in `%ProgramData%\SpyCut\app\src`.
 * Privacy: this repository must never contain data from a developer's machine. Read
   [CONTRIBUTING.md](CONTRIBUTING.md) before your first commit.
 

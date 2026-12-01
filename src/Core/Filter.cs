@@ -1,4 +1,4 @@
-// StealerTrap.Core - the in-callback filter. Decides in microseconds whether a 4663 event is
+// SpyCut.Core - the in-callback filter. Decides in microseconds whether a 4663 event is
 // noise (the owning app reading its own file), needs a signature check (whitelisted path but
 // no fresh cache entry), is a cross-app read by another known app, or is an alert.
 // Built once from config.json by the watcher; read-only afterwards except for the caches.
@@ -9,7 +9,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
 
-namespace StealerTrap.Core
+namespace SpyCut.Core
 {
     public enum Verdict { Drop = 0, Allowed = 1, NeedsVerify = 2, CrossApp = 3, Alert = 4 }
 
@@ -27,6 +27,11 @@ namespace StealerTrap.Core
         public string SubjectDomain;
         public string LogonId;
         public bool Live = true;
+        // 4688 (process creation) only; for 4688, ProcessId is the CREATOR's PID
+        public int NewProcessId;
+        public string NewProcessName;
+        public string CommandLine;
+        public string ParentProcessName;
     }
 
     public sealed class Principal
