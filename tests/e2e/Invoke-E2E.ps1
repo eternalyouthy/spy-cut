@@ -271,7 +271,7 @@ try {
     $loader = Start-Sim $exe "respawn 30 read `"$target`" 30"
     Check (Wait-For { $loader.HasExited }) 'pair: loader killed'
     Start-Sleep -Seconds 3
-    Check ((Get-SimProcs $dir).Count -eq 0) 'pair: no worker left, no new generation'
+    Check (@(Get-SimProcs $dir).Count -eq 0) 'pair: no worker left, no new generation'
     $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $exe; $script:j -and @($script:j.quarantine).Count })
     $anc = if ($script:j) { @($script:j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed }) } else { @() }
     Check ($anc.Count -ge 1) 'pair: report shows the loader killed as the parent'
@@ -309,12 +309,12 @@ try {
         Check ([bool]$rl.killed) "task: relaunch killed ($($rl.eventToKillMs) ms after its process-creation event)"
         Check ([string]$rl.mechanism -match 'Task Scheduler|service host') "task: mechanism named ($($rl.mechanism))"
     }
-    Check (Wait-For { (Get-SimProcs $dir2).Count -eq 0 } 5000) 'task: no copy left running'
+    Check (Wait-For { @(Get-SimProcs $dir2).Count -eq 0 } 5000) 'task: no copy left running'
     Check ((Get-Service -Name Schedule).Status -eq 'Running') 'task: Task Scheduler service still running'
     Check ($null -ne (Get-ScheduledTask -TaskName $t1 -ErrorAction SilentlyContinue)) 'task: the task itself is reported, not deleted'
     Start-ScheduledTask -TaskName $t1
     Start-Sleep -Seconds 3
-    Check ((Get-SimProcs $dir).Count -eq 0 -and -not (Test-Path -LiteralPath $exe)) 'task: the next scheduled run cannot start the quarantined image'
+    Check (@(Get-SimProcs $dir).Count -eq 0 -and -not (Test-Path -LiteralPath $exe)) 'task: the next scheduled run cannot start the quarantined image'
     Restore-Network
 
     Step 'Locked file: Deny Execute in place + move at reboot, then undone by the false-positive restore'
