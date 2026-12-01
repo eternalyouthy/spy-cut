@@ -47,4 +47,4 @@ jobs:
         shell: powershell
         env:
           SPYCUT_E2E: '1'
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-E2E.ps1 -Trials 5
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-E2E.ps1 -Trials 10

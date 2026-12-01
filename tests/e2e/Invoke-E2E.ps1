@@ -262,6 +262,11 @@ Write-Host ''
 Write-Host ('read -> kill:  median {0} ms, p95 {1} ms   (n={2})' -f $summary.readToKillMs.median, $summary.readToKillMs.p95, $kill.Count)
 Write-Host ('read -> block: median {0} ms, p95 {1} ms   (n={2})' -f $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $block.Count)
 Write-Host "results: $OutFile"
+if ($ci) {
+    Write-Host ('::notice::E2E latency on {0} ({1} trials): read->kill median {2} ms, p95 {3} ms, max {4} ms; read->block median {5} ms, p95 {6} ms, max {7} ms' -f
+        $summary.os, $kill.Count, $summary.readToKillMs.median, $summary.readToKillMs.p95, $summary.readToKillMs.max,
+        $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $summary.readToBlockMs.max)
+}
 if ($failures.Count) {
     Write-Host "E2E FAILED ($($failures.Count)):" -ForegroundColor Red
     $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red; if ($ci) { Write-Host "::error::E2E: $_" } }
