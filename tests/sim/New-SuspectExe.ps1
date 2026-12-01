@@ -11,6 +11,8 @@
       suspect.exe sleep <sec>                 sleep, then exit
       suspect.exe chain <n> <sec>             start a copy of itself (n-1 more levels), then sleep
       suspect.exe read <file> <sec>           read the file once (locally), then sleep
+      suspect.exe readmark <file> <mark> <sec> read the file once, write the UTC time of the read
+                                              (ticks) to <mark>, then sleep (latency tests)
       suspect.exe respawn <sec> [child args]  keep a copy of itself running (default child: sleep <sec>);
                                               start a new one whenever the previous copy dies
 
@@ -54,6 +56,14 @@ public static class Suspect
                 if (a.Length > 2) sec = int.Parse(a[2]);
                 try { using (var f = new FileStream(a[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { var b = new byte[4096]; f.Read(b, 0, b.Length); } }
                 catch (Exception ex) { Console.Error.WriteLine(ex.Message); }
+            }
+            else if (mode == "readmark")
+            {
+                // read <file> once, then write the UTC time of the read (ticks) to <markfile>: latency measurements
+                if (a.Length > 3) sec = int.Parse(a[3]);
+                using (var f = new FileStream(a[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { var b = new byte[4096]; f.Read(b, 0, b.Length); }
+                long t = DateTime.UtcNow.Ticks;
+                File.WriteAllText(a[2], t.ToString());
             }
             else if (mode == "respawn")
             {

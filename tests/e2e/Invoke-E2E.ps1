@@ -1,0 +1,247 @@
+<#
+.SYNOPSIS
+    End-to-end test of a full SpyCut cycle in Armed mode, with latency measurements.
+    FOR THROW-AWAY MACHINES ONLY (CI runner, clean VM).
+
+.DESCRIPTION
+    Needs an elevated Windows PowerShell 5.1, SPYCUT_E2E=1, and a machine where SpyCut is NOT
+    installed. In order it:
+      1. records the audit policy, Security log size, event source and existing audit SACLs;
+      2. creates a dummy Chrome profile (Local State, Default\Preferences, Default\Login Data with
+         random bytes) if this user has none; an existing profile is only read, never changed;
+      3. installs SpyCut in Armed mode (non-interactive) and replaces the lockdown firewall rules
+         with rules of the SAME NAMES that block only TEST-NET-1 (192.0.2.0/24), so the machine
+         keeps its network while the real code path (flip Enabled through COM) is exercised;
+      4. runs N trials: a freshly compiled, unsigned suspect.exe in %TEMP% reads Login Data and
+         writes the time of the read; the harness records when the process died (kill) and when
+         the block rule became enabled (lockdown), then checks the report and the quarantine and
+         restores the network through the Restore UI's code path;
+      5. after trial 1: false positive -> restore the file from quarantine, whitelist it (pinned
+         version) and run it again: it must NOT be killed;
+      6. uninstalls and verifies that nothing is left (folder, tasks, rules, our SACLs, audit
+         policy, Security log size, event source, Restore shortcut);
+      7. prints median / p95 latencies and writes them as JSON (default: %TEMP%, never the repo).
+
+    Nothing is sent anywhere. Only the dummy profile and temp folders it created are deleted.
+
+.PARAMETER Trials
+    Number of kill/lockdown measurements (default 5).
+.PARAMETER OutFile
+    Where to write the JSON results (default %TEMP%\spycut-e2e-results.json).
+#>
+[CmdletBinding()]
+param([ValidateRange(1, 50)][int]$Trials = 5, [string]$OutFile = (Join-Path ([IO.Path]::GetTempPath()) 'spycut-e2e-results.json'))
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$admin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+if (-not $admin) { throw 'Run elevated.' }
+if ($env:SPYCUT_E2E -ne '1') { throw 'Set SPYCUT_E2E=1: this installs, triggers and uninstalls SpyCut. Throw-away machines only.' }
+$pd = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+if (Test-Path -LiteralPath (Join-Path $pd 'SpyCut')) { throw 'SpyCut is installed on this machine; the E2E test refuses to touch a real install.' }
+$ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
+
+foreach ($m in 'Common', 'Discovery', 'Arming', 'Lockdown', 'Restore') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+$failures = New-Object Collections.Generic.List[string]
+function Check([bool]$Ok, [string]$What) {
+    if ($Ok) { Write-Host "  ok   $What" -ForegroundColor Green } else { Write-Host "  FAIL $What" -ForegroundColor Red; $failures.Add($What) }
+}
+function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
+function Get-Pct([double[]]$Values, [double]$P) {
+    if (-not $Values -or $Values.Count -eq 0) { return $null }
+    $s = @($Values | Sort-Object)
+    return $s[[math]::Max(0, [int][math]::Ceiling($P * $s.Count) - 1)]
+}
+function Get-ExplicitAuditCount([string]$Path, [switch]$Dir) {
+    if ($Dir) { if (-not [IO.Directory]::Exists($Path)) { return -1 }; $sec = [IO.Directory]::GetAccessControl($Path, 'Audit') }
+    else { if (-not [IO.File]::Exists($Path)) { return -1 }; $sec = [IO.File]::GetAccessControl($Path, 'Audit') }
+    return @($sec.GetAuditRules($true, $false, [Security.Principal.SecurityIdentifier])).Count
+}
+function Test-RuleEnabled($Fw, [string[]]$Names) {
+    foreach ($n in $Names) { try { if ($Fw.Rules.Item($n).Enabled) { return $true } } catch { } }
+    return $false
+}
+
+# ------------------------------------------------------------------ 1. before
+Step 'Recording the system state before install'
+Import-STCore
+Enable-STSecurityPrivilege
+$before = [ordered]@{ audit = Get-STAuditStatus; logBytes = Get-STSecurityLogMaxBytes; source = [Diagnostics.EventLog]::SourceExists('SpyCut') }
+
+# ------------------------------------------------------------------ 2. dummy profile
+$ud = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'
+$target = Join-Path $ud 'Default\Login Data'
+$createdProfile = $false
+if (-not (Test-Path -LiteralPath $ud)) {
+    Step 'Creating a dummy Chrome profile (random bytes, deleted at the end)'
+    New-Item -ItemType Directory -Path (Join-Path $ud 'Default') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ud 'Local State'), '{}')
+    [IO.File]::WriteAllText((Join-Path $ud 'Default\Preferences'), '{}')
+    $b = New-Object byte[] 16384; (New-Object Random).NextBytes($b); [IO.File]::WriteAllBytes($target, $b)
+    $createdProfile = $true
+}
+if (-not (Test-Path -LiteralPath $target)) { throw "No Login Data at the Chrome profile of this user; cannot run." }
+$before.saclTarget = Get-ExplicitAuditCount $target
+$before.saclRoot = Get-ExplicitAuditCount $ud -Dir
+
+$results = @()
+$temps = New-Object Collections.Generic.List[string]
+$shortcutPaths = @()
+try {
+    # ------------------------------------------------------------------ 3. install
+    Step 'Installing SpyCut in Armed mode'
+    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'install.ps1') -Mode Armed -NonInteractive '-SecurityLogSizeMB:-1' 2>&1
+    $code = $LASTEXITCODE
+    $out | Select-Object -Last 25 | ForEach-Object { Write-Host "  | $_" }
+    Check ($code -eq 0) 'install.ps1 exit code 0'
+    $paths = Get-STPaths
+    $cfg = Read-STJson $paths.Config
+    Check ($null -ne $cfg -and $cfg.mode -eq 'Armed') 'config.json written, mode Armed'
+    if ($failures.Count) { throw 'install failed' }
+    $state = Read-STJson $paths.State
+    Check (@($state.armed | Where-Object { [string]::Equals([string]$_.path, $target, 'OrdinalIgnoreCase') }).Count -gt 0) 'Login Data is armed (audit SACL)'
+    $name = [string]$cfg.response.restoreShortcut
+    Check (Test-STShortcutName $name) "restore shortcut name generated"
+    $shortcutPaths = @(@($state.restoreShortcuts) | Where-Object { $_ } | ForEach-Object { [string]$_.path })
+    Check (@($shortcutPaths | Where-Object { Test-STOurShortcut $_ }).Count -ge 1) 'restore shortcut on at least one Desktop'
+
+    Step 'Swapping the lockdown rules for same-named TEST-NET-only rules (keeps this machine online)'
+    $names = [string[]]@($cfg.response.firewallRules)
+    Check ($names.Count -ge 2) "$($names.Count) lockdown rule names in config"
+    $specs = @($names | ForEach-Object {
+        [pscustomobject]@{ Name = $_; Direction = $(if ($_ -match 'inbound') { 1 } else { 2 }); Protocol = 256; LocalPorts = $null; RemoteAddresses = '192.0.2.0/24'
+                           Description = 'SpyCut E2E test rule: blocks TEST-NET-1 only' } })
+    [void](Install-STFirewallRules -Specs $specs)
+    $fw = New-Object -ComObject HNetCfg.FwPolicy2
+    Check (-not (Test-RuleEnabled $fw $names)) 'test rules in place, disabled'
+
+    Step 'Waiting for the watcher'
+    $hbPath = Join-Path $paths.Data 'heartbeat.json'
+    $ok = $false
+    for ($i = 0; $i -lt 120 -and -not $ok; $i++) { Start-Sleep -Milliseconds 500; try { $hb = Read-STJson $hbPath; $ok = $hb -and $hb.mode -eq 'Armed' -and $hb.targets -gt 0 } catch { } }
+    Check $ok 'watcher heartbeat (Armed, targets loaded)'
+    Start-Sleep -Seconds 3
+
+    # ------------------------------------------------------------------ 4./5. trials
+    function Invoke-Trial([int]$N, [string]$Exe, [switch]$ExpectAllowed) {
+        $mark = Join-Path (Split-Path -Parent $Exe) "mark-$N.txt"
+        if (Test-Path -LiteralPath $mark) { Remove-Item -LiteralPath $mark -Force }
+        $psi = New-Object Diagnostics.ProcessStartInfo($Exe, "readmark `"$target`" `"$mark`" 20")
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $killedUtc = $null; $blockedUtc = $null
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $limit = if ($ExpectAllowed) { 8000 } else { 15000 }
+        while ($sw.ElapsedMilliseconds -lt $limit) {
+            if (-not $killedUtc -and $p.HasExited) { $killedUtc = $p.ExitTime.ToUniversalTime() }
+            if (-not $blockedUtc -and (Test-RuleEnabled $fw $names)) { $blockedUtc = [datetime]::UtcNow }
+            if ($killedUtc -and $blockedUtc) { break }
+            [Threading.Thread]::Sleep(2)
+        }
+        $readUtc = $null
+        if (Test-Path -LiteralPath $mark) { $readUtc = New-Object DateTime([int64]([IO.File]::ReadAllText($mark).Trim()), 'Utc') }
+        $r = [ordered]@{ trial = $N; expectAllowed = [bool]$ExpectAllowed; read = [bool]$readUtc; killed = [bool]$killedUtc; blocked = [bool]$blockedUtc
+                         killMs = $null; blockMs = $null; exitCode = $null }
+        if ($readUtc -and $killedUtc) { $r.killMs = [math]::Round(($killedUtc - $readUtc).TotalMilliseconds, 1) }
+        if ($readUtc -and $blockedUtc) { $r.blockMs = [math]::Round(($blockedUtc - $readUtc).TotalMilliseconds, 1) }
+        if ($p.HasExited) { $r.exitCode = $p.ExitCode } else { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
+        $p.Dispose()
+        return [pscustomobject]$r
+    }
+    function Wait-Quarantine([string]$Exe) {
+        for ($i = 0; $i -lt 60; $i++) {
+            $s = Read-STJson $paths.State
+            $q = @(Get-STQuarantineList -State $s | Where-Object { [string]::Equals($_.originalPath, $Exe, 'OrdinalIgnoreCase') })
+            if ($q.Count) { return $q[0] }
+            Start-Sleep -Milliseconds 500
+        }
+        return $null
+    }
+    function Restore-Network {
+        $r = Invoke-STNetworkRestore -IncidentId $null
+        Check ($r.Problems.Count -eq 0) "network restore without problems $(if ($r.Problems.Count) { '(' + ($r.Problems -join '; ') + ')' })"
+        Check (-not (Test-RuleEnabled $fw $names)) 'block rules disabled again'
+        Check (-not (Test-STLockdownActive (Read-STJson $paths.State))) 'state.json: lockdown ended'
+        Start-Sleep -Seconds 12              # the watcher syncs the ended lockdown every 10 s
+    }
+
+    for ($n = 1; $n -le $Trials; $n++) {
+        Step "Trial $n of ${Trials}: unsigned suspect.exe reads Login Data"
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ('st-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $temps.Add($dir)
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+        $t = Invoke-Trial -N $n -Exe $exe
+        Check $t.read "trial ${n}: the read happened"
+        Check $t.killed "trial ${n}: process killed ($($t.killMs) ms after the read)"
+        Check $t.blocked "trial ${n}: lockdown rules enabled ($($t.blockMs) ms after the read)"
+        $q = Wait-Quarantine $exe
+        Check ($null -ne $q -and $q.inQuarantine) "trial ${n}: image quarantined"
+        Check (-not (Test-Path -LiteralPath $exe)) "trial ${n}: image gone from its folder"
+        $rep = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $exe, 'OrdinalIgnoreCase') })
+        Check ($rep.Count -ge 1 -and $rep[0].armed) "trial ${n}: report written (Armed)"
+        $results += $t
+        Restore-Network
+
+        if ($n -eq 1 -and $q) {
+            Step 'False positive: restore from quarantine, whitelist (pinned), run again'
+            $qr = Restore-STQuarantinedFile -Record $q.record
+            Check ($qr.Ok) "restored from quarantine $(if (-not $qr.Ok) { '(' + ($qr.Problems -join '; ') + ')' })"
+            Check (Test-Path -LiteralPath $exe) 'file back at its original path'
+            $w = Add-STFalsePositiveWhitelist -Image $exe -IncidentId $rep[0].id -Confirmed
+            Check ($w.Policy.Method -eq 'pin') 'whitelisted as pinned unsigned version'
+            Start-Sleep -Seconds 12          # config reload
+            $t2 = Invoke-Trial -N 0 -Exe $exe -ExpectAllowed
+            Check ($t2.read -and -not $t2.killed) 'whitelisted program is not killed'
+            Check (-not $t2.blocked) 'no lockdown for the whitelisted program'
+            if ($t2.blocked) { Restore-Network }
+        }
+    }
+} catch {
+    $failures.Add("harness error: $($_.Exception.Message)")
+    Write-Host $_.ScriptStackTrace -ForegroundColor Red
+} finally {
+    # ------------------------------------------------------------------ 6. uninstall + verification
+    Step 'Uninstalling'
+    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'uninstall.ps1') 2>&1
+    $code = $LASTEXITCODE
+    $out | Select-Object -Last 15 | ForEach-Object { Write-Host "  | $_" }
+    Check ($code -eq 0) 'uninstall.ps1 exit code 0'
+    Check (-not (Test-Path -LiteralPath (Join-Path $pd 'SpyCut'))) 'install folder removed'
+    $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
+    $taskFolder = $true; try { [void]$svc.GetFolder('\SpyCut') } catch { $taskFolder = $false }
+    Check (-not $taskFolder) 'scheduled task folder removed'
+    Check (@(Get-STFirewallRules).Count -eq 0) 'no SpyCut firewall rules left'
+    Check ((Get-ExplicitAuditCount $target) -eq $before.saclTarget) 'Login Data: audit SACL as before'
+    Check ((Get-ExplicitAuditCount $ud -Dir) -eq $before.saclRoot) 'User Data folder: audit SACL as before'
+    $a = Get-STAuditStatus
+    Check ($a.FileSystem -eq $before.audit.FileSystem -and $a.ProcessCreation -eq $before.audit.ProcessCreation -and $a.CommandLine -eq $before.audit.CommandLine) 'audit policy and command-line logging as before'
+    Check ((Get-STSecurityLogMaxBytes) -eq $before.logBytes) 'Security log size as before'
+    Check ([Diagnostics.EventLog]::SourceExists('SpyCut') -eq $before.source) 'event source as before'
+    Check (@($shortcutPaths | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'restore shortcut removed'
+
+    foreach ($d in $temps) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+    if ($createdProfile) { Remove-Item -LiteralPath (Split-Path -Parent $ud) -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# ------------------------------------------------------------------ 7. results
+$kill = [double[]]@($results | Where-Object { $null -ne $_.killMs } | ForEach-Object { $_.killMs })
+$block = [double[]]@($results | Where-Object { $null -ne $_.blockMs } | ForEach-Object { $_.blockMs })
+$summary = [ordered]@{
+    utc = [datetime]::UtcNow.ToString('o'); os = [Environment]::OSVersion.Version.ToString(); trials = $results.Count
+    readToKillMs = [ordered]@{ median = Get-Pct $kill 0.5; p95 = Get-Pct $kill 0.95; max = $(if ($kill.Count) { ($kill | Measure-Object -Maximum).Maximum }) }
+    readToBlockMs = [ordered]@{ median = Get-Pct $block 0.5; p95 = Get-Pct $block 0.95; max = $(if ($block.Count) { ($block | Measure-Object -Maximum).Maximum }) }
+    failures = @($failures); results = @($results)
+}
+[IO.File]::WriteAllText($OutFile, ($summary | ConvertTo-Json -Depth 6))
+Write-Host ''
+Write-Host ('read -> kill:  median {0} ms, p95 {1} ms   (n={2})' -f $summary.readToKillMs.median, $summary.readToKillMs.p95, $kill.Count)
+Write-Host ('read -> block: median {0} ms, p95 {1} ms   (n={2})' -f $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $block.Count)
+Write-Host "results: $OutFile"
+if ($failures.Count) {
+    Write-Host "E2E FAILED ($($failures.Count)):" -ForegroundColor Red
+    $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    exit 1
+}
+Write-Host 'E2E passed.' -ForegroundColor Green
+exit 0

@@ -33,3 +33,18 @@ jobs:
           Import-Module Pester -RequiredVersion 4.10.1
           $r = Invoke-Pester -Path tests -PassThru
           if ($r.FailedCount -gt 0) { exit 1 }
+
+  e2e:
+    # Full Armed-mode cycle on a fresh throw-away runner: install, unsigned reader killed,
+    # lockdown, report, quarantine, restore, false-positive whitelist, uninstall verification.
+    # The lockdown rules are swapped for same-named TEST-NET-only rules, so the runner stays online.
+    runs-on: windows-latest
+    needs: tests
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: End-to-end (Windows PowerShell 5.1, elevated)
+        shell: powershell
+        env:
+          SPYCUT_E2E: '1'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-E2E.ps1 -Trials 5
