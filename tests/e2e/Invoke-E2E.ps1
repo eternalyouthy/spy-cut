@@ -79,15 +79,23 @@ $before = [ordered]@{ audit = Get-STAuditStatus; logBytes = Get-STSecurityLogMax
 # ------------------------------------------------------------------ 2. dummy profile
 $ud = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'
 $target = Join-Path $ud 'Default\Login Data'
-$createdProfile = $false
-if (-not (Test-Path -LiteralPath $ud)) {
-    Step 'Creating a dummy Chrome profile (random bytes, deleted at the end)'
-    New-Item -ItemType Directory -Path (Join-Path $ud 'Default') -Force | Out-Null
-    [IO.File]::WriteAllText((Join-Path $ud 'Local State'), '{}')
-    [IO.File]::WriteAllText((Join-Path $ud 'Default\Preferences'), '{}')
-    $b = New-Object byte[] 16384; (New-Object Random).NextBytes($b); [IO.File]::WriteAllBytes($target, $b)
-    $createdProfile = $true
+# Create only what is missing (a CI image may have a "User Data" folder without a profile) and
+# remember exactly what was created: only that is deleted at the end. Existing files are only read.
+$createdDirs = New-Object Collections.Generic.List[string]
+$createdFiles = New-Object Collections.Generic.List[string]
+$d = $env:LOCALAPPDATA
+foreach ($part in 'Google', 'Chrome', 'User Data', 'Default') {
+    $d = Join-Path $d $part
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null; $createdDirs.Add($d) }
 }
+$dummy = @{ (Join-Path $ud 'Local State') = '{}'; (Join-Path $ud 'Default\Preferences') = '{}'; $target = $null }
+foreach ($f in $dummy.Keys) {
+    if (Test-Path -LiteralPath $f) { continue }
+    if ($null -eq $dummy[$f]) { $b = New-Object byte[] 16384; (New-Object Random).NextBytes($b); [IO.File]::WriteAllBytes($f, $b) }
+    else { [IO.File]::WriteAllText($f, $dummy[$f]) }
+    $createdFiles.Add($f)
+}
+if ($createdDirs.Count -or $createdFiles.Count) { Step "Dummy Chrome profile: created $($createdDirs.Count) folder(s), $($createdFiles.Count) file(s) (random bytes; deleted at the end)" }
 if (-not (Test-Path -LiteralPath $target)) { throw "No Login Data at the Chrome profile of this user; cannot run." }
 $before.saclTarget = Get-ExplicitAuditCount $target
 $before.saclRoot = Get-ExplicitAuditCount $ud -Dir
@@ -228,7 +236,8 @@ try {
     Check (@($shortcutPaths | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'restore shortcut removed'
 
     foreach ($d in $temps) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
-    if ($createdProfile) { Remove-Item -LiteralPath (Split-Path -Parent $ud) -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($f in $createdFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) { Remove-Item -LiteralPath $createdDirs[$i] -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ------------------------------------------------------------------ 7. results
