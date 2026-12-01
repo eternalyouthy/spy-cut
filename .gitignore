@@ -29,3 +29,6 @@ desktop.ini
 .aider*
 *.local.md
 .env
+# private project plan for coding agents (auto-read by Codex/Cursor/Claude Code etc.)
+AGENTS.md
+CLAUDE.md
