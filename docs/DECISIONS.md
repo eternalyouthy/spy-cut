@@ -482,3 +482,16 @@ from the restored file. A plain network restore leaves quarantine alone.
   removed from `PendingFileRenameOperations`.
 * If any check fails, nothing is whitelisted and the network stays as it is. The window
   says why.
+
+## D30 — Audit policy through the Win32 API, auditpol.exe only as a fallback
+
+The audit subcategories (File System, Process Creation) are read and set with
+`AuditQuerySystemPolicy` / `AuditSetSystemPolicy` by GUID (with `SeSecurityPrivilege`).
+Parsing `auditpol /r` output turned out to be fragile: on a CI image the output could not be
+parsed at all, and a test that treated "unknown" as 0 hid it.
+
+* Setting first clears the subcategory, then sets exactly the requested value, so restore on
+  uninstall gives back exactly what was there.
+* `auditpol.exe` stays as the fallback when the core is not loaded. Its parser now tolerates
+  UTF-16 output, GUIDs without braces, quotes and empty trailing columns.
+* Unreadable settings are now an error that includes the raw output, never a silent `$null`.

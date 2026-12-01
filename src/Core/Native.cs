@@ -45,6 +45,51 @@ namespace SpyCut.Core
         }
     }
 
+    /// <summary>
+    /// Advanced audit policy per subcategory GUID through the Win32 API (no auditpol.exe, no
+    /// localized text to parse). Values: 0 none, 1 success, 2 failure, 3 both.
+    /// Both calls need SeSecurityPrivilege (elevated tokens hold it, disabled).
+    /// </summary>
+    public static class AuditPolicy
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct AUDIT_POLICY_INFORMATION { public Guid AuditSubCategoryGuid; public uint AuditingInformation; public Guid AuditCategoryGuid; }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AuditQuerySystemPolicy([In] Guid[] subCategoryGuids, uint count, out IntPtr policy);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AuditSetSystemPolicy([In] AUDIT_POLICY_INFORMATION[] policy, uint count);
+        [DllImport("advapi32.dll")] static extern void AuditFree(IntPtr buffer);
+
+        /// <summary>0-3, or -(Win32 error) on failure.</summary>
+        public static int Query(Guid subCategory)
+        {
+            Privileges.Enable("SeSecurityPrivilege");
+            IntPtr p;
+            if (!AuditQuerySystemPolicy(new[] { subCategory }, 1, out p)) return -Marshal.GetLastWin32Error();
+            try
+            {
+                var info = (AUDIT_POLICY_INFORMATION)Marshal.PtrToStructure(p, typeof(AUDIT_POLICY_INFORMATION));
+                return (int)(info.AuditingInformation & 3);
+            }
+            finally { AuditFree(p); }
+        }
+
+        /// <summary>Sets the subcategory to exactly 0-3. Returns 0 or the Win32 error.</summary>
+        public static int Set(Guid subCategory, int value)
+        {
+            if (value < 0 || value > 3) throw new ArgumentOutOfRangeException("value");
+            Privileges.Enable("SeSecurityPrivilege");
+            // NONE (4) clears both; SUCCESS (1) / FAILURE (2) set what is given. Clear first so the
+            // result is exactly 'value' (setting 1 alone would keep an existing failure flag).
+            var clear = new[] { new AUDIT_POLICY_INFORMATION { AuditSubCategoryGuid = subCategory, AuditingInformation = 4 } };
+            if (!AuditSetSystemPolicy(clear, 1)) return Marshal.GetLastWin32Error();
+            if (value == 0) return 0;
+            var set = new[] { new AUDIT_POLICY_INFORMATION { AuditSubCategoryGuid = subCategory, AuditingInformation = (uint)value } };
+            return AuditSetSystemPolicy(set, 1) ? 0 : Marshal.GetLastWin32Error();
+        }
+    }
+
     public sealed class ProcSnapshot
     {
         public int Pid;

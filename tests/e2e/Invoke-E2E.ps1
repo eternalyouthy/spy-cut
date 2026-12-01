@@ -106,8 +106,12 @@ $shortcutPaths = @()
 try {
     # ------------------------------------------------------------------ 3. install
     Step 'Installing SpyCut in Armed mode'
+    # Native call: with 'Stop', PS 5.1 would abort on the first stderr line and lose the output.
+    $ErrorActionPreference = 'Continue'
     $out = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'install.ps1') -Mode Armed -NonInteractive '-SecurityLogSizeMB:-1' 2>&1
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0 -and $ci) { $out | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | Select-Object -First 3 | ForEach-Object { Write-Host "::error::install: $_" } }
     $out | Select-Object -Last 25 | ForEach-Object { Write-Host "  | $_" }
     Check ($code -eq 0) 'install.ps1 exit code 0'
     $paths = Get-STPaths
@@ -218,8 +222,11 @@ try {
 } finally {
     # ------------------------------------------------------------------ 6. uninstall + verification
     Step 'Uninstalling'
+    $ErrorActionPreference = 'Continue'
     $out = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'uninstall.ps1') 2>&1
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0 -and $ci) { $out | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | Select-Object -First 3 | ForEach-Object { Write-Host "::error::uninstall: $_" } }
     $out | Select-Object -Last 15 | ForEach-Object { Write-Host "  | $_" }
     Check ($code -eq 0) 'uninstall.ps1 exit code 0'
     Check (-not (Test-Path -LiteralPath (Join-Path $pd 'SpyCut'))) 'install folder removed'

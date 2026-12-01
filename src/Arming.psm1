@@ -180,24 +180,53 @@ function ConvertFrom-STAuditpolCsv {
         0 = none, 1 = success, 2 = failure, 3 = both.
     #>
     param([string[]]$Lines, [Parameter(Mandatory)][string]$Guid)
-    foreach ($l in $Lines) {
-        if ($l -notmatch [regex]::Escape($Guid)) { continue }
-        $last = ($l.TrimEnd() -split ',')[-1].Trim()
-        $v = 0
-        if ([int]::TryParse($last, [ref]$v)) { return $v }
+    $bare = [regex]::Escape($Guid.Trim('{', '}'))
+    foreach ($raw in $Lines) {
+        $l = ([string]$raw).Replace([string][char]0, '')        # UTF-16 output read as single-byte text
+        if ($l -notmatch $bare) { continue }
+        # The numeric 'Setting Value' is the last column; tolerate trailing empty / quoted columns.
+        $cols = @($l.TrimEnd() -split ',' | ForEach-Object { $_.Trim().Trim('"') })
+        for ($i = $cols.Count - 1; $i -ge 0; $i--) {
+            if ($cols[$i] -eq '') { continue }
+            $v = 0
+            if ([int]::TryParse($cols[$i], [ref]$v) -and $v -ge 0 -and $v -le 3) { return $v }
+            break
+        }
     }
     return $null
 }
 
 function Get-STAuditSetting {
+    <#
+        0-3 for the subcategory. Uses the Win32 audit API when the C# core is loaded (no text to
+        parse); falls back to auditpol.exe. Throws (with the raw auditpol output) if neither works.
+    #>
     param([Parameter(Mandatory)][string]$Guid)
+    $apiErr = $null
+    if ('SpyCut.Core.AuditPolicy' -as [type]) {
+        $v = [SpyCut.Core.AuditPolicy]::Query([guid]$Guid)
+        if ($v -ge 0) { return $v }
+        $apiErr = "AuditQuerySystemPolicy error $(-$v)"
+    }
     $out = & auditpol.exe /get "/subcategory:$Guid" /r 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "auditpol /get failed: $out" }
-    return ConvertFrom-STAuditpolCsv -Lines @($out | ForEach-Object { "$_" }) -Guid $Guid
+    if ($LASTEXITCODE -ne 0) { throw "auditpol /get failed: $out$(if ($apiErr) { " ($apiErr)" })" }
+    $lines = @($out | ForEach-Object { "$_" })
+    $v = ConvertFrom-STAuditpolCsv -Lines $lines -Guid $Guid
+    if ($null -eq $v) {
+        $txt = ($lines -join ' | ').Replace([string][char]0, '')
+        if ($txt.Length -gt 400) { $txt = $txt.Substring(0, 400) }
+        throw "Could not read audit subcategory $Guid$(if ($apiErr) { " ($apiErr)" }); auditpol said: $txt"
+    }
+    return $v
 }
 
 function Set-STAuditSetting {
     param([Parameter(Mandatory)][string]$Guid, [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Value)
+    if ('SpyCut.Core.AuditPolicy' -as [type]) {
+        $e = [SpyCut.Core.AuditPolicy]::Set([guid]$Guid, $Value)
+        if ($e -eq 0) { return }
+        Write-STLog WARN "AuditSetSystemPolicy error $e for $Guid; falling back to auditpol.exe"
+    }
     $s = if ($Value -band 1) { 'enable' } else { 'disable' }
     $f = if ($Value -band 2) { 'enable' } else { 'disable' }
     $out = & auditpol.exe /set "/subcategory:$Guid" "/success:$s" "/failure:$f" 2>&1

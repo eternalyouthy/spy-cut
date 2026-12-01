@@ -48,7 +48,8 @@ try {
     }
 } catch { Note "DLL check failed: $_" }
 
-# 3. audit policy
+# 3. audit policy (read through the Win32 audit API of the core; auditpol.exe only as a fallback)
+try { if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore } } catch { Note "core not loaded: $_" }
 try {
     $a = Get-STAuditStatus
     if (-not $a.FileSystem) {

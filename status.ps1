@@ -23,6 +23,7 @@ foreach ($t in 'Watcher', 'Watchdog', 'Rediscover') {
     $st = if (-not $task) { 'MISSING' } else { @{ 0 = 'unknown'; 1 = 'disabled'; 2 = 'queued'; 3 = 'ready'; 4 = 'running' }[[int]$task.State] }
     Write-Host ("  task {0,-11} {1}" -f $t, $st)
 }
+try { if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore } } catch { }
 $au = Get-STAuditStatus
 Write-Host ("  auditing: File System {0}, Process Creation {1}, command lines {2}" -f $(if ($au.FileSystem) { 'on' } else { 'OFF' }), $(if ($au.ProcessCreation) { 'on' } else { 'OFF' }), $(if ($au.CommandLine) { 'on' } else { 'OFF' }))
 try {

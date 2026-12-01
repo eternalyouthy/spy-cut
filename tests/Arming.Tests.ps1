@@ -37,6 +37,28 @@ Describe 'ConvertFrom-STAuditpolCsv' {
     It 'returns null when the subcategory is not in the output' {
         ConvertFrom-STAuditpolCsv -Lines @('x,y') -Guid $g | Should BeNullOrEmpty
     }
+    It 'tolerates UTF-16 read as bytes, a GUID without braces, quotes and trailing empty columns' {
+        $nul = [string][char]0
+        $u16 = (("TESTPC,System,File System,$g,Success,,1").ToCharArray() | ForEach-Object { "$_$nul" }) -join ''
+        ConvertFrom-STAuditpolCsv -Lines @($u16) -Guid $g | Should Be 1
+        ConvertFrom-STAuditpolCsv -Lines @('"TESTPC","System","File System","0cce921d-69ae-11d9-bed3-505054503030","Success and Failure","","3",') -Guid $g | Should Be 3
+        ConvertFrom-STAuditpolCsv -Lines @("TESTPC,System,File System,$g,Success,,banana") -Guid $g | Should BeNullOrEmpty
+    }
+}
+
+Describe 'Audit policy through the Win32 API (elevated, SPYCUT_E2E=1 only)' {
+    It 'reads the subcategory and sets exactly the requested value' -Skip:(-not $e2e) {
+        $guid = Get-STAuditGuid FileSystem
+        $api = [SpyCut.Core.AuditPolicy]::Query([guid]$guid)
+        $api | Should BeGreaterThan -1
+        try {
+            [SpyCut.Core.AuditPolicy]::Set([guid]$guid, 3) | Should Be 0
+            [SpyCut.Core.AuditPolicy]::Query([guid]$guid) | Should Be 3
+            [SpyCut.Core.AuditPolicy]::Set([guid]$guid, 1) | Should Be 0
+            [SpyCut.Core.AuditPolicy]::Query([guid]$guid) | Should Be 1             # failure flag cleared
+        } finally { [void][SpyCut.Core.AuditPolicy]::Set([guid]$guid, $api) }
+        [SpyCut.Core.AuditPolicy]::Query([guid]$guid) | Should Be $api
+    }
 }
 
 Describe 'New-STWatcherXPath' {
