@@ -18,6 +18,10 @@
          restores the network through the Restore UI's code path;
       5. after trial 1: false positive -> restore the file from quarantine, whitelist it (pinned
          version) and run it again: it must NOT be killed;
+      5b. relaunch and quarantine scenarios: a loader + worker pair (both stopped together); a
+         per-user scheduled task (named in the report, Task Scheduler left alone, a renamed copy
+         caught as a relaunch, the next run cannot start the quarantined file); a file held open
+         by another process (Deny Execute in place + move at reboot, undone by the restore);
       6. uninstalls and verifies that nothing is left (folder, tasks, rules, our SACLs, audit
          policy, Security log size, event source, Restore shortcut);
       7. prints median / p95 latencies and writes them as JSON (default: %TEMP%, never the repo).
@@ -103,6 +107,7 @@ $before.saclRoot = Get-ExplicitAuditCount $ud -Dir
 $results = @()
 $temps = New-Object Collections.Generic.List[string]
 $shortcutPaths = @()
+$simTasks = New-Object Collections.Generic.List[string]
 try {
     # ------------------------------------------------------------------ 3. install
     Step 'Installing SpyCut in Armed mode'
@@ -234,6 +239,107 @@ try {
             if ($t2.blocked) { Restore-Network }
         }
     }
+
+    # ------------------------------------------------------------------ 5b. relaunch and quarantine scenarios
+    function New-SimDir { $d = Join-Path ([IO.Path]::GetTempPath()) ('st-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path $d -Force | Out-Null; $temps.Add($d); return $d }
+    function Get-SimProcs([string]$Dir) {
+        @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $p = $null; try { $p = $_.Path } catch { }; $p -and $p.StartsWith($Dir, [StringComparison]::OrdinalIgnoreCase) })
+    }
+    function Wait-For([scriptblock]$Cond, [int]$Ms = 15000) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt $Ms) { if (& $Cond) { return $true }; Start-Sleep -Milliseconds 100 }
+        return [bool](& $Cond)
+    }
+    function Get-ReportJson([string]$Exe) {
+        $h = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $Exe, 'OrdinalIgnoreCase') })
+        if (-not $h.Count) { return $null }
+        try { return ([IO.File]::ReadAllText($h[0].json) | ConvertFrom-Json) } catch { return $null }
+    }
+    function Start-Sim([string]$Exe, [string]$Arguments) {
+        $psi = New-Object Diagnostics.ProcessStartInfo($Exe, $Arguments); $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        return [Diagnostics.Process]::Start($psi)
+    }
+    function Test-PendingMove([string]$Path) {
+        $v = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+        return [bool](@($v) | Where-Object { $_ -and $_.EndsWith($Path, [StringComparison]::OrdinalIgnoreCase) })
+    }
+
+    Step 'Loader + worker pair: an unsigned loader restarts its worker; both must stop together'
+    $dir = New-SimDir
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+    $loader = Start-Sim $exe "respawn 30 read `"$target`" 30"
+    Check (Wait-For { $loader.HasExited }) 'pair: loader killed'
+    Start-Sleep -Seconds 3
+    Check ((Get-SimProcs $dir).Count -eq 0) 'pair: no worker left, no new generation'
+    $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $exe; $script:j -and @($script:j.quarantine).Count })
+    $anc = if ($script:j) { @($script:j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed }) } else { @() }
+    Check ($anc.Count -ge 1) 'pair: report shows the loader killed as the parent'
+    Check (-not (Test-Path -LiteralPath $exe)) 'pair: image quarantined'
+    Restore-Network
+
+    Step 'Task Scheduler: task named in the report, Task Scheduler untouched, renamed copy caught as a relaunch'
+    $dir = New-SimDir; $dir2 = New-SimDir
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+    $copy = Join-Path $dir2 'updater.exe'
+    Copy-Item -LiteralPath $exe -Destination $copy
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    $t1 = 'SpyCut-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8); $t2 = "$t1-b"
+    $simTasks.Add($t1); $simTasks.Add($t2)
+    Register-ScheduledTask -TaskName $t1 -Action (New-ScheduledTaskAction -Execute $exe -Argument "read `"$target`" 30") -Principal $principal -Settings $settings | Out-Null
+    Register-ScheduledTask -TaskName $t2 -Action (New-ScheduledTaskAction -Execute $copy -Argument 'sleep 30') -Principal $principal -Settings $settings | Out-Null
+    Start-ScheduledTask -TaskName $t1
+    $q = Wait-Quarantine $exe
+    Check ($null -ne $q -and $q.inQuarantine) 'task: image killed and quarantined'
+    $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $exe; $script:j -and $script:j.enrichment -and @($script:j.quarantine).Count })
+    $j = $script:j
+    $pers = if ($j -and $j.enrichment) { @($j.enrichment.persistence | Where-Object { $_.type -eq 'Scheduled task' -and ([string]$_.name).EndsWith($t1, [StringComparison]::OrdinalIgnoreCase) }) } else { @() }
+    Check ($pers.Count -ge 1) 'task: report names the scheduled task'
+    $killedAnc = if ($j) { @($j.response.members | Where-Object { $_.role -eq 'ancestor' -and $_.killed }) } else { @() }
+    Check ($killedAnc.Count -eq 0) "task: creator left alone ($(if ($j -and $j.response.creatorImage) { Split-Path -Leaf ([string]$j.response.creatorImage) }))"
+    # The lockdown is still active, so the hotlist is armed: a renamed copy with the same bytes is a relaunch.
+    Start-ScheduledTask -TaskName $t2
+    $ok = Wait-For { $script:j = Get-ReportJson $exe; $script:j -and @($script:j.relaunches).Count -ge 1 }
+    $j = $script:j
+    Check $ok 'task: renamed copy started by the task reported as a relaunch'
+    if ($ok) {
+        $rl = @($j.relaunches)[0]
+        Check ([bool]$rl.killed) "task: relaunch killed ($($rl.eventToKillMs) ms after its process-creation event)"
+        Check ([string]$rl.mechanism -match 'Task Scheduler|service host') "task: mechanism named ($($rl.mechanism))"
+    }
+    Check (Wait-For { (Get-SimProcs $dir2).Count -eq 0 } 5000) 'task: no copy left running'
+    Check ((Get-Service -Name Schedule).Status -eq 'Running') 'task: Task Scheduler service still running'
+    Check ($null -ne (Get-ScheduledTask -TaskName $t1 -ErrorAction SilentlyContinue)) 'task: the task itself is reported, not deleted'
+    Start-ScheduledTask -TaskName $t1
+    Start-Sleep -Seconds 3
+    Check ((Get-SimProcs $dir).Count -eq 0 -and -not (Test-Path -LiteralPath $exe)) 'task: the next scheduled run cannot start the quarantined image'
+    Restore-Network
+
+    Step 'Locked file: Deny Execute in place + move at reboot, then undone by the false-positive restore'
+    $dir = New-SimDir
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+    $hold = [IO.File]::Open($exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)    # no FileShare.Delete: the move fails
+    try {
+        $t = Invoke-Trial -N 99 -Exe $exe
+        Check $t.killed "locked: process killed ($($t.killMs) ms after the read)"
+        $q = Wait-Quarantine $exe
+        Check ($null -ne $q -and $q.status -eq 'locked') "locked: status locked ($(if ($q) { $q.status } else { 'no record' }))"
+        Check (Test-Path -LiteralPath $exe) 'locked: file still in place'
+        Check (Test-PendingMove $exe) 'locked: move scheduled for the next restart'
+        $denied = $false
+        try { $p = Start-Sim $exe 'sleep 1'; [void]$p.WaitForExit(3000); $p.Dispose() } catch { $denied = $true }
+        Check $denied 'locked: the file can no longer be started (Deny Execute)'
+        Restore-Network
+        if ($q) {
+            $qr = Restore-STQuarantinedFile -Record $q.record
+            Check ($qr.Ok) "locked: restore $(if (-not $qr.Ok) { '(' + ($qr.Problems -join '; ') + ')' })"
+            Check (-not (Test-PendingMove $exe)) 'locked: scheduled move cancelled'
+            $started = $false
+            try { $p = Start-Sim $exe 'sleep 1'; $started = $true; [void]$p.WaitForExit(5000); $p.Dispose() } catch { }
+            Check $started 'locked: the file can be started again'
+        }
+    } finally { $hold.Dispose() }
 } catch {
     $failures.Add("harness error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))")
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
@@ -260,6 +366,7 @@ try {
     Check ([Diagnostics.EventLog]::SourceExists('SpyCut') -eq $before.source) 'event source as before'
     Check (@($shortcutPaths | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'restore shortcut removed'
 
+    foreach ($tn in $simTasks) { try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction Stop } catch { } }
     foreach ($d in $temps) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
     foreach ($f in $createdFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) { Remove-Item -LiteralPath $createdDirs[$i] -Recurse -Force -ErrorAction SilentlyContinue }

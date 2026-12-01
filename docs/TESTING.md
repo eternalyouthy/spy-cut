@@ -38,9 +38,16 @@ It refuses to run if SpyCut is installed. What it does:
   created if there is none) and checks kill, lockdown, report and quarantine;
 * restores the network through the Restore window's code, then tests the false-positive
   path (restore from quarantine, pinned whitelist, the program then runs untouched);
+* a loader + worker pair that restart each other: both are stopped together;
+* a temporary per-user scheduled task: the report names it, Task Scheduler is left alone, a
+  renamed copy started by a second task is caught as a relaunch (size + SHA-256), and the
+  next run cannot start the quarantined file;
+* a file held open by another process: Deny Execute in place plus a move at the next
+  restart, both undone by the false-positive restore;
 * uninstalls and checks that nothing is left.
 
-It prints median and p95 for **read → kill** and **read → block**, and writes JSON to
+It prints median and p95 for **read → kill** and **read → block**, the median of each stage
+(event log delivery, queue, freeze, kill, block), and writes JSON to
 `%TEMP%\spycut-e2e-results.json`.
 
 The swapped rules prove that the rules get switched on in time, not that real traffic stops.
