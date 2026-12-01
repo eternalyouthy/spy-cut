@@ -169,7 +169,7 @@ try {
         return [pscustomobject]$r
     }
     function Wait-Quarantine([string]$Exe) {
-        for ($i = 0; $i -lt 60; $i++) {
+        for ($i = 0; $i -lt 30; $i++) {
             $s = Read-STJson $paths.State
             $q = @(Get-STQuarantineList -State $s | Where-Object { [string]::Equals($_.originalPath, $Exe, 'OrdinalIgnoreCase') })
             if ($q.Count) { return $q[0] }
@@ -195,10 +195,11 @@ try {
         Check $t.killed "trial ${n}: process killed ($($t.killMs) ms after the read)"
         Check $t.blocked "trial ${n}: lockdown rules enabled ($($t.blockMs) ms after the read)"
         $q = Wait-Quarantine $exe
-        Check ($null -ne $q -and $q.inQuarantine) "trial ${n}: image quarantined"
-        Check (-not (Test-Path -LiteralPath $exe)) "trial ${n}: image gone from its folder"
         $rep = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $exe, 'OrdinalIgnoreCase') })
         Check ($rep.Count -ge 1 -and $rep[0].armed) "trial ${n}: report written (Armed)"
+        $qInfo = if ($rep.Count) { (@($rep[0].quarantine) | ForEach-Object { "$($_.status): $($_.reason) [$((@($_.steps)) -join '; ')] sig=$($_.signature)" }) -join ' / ' } else { 'no report' }
+        Check ($null -ne $q -and $q.inQuarantine) "trial ${n}: image quarantined ($qInfo)"
+        Check (-not (Test-Path -LiteralPath $exe)) "trial ${n}: image gone from its folder"
         $results += $t
         Restore-Network
 
