@@ -295,9 +295,9 @@ not measured yet.
 
 | What | Result | How |
 |---|---|---|
-| Read → process killed (median / p95) | 50–91 ms / 111–188 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
-| Read → block rules on (median / p95) | 94–120 ms / 154–246 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
-| Event written → event reaches the watcher (median) | 38–69 ms with the flush; 891–893 ms without ¹ | `tests/e2e/Invoke-E2E.ps1` (stage breakdown) |
+| Read → process killed (median / p95) | 36–91 ms / 111–193 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Read → block rules on (median / p95) | 84–120 ms / 154–246 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Event written → event reaches the watcher (median) | 26–69 ms with the flush; 891–893 ms without ¹ | `tests/e2e/Invoke-E2E.ps1` (stage breakdown) |
 | Freeze → kill, tree of 5 processes | ~12 ms | Pester (`Response.Tests.ps1`) |
 | Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
 | Child holding the socket stopped with the tree | – | `sim-exfil-race.ps1 -Mode Child` |
@@ -308,7 +308,7 @@ not measured yet.
 | Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §10](docs/TESTING.md) |
 | Smart App Control | – | [TESTING.md §10](docs/TESTING.md) |
 
-¹ Range over four CI runs of 10 trials each on GitHub-hosted Windows runners (build 26100),
+¹ Range over five CI runs of 10 trials each on GitHub-hosted Windows runners (build 26100),
 measured from the moment the test program finished reading `Login Data`. Every CI run
 prints its own numbers as notices on the run page. Without the Security-log flush
 ([D31](docs/DECISIONS.md)) the same test gave 900–941 ms / 971–1101 ms to the kill. Almost
