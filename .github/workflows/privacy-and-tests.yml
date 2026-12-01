@@ -48,3 +48,17 @@ jobs:
         env:
           SPYCUT_E2E: '1'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-E2E.ps1 -Trials 10
+
+  fieldtest:
+    # tools/FieldTest.ps1 through its whole life cycle (Test mode, probe, SYSTEM samples, report,
+    # stop + purge, uninstall), so a two-day field test on a real PC does not fail on day two.
+    runs-on: windows-latest
+    needs: tests
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Field-test smoke (Windows PowerShell 5.1, elevated)
+        shell: powershell
+        env:
+          SPYCUT_E2E: '1'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-FieldTestSmoke.ps1

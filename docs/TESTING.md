@@ -122,28 +122,50 @@ Expected: a **low**-severity report ("one app read another app's saved data"); n
 no lockdown. Record where Edge keeps this setting on the build you tested (still unverified,
 see `docs/TARGETS.md`).
 
-## 8. False-positive soak
+## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
-In Armed mode, use the browsers, Telegram, WhatsApp and Discord normally for 30+ minutes.
-Update a browser and reboot. **Zero alerts expected.** Then measure the event rate (test 9).
-
-## 9. Watcher soak (48 h)
+The best soak is a real PC in normal use. `tools/FieldTest.ps1` runs SpyCut in **Test mode**
+(nothing is killed, the network is never cut, nothing is quarantined) for about two days and
+collects everything needed to judge it. CI runs the tool's whole life cycle on every push
+(`tests/e2e/Invoke-FieldTestSmoke.ps1`), so it should not fail on day two.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\Measure-Soak.ps1 -Hours 48
-powershell -ExecutionPolicy Bypass -File .\tools\Measure-Soak.ps1 -Summarize
+# elevated
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Test
+powershell -ExecutionPolicy Bypass -File .\tools\FieldTest.ps1 -Start
+# ... use the PC for about 48 hours ...
+powershell -ExecutionPolicy Bypass -File .\tools\FieldTest.ps1 -Report
+powershell -ExecutionPolicy Bypass -File .\tools\FieldTest.ps1 -Stop
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-The summary gives:
+What it does:
 
-* watcher RAM: first, last, max, and growth per hour of the last watcher process;
-* handle counts;
-* 4663 and 4688 events per minute;
-* restarts (the planned 24 h restart counts too).
+* **Samples** (SYSTEM task, every 10 min and at startup): watcher alive, memory, handles, CPU,
+  4663/4688 rates, dropped events, audit policy, armed targets, re-armed SACLs, Security log
+  size and how many hours of history it still holds, the Security-log flush, new reports, new
+  tamper reports, WARN/ERROR lines of the SpyCut log, updates that were verified and resumed.
+* **Probes** (a task as the logged-on user, 5 min after each logon and every 8 h): a tiny
+  unsigned test program reads 4 KB of one monitored file, once, locally, like a stealer would.
+  SpyCut must report every probe. A missed probe means the tripwire was blind at that time.
+  Each probe shows a SpyCut message box: that one is expected.
+* **Report**: FAIL items (missed probe, watcher down, audit policy off, dropped events, flush
+  stopped, a lockdown in Test mode), items to look at (every detection that is not a probe,
+  memory or handle growth, unexpected watcher restarts, ERROR lines, a Security log that
+  holds less than a day), probe latency, and one line of numbers for the README.
 
-Expected: no steady memory growth.
+While it runs, use the PC as usual and try to include: the browsers you use (with a browser
+update if one comes), Telegram, Discord, WhatsApp, Steam, password managers, backup and cloud
+sync, Windows Update, sleep, and **at least one restart**. Note anything SpyCut did that
+surprised you, with the time.
 
-## 10. Defender and Smart App Control
+All data stays in `%ProgramData%\SpyCut-FieldTest` (Administrators only). The report contains
+paths and program names from your PC: share it privately, never commit it. Only the numbers
+line goes into the README.
+
+`tools/Measure-Soak.ps1` remains for a quick RAM and event-rate measurement on its own.
+
+## 9. Defender and Smart App Control
 
 * Defender: record any detection or block during install, the E2E test, the simulators and
   the Restore window. Check Protection history.
@@ -152,7 +174,7 @@ Expected: no steady memory growth.
   (`core.loadMode = inmemory` in `config.json`, `status.ps1` shows it). Record which case
   happened, and whether the in-memory fallback is allowed.
 
-## 11. Demo GIF
+## 10. Demo GIF
 
 Record it in a clean VM, 15 seconds:
 

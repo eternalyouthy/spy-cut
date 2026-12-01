@@ -302,11 +302,12 @@ not measured yet.
 | Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
 | Child holding the socket stopped with the tree | – | `sim-exfil-race.ps1 -Mode Child` |
 | Established connection of another process cut by the block | – | `sim-exfil-race.ps1 -Mode Stream` |
-| 4663 events per minute, normal browsing | – | `tools/Measure-Soak.ps1` |
-| Watcher RAM over 48 h (start → end, growth per hour) | – | `tools/Measure-Soak.ps1` |
-| False positives in a 30-minute soak | – | [TESTING.md §8](docs/TESTING.md) |
-| Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §10](docs/TESTING.md) |
-| Smart App Control | – | [TESTING.md §10](docs/TESTING.md) |
+| 4663 events per minute, normal use | – | `tools/FieldTest.ps1` ([TESTING.md §8](docs/TESTING.md)) |
+| Watcher RAM over 48 h (start → end, growth per hour) and CPU | – | `tools/FieldTest.ps1` |
+| Self-check probes detected in 48 h of normal use (read → detected) | – | `tools/FieldTest.ps1` |
+| False positives in 48 h of normal use | – | `tools/FieldTest.ps1` |
+| Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §9](docs/TESTING.md) |
+| Smart App Control | – | [TESTING.md §9](docs/TESTING.md) |
 
 ¹ Range over five CI runs of 10 trials each on GitHub-hosted Windows runners (build 26100),
 measured from the moment the test program finished reading `Login Data`. Every CI run
