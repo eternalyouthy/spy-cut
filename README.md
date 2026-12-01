@@ -8,12 +8,12 @@ that process, cuts the network and leaves a report on your Desktop.
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: work in progress, milestone 3 of 5 toward v1.0.**
-> Detection and response work: discovery, audit SACLs, the event watcher, the watchdog and, in
-> `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop report and the alert
-> message box. The default is still **Test mode** (report only). The Restore shortcut and UI
-> are **not implemented yet**; use the [emergency restore](#emergency-get-the-network-back-without-the-restore-shortcut)
-> until then. See [Roadmap](#roadmap).
+> **Status: work in progress, milestone 4 of 5 toward v1.0.**
+> Detection, response and restore work: discovery, audit SACLs, the event watcher, the
+> watchdog and, in `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop
+> report and the alert message box, plus the [Restore window](#after-an-alert-the-restore-window)
+> behind a randomly named Desktop shortcut. The default is still **Test mode** (report only).
+> Not yet run end-to-end, elevated, on a clean VM (milestone 5). See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
@@ -56,7 +56,7 @@ automatically** (kill plus network cut) instead of only alerting.
 | Palo Alto Cortex XDR: Credential Gathering Protection | Commercial EDR module | Free, local, auditable |
 | scidrow-hunter (hobby project, Python) | Polls every ~5 s for unverified processes holding Chrome / Telegram files with an external connection, then kills them | Event-driven (sub-second target), more apps, cuts the network |
 
-## Install (milestone 3)
+## Install (milestone 4)
 
 Requires Windows 10 22H2+ or Windows 11 and **Windows PowerShell 5.1** (`powershell.exe`,
 not PowerShell 7).
@@ -101,6 +101,37 @@ Remove everything (`-KeepReports` keeps alert reports):
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
+
+### After an alert: the Restore window
+
+At the end of install SpyCut shows the name of a shortcut it put on every user's Desktop,
+for example `Maple Harbor 47`. The name is random on purpose, so a stealer looking for
+"SpyCut" or "Restore" on the Desktop finds nothing obvious. Obscurity is not security,
+though: the real gate is the Windows (UAC) prompt, which a program cannot click for you.
+`install.ps1 -NewRestoreShortcut` picks a new name. At logon, a missing shortcut is put back
+for logged-on users.
+
+Double-click it and confirm the UAC prompt. The window lists the alerts (newest first) and
+the quarantined files (original path, SHA-256, signature). **Open report**, read it, then
+tick **"I have read the report"**. Only then do the buttons work:
+
+* **Restore network** reverts exactly what the lockdown changed: block rules, disabled
+  adapters, firewall profiles it turned on. It clears the relaunch watch list. Quarantined
+  files stay in quarantine.
+* **False positive: restore and whitelist this program** puts the file back from quarantine
+  (original location, permissions and Mark-of-the-Web), adds the program to the whitelist,
+  and restores the network.
+  * A **validly signed** program is whitelisted by path **and** signer. If it lives in a
+    user-writable folder, you must also type the confirmation word.
+  * An **unsigned** program needs the typed confirmation word, after a strong warning. It is
+    trusted only in **exactly this version** (file timestamp and size). After any change, it
+    is treated as unknown again.
+  * A program with a **broken or unverifiable** signature cannot be whitelisted.
+* **Keep offline** only records your decision.
+
+Every decision is appended to the report (`%ProgramData%\SpyCut\reports`), to `state.json`,
+the SpyCut log and the Application log. The watcher picks up a restore or a new whitelist
+entry within about 10 seconds.
 
 ### Emergency: get the network back without the Restore shortcut
 
@@ -161,7 +192,9 @@ Nothing is hidden, and `uninstall.ps1` undoes all of it:
 * **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
   used only in Armed mode.
 
-Milestone 4 adds a Desktop shortcut for restoring the network.
+* **Restore shortcut** (`<random words> NN.lnk`) on the Desktop of every user profile.
+  It starts `%ProgramData%\SpyCut\app\src\Restore.ps1` elevated. Uninstall removes it, but
+  only links that really point at that script.
 
 ### What happens on a detection (Armed mode)
 
@@ -243,8 +276,8 @@ and caches the result.
 | 1 | Discovery, signature cache, `config.json`, install summary | done |
 | 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
 | 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | **done** (not yet run elevated end-to-end on a clean VM) |
-| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | next |
-| 5 | Full test suite, measurements table, demo GIF, `v1.0` | |
+| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (not yet run elevated end-to-end on a clean VM) |
+| 5 | Full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 
 Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md).

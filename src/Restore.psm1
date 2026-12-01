@@ -1,0 +1,625 @@
+#Requires -Version 5.1
+<#
+    SpyCut - logic behind the Restore UI (milestone 4) and the Restore shortcut.
+
+    * Restore network: revert exactly what the lockdown changed (rules, adapters, firewall
+      profiles), mark the lockdown ended in state.json (contract D19, endedBy = restore-ui) and
+      clear the relaunch hotlist. The running watcher notices within ~10 s.
+    * False positive: whitelist the image (path + signer; unsigned images only in the exact
+      version the user confirmed, see the "pin") and, if it was quarantined, put it back with its
+      original ACL and Mark-of-the-Web.
+    * The Desktop shortcut: random innocuous name, launches Restore.ps1 elevated.
+
+    Everything read from reports and state.json is untrusted data: it is only displayed (as
+    plain text) or compared, never executed.
+#>
+Set-StrictMode -Version 2.0
+Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Lockdown.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking     # signature cache I/O
+
+$script:ConfirmWord = 'TRUST'
+$script:Words = @(
+    'Amber', 'Anchor', 'Aspen', 'Basil', 'Birch', 'Breeze', 'Brook', 'Cedar', 'Clover', 'Cobalt',
+    'Comet', 'Coral', 'Crest', 'Delta', 'Dune', 'Ember', 'Fern', 'Fjord', 'Flint', 'Garnet',
+    'Glade', 'Granite', 'Harbor', 'Hazel', 'Heron', 'Indigo', 'Iris', 'Juniper', 'Lagoon', 'Lantern',
+    'Laurel', 'Linen', 'Maple', 'Meadow', 'Mesa', 'Moss', 'Nectar', 'Oak', 'Orbit', 'Pebble',
+    'Pine', 'Prairie', 'Quartz', 'Raven', 'Ridge', 'River', 'Saffron', 'Sage', 'Slate', 'Sparrow',
+    'Spruce', 'Summit', 'Thistle', 'Timber', 'Tulip', 'Velvet', 'Walnut', 'Willow', 'Yarrow', 'Zephyr')
+
+function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
+
+function ConvertTo-STDisplayText {
+    <# Untrusted text for the UI: control characters removed, length capped. #>
+    param([AllowNull()][string]$Text, [int]$Max = 2000)
+    if ($null -eq $Text) { return '' }
+    $t = [regex]::Replace($Text, '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '?')
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) + ' [...]' }
+    return $t
+}
+
+# ------------------------------------------------------------------ shortcut name
+function New-STShortcutName {
+    <# Two random words plus two digits, e.g. "Maple Harbor 47". $Random only for tests. #>
+    param([Random]$Random)
+    $pick = {
+        param([int]$n)
+        if ($Random) { return $Random.Next($n) }
+        $b = New-Object byte[] 4
+        $rng = New-Object Security.Cryptography.RNGCryptoServiceProvider
+        try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+        return [int]([BitConverter]::ToUInt32($b, 0) % [uint32]$n)
+    }
+    $w1 = $script:Words[(& $pick $script:Words.Count)]
+    do { $w2 = $script:Words[(& $pick $script:Words.Count)] } while ($w2 -eq $w1)
+    return '{0} {1} {2:D2}' -f $w1, $w2, (10 + (& $pick 90))
+}
+
+function Test-STShortcutName {
+    param([string]$Name)
+    return [bool]($Name -and $Name -match '^[A-Za-z]+ [A-Za-z]+ \d{2}$')
+}
+
+# ------------------------------------------------------------------ the .lnk file
+function Get-STRestoreCommand {
+    <# What the shortcut runs: Windows PowerShell with the protected, installed Restore.ps1. #>
+    $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
+    $script = Join-Path (Get-STPaths).App 'src\Restore.ps1'
+    [pscustomobject]@{
+        Target = $ps
+        Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$script`""
+        Script = $script
+    }
+}
+
+function Set-STLinkRunAsFlag {
+    <# Sets SLDF_RUNAS_USER (0x2000) in the ShellLinkHeader's LinkFlags: Explorer then asks for elevation. #>
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    if ($Bytes.Length -lt 0x4C -or [BitConverter]::ToUInt32($Bytes, 0) -ne 0x4C) { throw 'not a shell link (.lnk) file' }
+    $Bytes[0x15] = $Bytes[0x15] -bor 0x20
+    return , $Bytes
+}
+
+function Test-STLinkRunAsFlag {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    return ($Bytes.Length -ge 0x4C -and ($Bytes[0x15] -band 0x20) -ne 0)
+}
+
+function New-STRestoreLinkBytes {
+    <# Builds the .lnk in the protected data folder (WScript.Shell needs a file), returns its bytes. #>
+    param([string]$Description = 'Restore')
+    $cmd = Get-STRestoreCommand
+    $tmp = Join-Path (Get-STPaths).Data ("restore-{0}.lnk" -f [guid]::NewGuid().ToString('N'))
+    Assert-STRuntimePath $tmp
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $l = $shell.CreateShortcut($tmp)
+        $l.TargetPath = $cmd.Target
+        $l.Arguments = $cmd.Arguments
+        $l.WorkingDirectory = Split-Path -Parent $cmd.Target
+        $l.Description = $Description
+        $l.IconLocation = "$(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'shell32.dll'),47"
+        $l.WindowStyle = 7                                   # minimized
+        $l.Save()
+        $bytes = [IO.File]::ReadAllBytes($tmp)
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+    return , (Set-STLinkRunAsFlag $bytes)
+}
+
+function Get-STShortcutTargets {
+    <#
+        Where the shortcut goes: the Desktop of every real user profile, resolved from the user's
+        own hive (OneDrive / GPO redirection honoured). Desktops behind a junction are skipped.
+    #>
+    param([Parameter(Mandatory)][string]$Name)
+    $out = @()
+    foreach ($u in @(Get-STUserProfiles)) {
+        $rec = [ordered]@{ userSid = $u.Sid; user = $u.Account; path = $null; skip = $null }
+        try {
+            $desk = (Get-STUserFolders -User $u).Desktop
+            if (-not $desk) { $rec.skip = 'Desktop folder not resolved' }
+            elseif (-not (Test-Path -LiteralPath $desk -PathType Container)) { $rec.skip = "Desktop folder missing: $desk" }
+            elseif (Test-STReparseChain $desk) { $rec.skip = "Desktop is behind a junction or symbolic link: $desk" }
+            else { $rec.path = Join-Path $desk "$Name.lnk" }
+        } catch { $rec.skip = "Desktop not resolved: $($_.Exception.Message)" }
+        $out += [pscustomobject]$rec
+    }
+    return $out
+}
+
+function Write-STShortcutFile {
+    <# Writes the .lnk; an existing file of that name is replaced only if it is a plain file. #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
+    if (Test-STReparseChain (Split-Path -Parent $Path)) { return 'folder is behind a junction or symbolic link' }
+    try {
+        if ([IO.File]::Exists($Path)) {
+            if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { return 'a link with that name already exists' }
+            [IO.File]::Delete($Path)
+        }
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+        return $null
+    } catch { return $_.Exception.Message }
+}
+
+function Install-STRestoreShortcuts {
+    <#
+        Creates the shortcut on every user's Desktop. Returns records for state.json
+        ([{userSid, user, path, ok, error}]); the caller stores them so uninstall removes exactly these.
+    #>
+    param([Parameter(Mandatory)][string]$Name)
+    if (-not (Test-STShortcutName $Name)) { throw "invalid shortcut name: $Name" }
+    $bytes = New-STRestoreLinkBytes
+    $out = @()
+    foreach ($t in Get-STShortcutTargets -Name $Name) {
+        if (-not $t.path) { $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $null; ok = $false; error = $t.skip }; continue }
+        $err = Write-STShortcutFile -Path $t.path -Bytes $bytes
+        $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $t.path; ok = (-not $err); error = $err }
+    }
+    return $out
+}
+
+function Sync-STRestoreShortcutsForSessions {
+    <#
+        Rediscover (SYSTEM, at logon): puts a missing shortcut on the Desktop of each logged-on user,
+        written AS that user (WTSQueryUserToken + impersonation), so a junctioned Desktop can never
+        turn this into a privileged write. $Sessions: Get-STSessionDesktops.
+    #>
+    param([Parameter(Mandatory)][string]$Name, [object[]]$Sessions = @())
+    if (-not (Test-STShortcutName $Name)) { return @() }
+    $bytes = $null; $out = @(); $done = @{}
+    foreach ($s in @($Sessions)) {
+        if (-not $s -or -not $s.Desktop -or -not $s.UserSid -or $done.ContainsKey($s.UserSid)) { continue }
+        $done[$s.UserSid] = 1
+        $p = Join-Path $s.Desktop "$Name.lnk"
+        if ([IO.File]::Exists($p)) { continue }
+        if (-not $bytes) { $bytes = New-STRestoreLinkBytes }
+        $err = [SpyCut.Core.Sessions]::WriteFileAsUser([int]$s.SessionId, [string]$s.UserSid, $p, [byte[]]$bytes, $false)
+        $out += [pscustomobject]@{ userSid = $s.UserSid; user = $s.User; path = $p; ok = (-not $err); error = $err }
+    }
+    return $out
+}
+
+function Test-STOurShortcut {
+    <# True if $Path is a .lnk (plain file) that launches SpyCut's Restore.ps1. #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not [IO.File]::Exists($Path) -or [IO.Path]::GetExtension($Path) -ne '.lnk') { return $false }
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        try { $l = $shell.CreateShortcut($Path); return ([string]$l.Arguments -match '(?i)\\SpyCut\\app\\src\\Restore\.ps1') }
+        finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    } catch { return $false }
+}
+
+function Remove-STRestoreShortcuts {
+    <# Removes recorded shortcuts plus any "<Name>.lnk" on a user Desktop - only if it points at Restore.ps1. #>
+    param([object[]]$Records = @(), [string]$Name)
+    $paths = @($Records | Where-Object { $_ -and (Get-Prop $_ 'path') } | ForEach-Object { [string]$_.path })
+    if ($Name) { $paths += @(Get-STShortcutTargets -Name $Name | Where-Object { $_.path } | ForEach-Object { $_.path }) }
+    $out = @()
+    foreach ($p in ($paths | Select-Object -Unique)) {
+        if (-not (Test-STOurShortcut $p)) { continue }
+        try { [IO.File]::Delete($p); $out += "removed $p" } catch { $out += "could not remove ${p}: $($_.Exception.Message)" }
+    }
+    return $out
+}
+
+# ------------------------------------------------------------------ alert history + quarantine list
+function Get-STAlertHistory {
+    <# Alert reports (JSON next to TXT) in the install folder, newest first. Unreadable files are listed as such. #>
+    param([string]$ReportsDir = (Get-STPaths).Reports, [int]$Max = 100)
+    if (-not (Test-Path -LiteralPath $ReportsDir)) { return @() }
+    $out = @()
+    $files = @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First $Max)
+    foreach ($f in $files) {
+        $id = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+        $txt = Join-Path $ReportsDir "$id.txt"
+        $rec = [ordered]@{ id = $id; utc = $null; severity = $null; mode = $null; kind = $null; verdict = $null; image = $null; signature = $null
+                           sha256 = $null; armed = $false; quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $f.FullName; error = $null }
+        try {
+            $j = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json
+            $p = Get-Prop $j 'process'
+            $rec.utc = [string](Get-Prop $j 'firstUtc' (Get-Prop $j 'detectedUtc'))
+            $rec.severity = [string](Get-Prop $j 'severity'); $rec.mode = [string](Get-Prop $j 'mode'); $rec.kind = [string](Get-Prop $j 'kind')
+            $rec.verdict = [string](Get-Prop $j 'verdict')
+            $rec.image = [string](Get-Prop $p 'image'); $rec.signature = [string](Get-Prop $p 'signature'); $rec.sha256 = [string](Get-Prop $p 'sha256')
+            $rec.armed = [bool](Get-Prop (Get-Prop $j 'response') 'armed' $false)
+            $rec.quarantine = @(Get-Prop $j 'quarantine' @())
+        } catch { $rec.error = "report unreadable: $($_.Exception.Message)" }
+        $out += [pscustomobject]$rec
+    }
+    return $out
+}
+
+function Get-STQuarantineList {
+    <# Quarantine records from state.json (status quarantined | locked), latest per file, with what is on disk now. #>
+    param($State, [string]$QuarantineDir = (Get-STPaths).Quarantine)
+    $seen = @{}
+    $out = @()
+    $recs = @(Get-Prop $State 'quarantine' @())
+    [array]::Reverse($recs)
+    foreach ($q in $recs) {
+        if (-not $q) { continue }
+        $status = [string](Get-Prop $q 'status')
+        $orig = [string](Get-Prop $q 'originalPath'); $sha = [string](Get-Prop $q 'sha256')
+        $key = "$orig|$sha".ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = 1
+        if ($status -notin 'quarantined', 'locked') { continue }        # restored / failed / ...
+        $qp = [string](Get-Prop $q 'quarantinePath')
+        $inQ = [bool]($qp -and (Test-STPathUnder $qp $QuarantineDir) -and [IO.File]::Exists($qp))
+        $out += [pscustomobject][ordered]@{
+            originalPath = $orig; sha256 = $sha; size = Get-Prop $q 'size'; signature = [string](Get-Prop $q 'signature')
+            status = $status; incidentId = [string](Get-Prop $q 'incidentId'); utc = [string](Get-Prop $q 'utc')
+            quarantinePath = $qp; inQuarantine = $inQ; stillInPlace = [bool]($orig -and [IO.File]::Exists($orig))
+            record = $q
+        }
+    }
+    return $out
+}
+
+# ------------------------------------------------------------------ false positive rules
+function Get-STConfirmWord { $script:ConfirmWord }
+
+function Test-STConfirmationWord {
+    param([string]$Typed)
+    return [bool]($Typed -and $Typed.Trim() -ceq $script:ConfirmWord)
+}
+
+function Get-STFalsePositivePolicy {
+    <#
+        Whether the image may be whitelisted from the Restore UI, and how:
+          Valid + signer   -> path + signer (typed confirmation only if the folder is user-writable)
+          NotSigned        -> path + pinned version (always the typed confirmation)
+          anything else    -> refused (an invalid signature means the file was changed after signing)
+    #>
+    param([string]$SigStatus, [string]$Signer, [bool]$UserWritable, [bool]$FileMissing)
+    $r = [ordered]@{ Allowed = $false; NeedsConfirmation = $true; Method = 'none'; Reason = $null; Warning = $null }
+    if ($FileMissing) { $r.Reason = 'the file no longer exists, so there is nothing to whitelist'; return [pscustomobject]$r }
+    switch ($SigStatus) {
+        'Valid' {
+            if (-not $Signer) { $r.Reason = 'the signature is valid but the signer could not be read'; break }
+            $r.Allowed = $true; $r.Method = 'signer'; $r.NeedsConfirmation = $UserWritable
+            if ($UserWritable) { $r.Warning = "The file is signed by '$Signer' but lies in a folder any program can write to. Only continue if you know this program." }
+        }
+        'NotSigned' {
+            $r.Allowed = $true; $r.Method = 'pin'; $r.NeedsConfirmation = $true
+            $r.Warning = 'This file is NOT signed' + $(if ($UserWritable) { ' and lies in a folder any program can write to' } else { '' }) +
+                '. Real password stealers look exactly like this. Only continue if you wrote or built this program yourself, or you are certain where it comes from. ' +
+                'Only this exact version is trusted; after any change it is treated as unknown again.'
+        }
+        default { $r.Reason = "the signature is '$SigStatus'; a file with a broken or unverifiable signature cannot be whitelisted" }
+    }
+    return [pscustomobject]$r
+}
+
+function New-STUserWhitelistEntry {
+    <# Entry for config.whitelist.user (consumed by New-STFilter). Pin = exact version of an unsigned image. #>
+    param([Parameter(Mandatory)][string]$Image, [string]$Name, [Parameter(Mandatory)][ValidateSet('signer', 'pin')][string]$Method,
+          [string]$Signer, [int64]$LastWriteTicks, [int64]$Length = -1, [string]$Sha256, [string]$IncidentId)
+    if ($Method -eq 'signer' -and -not $Signer) { throw 'a signer is required' }
+    if ($Method -eq 'pin' -and ($LastWriteTicks -le 0 -or $Length -lt 0)) { throw 'a pinned entry needs the file timestamp and size' }
+    [pscustomobject][ordered]@{
+        image = $Image
+        name = $(if ($Name) { $Name } else { [IO.Path]::GetFileName($Image) })
+        signers = @($(if ($Method -eq 'signer') { $Signer }))
+        pin = $(if ($Method -eq 'pin') { [pscustomobject][ordered]@{ lastWriteTicks = $LastWriteTicks; length = $Length; sha256 = $Sha256 } } else { $null })
+        addedUtc = [datetime]::UtcNow.ToString('o'); addedBy = 'restore-ui'; incidentId = $IncidentId
+    }
+}
+
+function Add-STUserWhitelistEntry {
+    <# Adds/replaces (same image path) the entry in config.whitelist.user. Returns the config. #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Entry)
+    $wl = Get-Prop $Config 'whitelist'
+    if (-not $wl) { $wl = [pscustomobject]@{ acceptedReaders = @(); user = @() }; $Config | Add-Member -NotePropertyName whitelist -NotePropertyValue $wl -Force }
+    $list = @(@(Get-Prop $wl 'user' @()) | Where-Object { $_ -and -not [string]::Equals([string](Get-Prop $_ 'image'), $Entry.image, [StringComparison]::OrdinalIgnoreCase) })
+    $wl | Add-Member -NotePropertyName user -NotePropertyValue @($list + $Entry) -Force
+    return $Config
+}
+
+# ------------------------------------------------------------------ state.json
+function Set-STStateRestored {
+    <# D19 contract (as emergency-restore): lockdown inactive + endedUtc + endedBy; hotlist cleared. #>
+    param([Parameter(Mandatory)]$State, [string]$Utc = [datetime]::UtcNow.ToString('o'), [string]$By = 'restore-ui')
+    $changed = $false
+    $l = Get-Prop $State 'lockdown'
+    if ($null -ne $l) {
+        $l | Add-Member -NotePropertyName active -NotePropertyValue $false -Force
+        $l | Add-Member -NotePropertyName endedUtc -NotePropertyValue $Utc -Force
+        $l | Add-Member -NotePropertyName endedBy -NotePropertyValue $By -Force
+        $changed = $true
+    }
+    if ($null -ne (Get-Prop $State 'hotlist')) { $State | Add-Member -NotePropertyName hotlist -NotePropertyValue @() -Force; $changed = $true }
+    return $changed
+}
+
+function Set-STQuarantineRecordRestored {
+    <# Marks every state.quarantine record of that file (path + hash) as restored. #>
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$OriginalPath, [string]$Sha256, [string]$Utc = [datetime]::UtcNow.ToString('o'))
+    $n = 0
+    foreach ($q in @(Get-Prop $State 'quarantine' @())) {
+        if (-not $q) { continue }
+        if (-not [string]::Equals([string](Get-Prop $q 'originalPath'), $OriginalPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($Sha256 -and (Get-Prop $q 'sha256') -and [string]$q.sha256 -ne $Sha256) { continue }
+        $q | Add-Member -NotePropertyName status -NotePropertyValue 'restored' -Force
+        $q | Add-Member -NotePropertyName restoredUtc -NotePropertyValue $Utc -Force
+        $n++
+    }
+    return $n
+}
+
+function Add-STRestoreDecision {
+    <# Appends a decision record to state.json (history; survives a report rewrite). #>
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Decision)
+    $d = @(Get-Prop $State 'decisions' @()) + $Decision
+    if ($d.Count -gt 200) { $d = $d[($d.Count - 200)..($d.Count - 1)] }
+    $State | Add-Member -NotePropertyName decisions -NotePropertyValue $d -Force
+}
+
+function New-STRestoreDecision {
+    param([Parameter(Mandatory)][string]$Action, [string]$IncidentId, [string[]]$Details = @(), [string]$User)
+    [pscustomobject][ordered]@{
+        utc = [datetime]::UtcNow.ToString('o'); action = $Action; incidentId = $IncidentId
+        by = $(if ($User) { $User } else { [Security.Principal.WindowsIdentity]::GetCurrent().Name }); details = @($Details)
+    }
+}
+
+function Format-STRestoreDecisionText {
+    param([Parameter(Mandatory)]$Decision)
+    $lines = @('', ('-' * 78), "DECISION (Restore window), $([datetime]::Parse($Decision.utc, $null, 'RoundtripKind').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))",
+               "  Action: $($Decision.action)", "  By:     $($Decision.by)")
+    foreach ($d in @($Decision.details)) { $lines += "  - $d" }
+    return ($lines -join "`r`n") + "`r`n"
+}
+
+function Add-STReportDecision {
+    <# Appends the decision to the report in the install folder (TXT) and to its JSON (restoreDecisions). #>
+    param([Parameter(Mandatory)][string]$IncidentId, [Parameter(Mandatory)]$Decision, [string]$ReportsDir = (Get-STPaths).Reports)
+    if ($IncidentId -notmatch '^SpyCut_ALERT_[0-9_-]+$') { return 'not an alert report id' }
+    $txt = Join-Path $ReportsDir "$IncidentId.txt"; $json = Join-Path $ReportsDir "$IncidentId.json"
+    try {
+        if (Test-Path -LiteralPath $txt) {
+            Assert-STRuntimePath $txt
+            [IO.File]::AppendAllText($txt, (Format-STRestoreDecisionText $Decision), (New-Object Text.UTF8Encoding($false)))
+        }
+        if (Test-Path -LiteralPath $json) {
+            Assert-STRuntimePath $json
+            $j = [IO.File]::ReadAllText($json) | ConvertFrom-Json
+            $j | Add-Member -NotePropertyName restoreDecisions -NotePropertyValue (@(Get-Prop $j 'restoreDecisions' @()) + $Decision) -Force
+            [IO.File]::WriteAllText($json, (ConvertTo-Json -InputObject $j -Depth 12), (New-Object Text.UTF8Encoding($false)))
+        }
+        return $null
+    } catch { return $_.Exception.Message }
+}
+
+# ------------------------------------------------------------------ network restore
+function Invoke-STNetworkRestore {
+    <#
+        Reverts the lockdown: disables every enabled SpyCut block rule (the recorded ones and any other
+        of the group), re-enables the adapters the lockdown disabled, turns firewall profiles off that
+        the lockdown turned on, then marks the lockdown ended in state.json and clears the hotlist.
+        Returns { Done[]; Problems[] }.
+    #>
+    param([string]$IncidentId)
+    $paths = Get-STPaths
+    $done = New-Object Collections.Generic.List[string]; $problems = New-Object Collections.Generic.List[string]
+    $state = $null
+    try { $state = Read-STJson $paths.State } catch { $problems.Add("state.json unreadable ($($_.Exception.Message)); restoring the rules only") }
+    $l = Get-Prop $state 'lockdown'
+
+    try {
+        $names = @(@(Get-STFirewallRules | Where-Object { $_.Enabled -and $_.Action -eq 0 } | ForEach-Object { $_.Name }) + @(Get-Prop $l 'rules' @()) | Where-Object { $_ } | Select-Object -Unique)
+        if ($names.Count) {
+            $n = Set-STFirewallRulesEnabled -Names ([string[]]$names) -Enabled $false
+            $done.Add("firewall block rules disabled: $n")
+        } else { $done.Add('no SpyCut block rule was enabled') }
+        $still = @(Get-STFirewallRules | Where-Object { $_.Enabled -and $_.Action -eq 0 })
+        if ($still.Count) { $problems.Add("still enabled: $(($still | ForEach-Object { $_.Name }) -join ', ')") }
+    } catch {
+        $problems.Add("firewall COM failed ($($_.Exception.Message)); trying netsh")
+        $out = & netsh.exe advfirewall firewall set rule "group=$(Get-STFirewallGroup)" new enable=no 2>&1
+        if ($LASTEXITCODE -eq 0) { $done.Add('firewall block rules disabled (netsh)') } else { $problems.Add("netsh: $out") }
+    }
+    $ad = @(Get-Prop $l 'disabledAdapters' @())
+    if ($ad.Count) {
+        foreach ($m in @(Restore-STAdapters -Records $ad)) { if ($m -like 'enabled *') { $done.Add($m) } else { $problems.Add($m) } }
+    }
+    $prof = @(Get-Prop $l 'profilesTurnedOn' @() | ForEach-Object { [int]$_ })
+    if ($prof.Count) {
+        foreach ($m in @(Restore-STFirewallProfiles -Profiles ([int[]]$prof))) { if ($m -like 'could not*') { $problems.Add($m) } else { $done.Add($m) } }
+    }
+    try {
+        Invoke-STLocked {
+            $s = Read-STJson $paths.State
+            if ($s -and (Set-STStateRestored -State $s -By 'restore-ui')) {
+                Add-STRestoreDecision -State $s -Decision (New-STRestoreDecision -Action 'restore network' -IncidentId $IncidentId -Details @($done))
+                Save-STJson -InputObject $s -Path $paths.State -Depth 12
+            }
+        }
+        $done.Add('lockdown marked as ended; relaunch watch list cleared')
+    } catch { $problems.Add("state.json: $($_.Exception.Message)") }
+    return [pscustomobject]@{ Done = @($done); Problems = @($problems) }
+}
+
+# ------------------------------------------------------------------ restore from quarantine
+function Remove-STPendingRenamePair {
+    <#
+        PendingFileRenameOperations is a list of (source, destination) pairs in NT form ("\??\C:\...",
+        destination optionally prefixed with "!"). Removes the pairs whose source is $Source.
+    #>
+    param([string[]]$Entries = @(), [Parameter(Mandatory)][string]$Source)
+    $out = New-Object Collections.Generic.List[string]
+    $removed = 0
+    for ($i = 0; $i -lt $Entries.Count; $i += 2) {
+        $src = $Entries[$i] -replace '^\\\?\?\\', ''
+        $dst = if ($i + 1 -lt $Entries.Count) { $Entries[$i + 1] } else { $null }
+        if ([string]::Equals($src, $Source, [StringComparison]::OrdinalIgnoreCase)) { $removed++; continue }
+        $out.Add($Entries[$i]); if ($null -ne $dst) { $out.Add($dst) }
+    }
+    return [pscustomobject]@{ Entries = [string[]]$out.ToArray(); Removed = $removed }
+}
+
+function Remove-STPendingMove {
+    <# Cancels a MoveFileEx(DELAY_UNTIL_REBOOT) of $Source (a "locked" quarantine). #>
+    param([Parameter(Mandatory)][string]$Source)
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager', $true)
+    if (-not $k) { return 0 }
+    try {
+        $v = $k.GetValue('PendingFileRenameOperations', $null)
+        if (-not $v) { return 0 }
+        $r = Remove-STPendingRenamePair -Entries ([string[]]$v) -Source $Source
+        if ($r.Removed) {
+            if ($r.Entries.Count) { $k.SetValue('PendingFileRenameOperations', $r.Entries, [Microsoft.Win32.RegistryValueKind]::MultiString) }
+            else { $k.DeleteValue('PendingFileRenameOperations', $false) }
+        }
+        return $r.Removed
+    } finally { $k.Close() }
+}
+
+function Get-STQuarantineRestorePlan {
+    <#
+        Checks a quarantine record before anything is touched. Mode:
+          move-back   - the file is in quarantine; move it to its original path
+          in-place    - a "locked" quarantine whose move has not happened yet: only undo Deny Execute
+                        and cancel the move scheduled for the next restart
+    #>
+    param([Parameter(Mandatory)]$Record, [string]$QuarantineDir = (Get-STPaths).Quarantine)
+    $r = [ordered]@{ Ok = $false; Mode = $null; Source = $null; Destination = $null; Problems = @() }
+    $orig = [string](Get-Prop $Record 'originalPath'); $qp = [string](Get-Prop $Record 'quarantinePath')
+    if (-not $orig -or $orig -notmatch '^[A-Za-z]:\\' -or $orig.Contains('..')) { $r.Problems += "original path is not a plain local path: '$orig'"; return [pscustomobject]$r }
+    $r.Destination = $orig
+    $inQ = [bool]($qp -and (Test-STPathUnder $qp $QuarantineDir) -and [IO.File]::Exists($qp))
+    if ($qp -and -not (Test-STPathUnder $qp $QuarantineDir)) { $r.Problems += 'quarantine path is outside the quarantine folder' ; return [pscustomobject]$r }
+    if ($inQ) {
+        $r.Mode = 'move-back'; $r.Source = $qp
+        if ([IO.File]::Exists($orig)) { $r.Problems += "a file already exists at the original path: $orig" }
+        $dir = [IO.Path]::GetDirectoryName($orig)
+        if (-not [IO.Directory]::Exists($dir)) { $r.Problems += "the original folder no longer exists: $dir" }
+        elseif (Test-STReparseChain $dir) { $r.Problems += "the original folder is behind a junction or symbolic link: $dir" }
+    } elseif ([string](Get-Prop $Record 'status') -eq 'locked' -and [IO.File]::Exists($orig)) {
+        $r.Mode = 'in-place'; $r.Source = $orig
+        if (Test-STReparseChain $orig) { $r.Problems += "the file is behind a junction or symbolic link: $orig" }
+    } else {
+        $r.Problems += 'the quarantined file is missing (deleted, or never moved)'
+    }
+    $r.Ok = ($r.Problems.Count -eq 0)
+    return [pscustomobject]$r
+}
+
+function Restore-STQuarantinedFile {
+    <#
+        Puts a quarantined file back: verifies its SHA-256, moves it to the original path, restores the
+        original ACL (owner too, with SeRestorePrivilege) and the Zone.Identifier stream, and marks the
+        record restored in state.json. Returns { Ok; Steps[]; Problems[] }.
+    #>
+    param([Parameter(Mandatory)]$Record, [string]$QuarantineDir = (Get-STPaths).Quarantine, [switch]$NoState)
+    $steps = New-Object Collections.Generic.List[string]; $problems = New-Object Collections.Generic.List[string]
+    $plan = Get-STQuarantineRestorePlan -Record $Record -QuarantineDir $QuarantineDir
+    if (-not $plan.Ok) { return [pscustomobject]@{ Ok = $false; Steps = @(); Problems = @($plan.Problems); Plan = $plan } }
+    $sha = [string](Get-Prop $Record 'sha256')
+    try {
+        if ($sha) {
+            $h = (Get-FileHash -LiteralPath $plan.Source -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($h -ne $sha) { $problems.Add("hash mismatch: expected $sha, found $h; nothing restored"); return [pscustomobject]@{ Ok = $false; Steps = @(); Problems = @($problems); Plan = $plan } }
+            $steps.Add('SHA-256 verified')
+        }
+        try { [void][SpyCut.Core.Privileges]::Enable('SeRestorePrivilege'); [void][SpyCut.Core.Privileges]::Enable('SeTakeOwnershipPrivilege') } catch { }
+        if ($plan.Mode -eq 'move-back') {
+            [IO.File]::Move($plan.Source, $plan.Destination)          # same volume: rename; else copy + delete
+            $steps.Add("moved back to $($plan.Destination)")
+            $meta = Join-Path $QuarantineDir "$sha.json"
+            if ($sha -and (Test-Path -LiteralPath $meta)) { Remove-Item -LiteralPath $meta -Force -ErrorAction SilentlyContinue }
+        } else {
+            $n = 0; try { $n = Remove-STPendingMove -Source $plan.Source } catch { $problems.Add("could not cancel the move scheduled for the next restart: $($_.Exception.Message)") }
+            if ($n) { $steps.Add('cancelled the move scheduled for the next restart') }
+        }
+        $sddl = [string](Get-Prop $Record 'originalSddl')
+        if ($sddl) {
+            try {
+                $fs = New-Object Security.AccessControl.FileSecurity
+                $fs.SetSecurityDescriptorSddlForm($sddl)
+                try { [IO.File]::SetAccessControl($plan.Destination, $fs); $steps.Add('original permissions restored') }
+                catch {
+                    $fs2 = New-Object Security.AccessControl.FileSecurity
+                    $fs2.SetSecurityDescriptorSddlForm($sddl, [Security.AccessControl.AccessControlSections]::Access)
+                    [IO.File]::SetAccessControl($plan.Destination, $fs2)
+                    $steps.Add("original permissions restored (owner left as is: $($_.Exception.Message))")
+                }
+            } catch { $problems.Add("permissions not restored: $($_.Exception.Message)") }
+        } else {
+            try {
+                $fs = [IO.File]::GetAccessControl($plan.Destination)
+                $fs.SetAccessRuleProtection($false, $false)
+                foreach ($ace in @($fs.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { [void]$fs.RemoveAccessRuleSpecific($ace) }
+                [IO.File]::SetAccessControl($plan.Destination, $fs)
+                $steps.Add('no original permissions recorded: the file now inherits from its folder')
+            } catch { $problems.Add("permissions not reset: $($_.Exception.Message)") }
+        }
+        $zone = Get-Prop $Record 'zoneIdentifier'
+        $raw = [string](Get-Prop $zone 'raw')
+        if ($raw) {
+            try { Set-Content -LiteralPath $plan.Destination -Stream 'Zone.Identifier' -Value $raw -NoNewline -Encoding Ascii -ErrorAction Stop; $steps.Add('Mark-of-the-Web restored') }
+            catch { $problems.Add("Mark-of-the-Web not restored: $($_.Exception.Message)") }
+        }
+    } catch {
+        $problems.Add("restore failed: $($_.Exception.Message)")
+        return [pscustomobject]@{ Ok = $false; Steps = @($steps); Problems = @($problems); Plan = $plan }
+    }
+    if (-not $NoState) {
+        try {
+            $paths = Get-STPaths
+            Invoke-STLocked {
+                $s = Read-STJson $paths.State
+                if ($s -and (Set-STQuarantineRecordRestored -State $s -OriginalPath $plan.Destination -Sha256 $sha)) { Save-STJson -InputObject $s -Path $paths.State -Depth 12 }
+            }
+        } catch { $problems.Add("state.json not updated: $($_.Exception.Message)") }
+    }
+    return [pscustomobject]@{ Ok = $true; Steps = @($steps); Problems = @($problems); Plan = $plan }
+}
+
+# ------------------------------------------------------------------ whitelist (config.json + signature cache)
+function Add-STFalsePositiveWhitelist {
+    <#
+        Verifies the image now, applies the policy and writes the entry to config.json (data lock).
+        For a pinned (unsigned) entry the signature cache gets the matching entry too, so the watcher
+        trusts the file without a suspend/verify cycle. The watcher reloads config.json within ~10 s.
+    #>
+    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, [string]$Name, [switch]$Confirmed)
+    $paths = Get-STPaths
+    if (-not [IO.File]::Exists($Image)) { throw "file not found: $Image" }
+    $fi = New-Object IO.FileInfo $Image
+    $sig = [SpyCut.Core.Authenticode]::Verify($Image)
+    $uw = [SpyCut.Core.Acl]::IsUserWritable($Image)
+    $pol = Get-STFalsePositivePolicy -SigStatus ([string]$sig.Status) -Signer $sig.SignerName -UserWritable $uw
+    if (-not $pol.Allowed) { throw "not whitelisted: $($pol.Reason)" }
+    if ($pol.NeedsConfirmation -and -not $Confirmed) { throw 'typed confirmation missing' }
+    $sha = (Get-FileHash -LiteralPath $Image -Algorithm SHA256).Hash
+    $fi.Refresh()
+    $entry = New-STUserWhitelistEntry -Image $fi.FullName -Name $Name -Method $pol.Method -Signer $sig.SignerName `
+                -LastWriteTicks $fi.LastWriteTimeUtc.Ticks -Length $fi.Length -Sha256 $sha -IncidentId $IncidentId
+    Invoke-STLocked {
+        $cfg = Read-STJson $paths.Config
+        if (-not $cfg) { throw 'config.json missing' }
+        [void](Add-STUserWhitelistEntry -Config $cfg -Entry $entry)
+        Save-STJson -InputObject $cfg -Path $paths.Config -Depth 16
+        $cache = Import-STSigCache -Path $paths.SigCache
+        $cache[$fi.FullName.ToLowerInvariant()] = [pscustomobject]@{
+            path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = [string]$sig.Status; kind = [string]$sig.Kind
+            signer = $sig.SignerName; subject = $sig.SignerSubject; thumbprint = $sig.Thumbprint; code = $sig.Code; verifiedUtc = [datetime]::UtcNow.ToString('o'); ms = $null; userWritable = $uw
+        }
+        Export-STSigCache -Cache $cache -Path $paths.SigCache
+    }
+    return [pscustomobject]@{ Entry = $entry; Policy = $pol; Signature = "$($sig.Status)$(if ($sig.SignerName) { " ($($sig.SignerName))" })" }
+}
+
+Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Set-STLinkRunAsFlag,
+    Test-STLinkRunAsFlag, New-STRestoreLinkBytes, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
+    Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
+    New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
+    New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair,
+    Remove-STPendingMove, Get-STQuarantineRestorePlan, Restore-STQuarantinedFile, Add-STFalsePositiveWhitelist

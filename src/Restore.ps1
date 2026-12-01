@@ -1,0 +1,336 @@
+<#
+.SYNOPSIS
+    SpyCut Restore window: read the alert, then turn the network back on, mark a false positive,
+    or stay offline.
+
+.DESCRIPTION
+    Started from the randomly named Desktop shortcut that install.ps1 creates. It runs elevated:
+    the Windows (UAC) prompt on the secure desktop is the gate a stealer cannot click through.
+
+      * "Restore network" reverts exactly what the lockdown changed (firewall rules, network
+        adapters, firewall profiles), marks the lockdown ended and clears the relaunch watch list.
+        Quarantined files stay in quarantine.
+      * "False positive" puts a quarantined file back (original permissions and Mark-of-the-Web),
+        whitelists the program (path + signer; an unsigned program only in exactly this version,
+        after typing a confirmation word) and restores the network.
+      * "Keep offline" only records the decision.
+
+    Every decision is appended to the report and logged. Nothing read from a report or from
+    state.json is ever executed; it is only shown as plain text.
+
+    No shortcut? emergency-restore.cmd in the folder you installed from does the network part.
+#>
+[CmdletBinding()]
+param()
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function Show-Box([string]$Text, [string]$Title = 'SpyCut', [string]$Icon = 'Information', [string]$Buttons = 'OK') {
+    return [Windows.Forms.MessageBox]::Show($Text, $Title, [Windows.Forms.MessageBoxButtons]$Buttons, [Windows.Forms.MessageBoxIcon]$Icon)
+}
+
+# ------------------------------------------------------------------ elevation (UAC is the gate)
+$me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $me.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
+    $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
+    try { Start-Process -FilePath $ps -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"") -Verb RunAs | Out-Null }
+    catch { [void](Show-Box 'SpyCut Restore needs administrator rights. Confirm the Windows prompt to continue.' 'SpyCut' 'Warning') }
+    exit 0
+}
+
+$single = New-Object Threading.Mutex($false, 'Global\SpyCut.RestoreUI')
+$owned = $false
+try { $owned = $single.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+if (-not $owned) { [void](Show-Box 'The SpyCut Restore window is already open.'); exit 0 }
+
+try {
+    foreach ($m in 'Common', 'Discovery', 'Lockdown', 'Quarantine', 'Response', 'Restore') {
+        Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
+    }
+    $paths = Get-STPaths
+    if (-not (Test-Path -LiteralPath $paths.Root)) { [void](Show-Box 'SpyCut is not installed on this PC.' 'SpyCut' 'Warning'); exit 1 }
+    Enable-STFileLog
+    Enable-STIncidentOutputs -EventLog          # Application log only: no Desktop copies, no message boxes
+    $cfg = Read-STJson $paths.Config
+    if ($cfg -and $cfg.PSObject.Properties['core'] -and $cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 }
+    else { Import-STCore }
+} catch {
+    [void](Show-Box "SpyCut Restore could not start:`n$($_.Exception.Message)`n`nUse emergency-restore.cmd in the folder you installed SpyCut from to get the network back." 'SpyCut' 'Error')
+    exit 1
+}
+$who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+Write-STLog INFO "restore window opened by $who"
+
+# ------------------------------------------------------------------ data
+$script:Alerts = @(); $script:Quarantine = @(); $script:State = $null
+
+function Get-Selected {
+    if ($lvAlerts.SelectedItems.Count -eq 0) { return $null }
+    return $script:Alerts[[int]$lvAlerts.SelectedItems[0].Tag]
+}
+
+function Get-QuarantineFor($Alert) {
+    if (-not $Alert) { return $null }
+    return @($script:Quarantine | Where-Object { ($Alert.image -and [string]::Equals($_.originalPath, $Alert.image, [StringComparison]::OrdinalIgnoreCase)) -or $_.incidentId -eq $Alert.id }) | Select-Object -First 1
+}
+
+function Format-Local([string]$Utc) {
+    if (-not $Utc) { return '' }
+    try { return [datetime]::Parse($Utc, $null, 'RoundtripKind').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { return ConvertTo-STDisplayText $Utc 40 }
+}
+
+function Update-Data {
+    $script:State = $null
+    try { $script:State = Read-STJson $paths.State } catch { Write-STLog WARN "restore window: state.json unreadable: $_" }
+    $script:Alerts = @(Get-STAlertHistory)
+    $script:Quarantine = @(Get-STQuarantineList -State $script:State)
+    $active = Test-STLockdownActive $script:State
+
+    if ($active) {
+        $l = $script:State.lockdown
+        $lblStatus.Text = "NETWORK IS OFF: SpyCut lockdown active since $(Format-Local ([string]$l.startedUtc)) ($(@($l.incidents).Count) incident(s)). Read the report before you turn it back on."
+        $lblStatus.ForeColor = [Drawing.Color]::DarkRed
+    } else {
+        $lblStatus.Text = 'No active network lockdown: your network is not blocked by SpyCut. Below is the alert history.'
+        $lblStatus.ForeColor = [Drawing.Color]::DarkGreen
+    }
+    $lvAlerts.BeginUpdate(); $lvAlerts.Items.Clear()
+    for ($i = 0; $i -lt $script:Alerts.Count; $i++) {
+        $a = $script:Alerts[$i]
+        $it = New-Object Windows.Forms.ListViewItem (Format-Local $a.utc)
+        [void]$it.SubItems.Add((ConvertTo-STDisplayText $a.severity 20))
+        [void]$it.SubItems.Add((ConvertTo-STDisplayText $a.mode 20))
+        [void]$it.SubItems.Add($(if ($a.error) { ConvertTo-STDisplayText $a.error 300 } else { ConvertTo-STDisplayText $a.verdict 300 }))
+        $it.Tag = $i
+        [void]$lvAlerts.Items.Add($it)
+    }
+    $lvAlerts.EndUpdate()
+    $lvQ.BeginUpdate(); $lvQ.Items.Clear()
+    foreach ($q in $script:Quarantine) {
+        $it = New-Object Windows.Forms.ListViewItem (ConvertTo-STDisplayText $q.originalPath 400)
+        [void]$it.SubItems.Add((ConvertTo-STDisplayText $q.sha256 80))
+        [void]$it.SubItems.Add((ConvertTo-STDisplayText $q.signature 120))
+        [void]$it.SubItems.Add($(if ($q.inQuarantine) { "in quarantine ($($q.status))" } elseif ($q.stillInPlace) { 'blocked in place, moves at restart' } else { 'missing' }))
+        [void]$lvQ.Items.Add($it)
+    }
+    $lvQ.EndUpdate()
+    if ($lvAlerts.Items.Count) { $lvAlerts.Items[0].Selected = $true }
+    Update-Buttons
+}
+
+function Update-Details {
+    $a = Get-Selected
+    if (-not $a) { $txtDetails.Text = 'No alert selected.'; return }
+    $lines = @("Verdict:   $(ConvertTo-STDisplayText $a.verdict 1000)", "Program:   $(ConvertTo-STDisplayText $a.image 400)",
+               "Signature: $(ConvertTo-STDisplayText $a.signature 200)", "SHA-256:   $(ConvertTo-STDisplayText $a.sha256 80)",
+               "Mode:      $(ConvertTo-STDisplayText $a.mode 20)   Severity: $(ConvertTo-STDisplayText $a.severity 20)", "Report:    $(ConvertTo-STDisplayText $a.txt 400)")
+    $q = Get-QuarantineFor $a
+    if ($q) { $lines += "Quarantine: $(if ($q.inQuarantine) { 'the file is in quarantine' } else { 'blocked in place (move at next restart)' })" }
+    if ($a.error) { $lines += ConvertTo-STDisplayText $a.error 300 }
+    $txtDetails.Text = $lines -join "`r`n"
+}
+
+function Update-Buttons {
+    $a = Get-Selected
+    $read = $chkRead.Checked
+    $active = Test-STLockdownActive $script:State
+    $btnRestore.Enabled = $read -and $active
+    $btnFalse.Enabled = $read -and $a -and $a.image -and -not $a.error
+    $btnOpen.Enabled = [bool]($a -and $a.txt)
+    $btnKeep.Enabled = $true
+}
+
+function Add-Decision([string]$Action, [string]$IncidentId, [string[]]$Details) {
+    $d = New-STRestoreDecision -Action $Action -IncidentId $IncidentId -Details $Details
+    $ids = @($IncidentId)
+    if ($Action -eq 'restore network' -and $script:State -and $script:State.PSObject.Properties['lockdown'] -and $script:State.lockdown) { $ids += @($script:State.lockdown.incidents) }
+    foreach ($id in ($ids | Where-Object { $_ } | Select-Object -Unique)) {
+        $err = Add-STReportDecision -IncidentId $id -Decision $d
+        if ($err) { Write-STLog WARN "decision not added to report ${id}: $err" }
+    }
+    if ($Action -ne 'restore network') {          # Invoke-STNetworkRestore records its own decision in state.json
+        try { Invoke-STLocked { $s = Read-STJson $paths.State; if ($s) { Add-STRestoreDecision -State $s -Decision $d; Save-STJson -InputObject $s -Path $paths.State -Depth 12 } } } catch { Write-STLog WARN "decision not saved in state.json: $_" }
+    }
+    Write-STLog ALERT "restore window: $Action by $who$(if ($IncidentId) { " ($IncidentId)" }): $($Details -join '; ')"
+    Write-STEventLogEntry -Id 1001 -Type Information -Message "SpyCut Restore: $Action by $who$(if ($IncidentId) { " ($IncidentId)" })`r`n$($Details -join "`r`n")"
+}
+
+function Show-ConfirmWord([string]$Warning, [string]$Image) {
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'SpyCut: confirm false positive'; $f.StartPosition = 'CenterParent'; $f.FormBorderStyle = 'FixedDialog'
+    $f.MinimizeBox = $false; $f.MaximizeBox = $false; $f.ClientSize = New-Object Drawing.Size(560, 250); $f.Font = $form.Font
+    $l = New-Object Windows.Forms.Label
+    $l.UseMnemonic = $false; $l.Location = New-Object Drawing.Point(12, 12); $l.Size = New-Object Drawing.Size(536, 150)
+    $l.Text = "$(ConvertTo-STDisplayText $Image 300)`r`n`r`n$Warning`r`n`r`nType $(Get-STConfirmWord) (capital letters) to whitelist it."
+    $l.ForeColor = [Drawing.Color]::DarkRed
+    $t = New-Object Windows.Forms.TextBox; $t.Location = New-Object Drawing.Point(12, 172); $t.Width = 200
+    $ok = New-Object Windows.Forms.Button; $ok.Text = 'Whitelist'; $ok.Location = New-Object Drawing.Point(372, 210); $ok.DialogResult = 'OK'
+    $no = New-Object Windows.Forms.Button; $no.Text = 'Cancel'; $no.Location = New-Object Drawing.Point(462, 210); $no.DialogResult = 'Cancel'
+    $f.Controls.AddRange(@($l, $t, $ok, $no)); $f.AcceptButton = $ok; $f.CancelButton = $no
+    $r = $f.ShowDialog($form)
+    $typed = $t.Text; $f.Dispose()
+    if ($r -ne 'OK') { return $false }
+    if (-not (Test-STConfirmationWord $typed)) { [void](Show-Box "Not confirmed: you did not type $(Get-STConfirmWord). Nothing was changed." 'SpyCut' 'Warning'); return $false }
+    return $true
+}
+
+# ------------------------------------------------------------------ actions
+function Invoke-RestoreNetwork([string]$IncidentId, [string[]]$Before = @()) {
+    $r = Invoke-STNetworkRestore -IncidentId $IncidentId
+    Add-Decision 'restore network' $IncidentId (@($Before) + @($r.Done) + @($r.Problems | ForEach-Object { "PROBLEM: $_" }))
+    return $r
+}
+
+function On-RestoreNetwork {
+    $a = Get-Selected
+    $ans = Show-Box "Turn the network back on?`n`nQuarantined files stay in quarantine. If this alert was a real attack, change your passwords from another device first (see the report)." 'SpyCut' 'Question' 'YesNo'
+    if ($ans -ne 'Yes') { return }
+    $form.UseWaitCursor = $true
+    try { $r = Invoke-RestoreNetwork -IncidentId $(if ($a) { $a.id } else { $null }) } finally { $form.UseWaitCursor = $false }
+    $msg = "Network restore:`n  " + ($r.Done -join "`n  ")
+    if ($r.Problems.Count) { $msg += "`n`nProblems:`n  " + ($r.Problems -join "`n  ") + "`n`nIf the network is still off, run emergency-restore.cmd from the folder you installed SpyCut from." }
+    [void](Show-Box $msg 'SpyCut' $(if ($r.Problems.Count) { 'Warning' } else { 'Information' }))
+    Update-Data
+}
+
+function On-FalsePositive {
+    $a = Get-Selected
+    if (-not $a -or -not $a.image) { return }
+    $q = Get-QuarantineFor $a
+    # The facts come from the file itself (in quarantine or in place), never from the report.
+    $probe = $a.image
+    if ($q -and $q.inQuarantine) { $probe = $q.quarantinePath }
+    $missing = -not [IO.File]::Exists($probe)
+    $status = 'Error'; $signer = $null; $uw = $true
+    if (-not $missing) {
+        $sig = [SpyCut.Core.Authenticode]::Verify($probe); $status = [string]$sig.Status; $signer = $sig.SignerName
+        if (-not ($q -and $q.inQuarantine)) { $uw = [SpyCut.Core.Acl]::IsUserWritable($probe) }      # quarantined files came from a user-writable folder (D24)
+    }
+    $pol = Get-STFalsePositivePolicy -SigStatus $status -Signer $signer -UserWritable $uw -FileMissing $missing
+    if (-not $pol.Allowed) {
+        [void](Show-Box "This program cannot be whitelisted: $($pol.Reason).`n`nYou can still use 'Restore network'." 'SpyCut' 'Warning')
+        return
+    }
+    if ($pol.NeedsConfirmation) {
+        if (-not (Show-ConfirmWord -Warning $pol.Warning -Image $a.image)) { return }
+    } else {
+        $ans = Show-Box "Whitelist this program and restore the network?`n`n$(ConvertTo-STDisplayText $a.image 300)`nSigned by: $(ConvertTo-STDisplayText $signer 120)`n`nSpyCut will then allow this program (from this publisher, at this path) to read browser and messenger data." 'SpyCut' 'Question' 'YesNo'
+        if ($ans -ne 'Yes') { return }
+    }
+    $form.UseWaitCursor = $true
+    $notes = New-Object Collections.Generic.List[string]
+    try {
+        if ($q) {
+            $qr = Restore-STQuarantinedFile -Record $q.record
+            foreach ($s in $qr.Steps) { $notes.Add("quarantine: $s") }
+            if (-not $qr.Ok) {
+                foreach ($p in $qr.Problems) { $notes.Add("quarantine PROBLEM: $p") }
+                Add-Decision 'false positive (failed)' $a.id @($notes)
+                [void](Show-Box ("The file could not be restored from quarantine, so nothing was whitelisted:`n  " + ($qr.Problems -join "`n  ")) 'SpyCut' 'Warning')
+                return
+            }
+            foreach ($p in $qr.Problems) { $notes.Add("quarantine PROBLEM: $p") }
+        }
+        try {
+            $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed
+            $notes.Add("whitelisted ($($w.Policy.Method)): $($a.image), signature $($w.Signature)")
+        } catch {
+            $notes.Add("whitelist FAILED: $($_.Exception.Message)")
+            Add-Decision 'false positive (failed)' $a.id @($notes)
+            [void](Show-Box "Whitelisting failed: $($_.Exception.Message)" 'SpyCut' 'Error')
+            return
+        }
+        if (Test-STLockdownActive (Read-STJson $paths.State)) {
+            $r = Invoke-RestoreNetwork -IncidentId $a.id -Before (@('false positive') + @($notes))
+            foreach ($s in $r.Done) { $notes.Add($s) }; foreach ($p in $r.Problems) { $notes.Add("PROBLEM: $p") }
+        } else { Add-Decision 'false positive' $a.id @($notes) }
+    } finally { $form.UseWaitCursor = $false }
+    [void](Show-Box ("Done:`n  " + ($notes -join "`n  ") + "`n`nSpyCut picks up the whitelist within about 10 seconds.") 'SpyCut')
+    Update-Data
+}
+
+function On-KeepOffline {
+    $a = Get-Selected
+    Add-Decision 'keep offline' $(if ($a) { $a.id } else { $null }) @('the user chose to keep the network off')
+    $form.Close()
+}
+
+# ------------------------------------------------------------------ window
+$form = New-Object Windows.Forms.Form
+$form.Text = 'SpyCut - Restore'
+$form.StartPosition = 'CenterScreen'
+$form.ClientSize = New-Object Drawing.Size(980, 680)
+$form.MinimumSize = New-Object Drawing.Size(760, 560)
+$form.Font = New-Object Drawing.Font('Segoe UI', 9)
+$form.TopMost = $true
+
+$layout = New-Object Windows.Forms.TableLayoutPanel
+$layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(10); $layout.ColumnCount = 1; $layout.RowCount = 8
+foreach ($h in @(@('AutoSize', 0), @('Percent', 40), @('AutoSize', 0), @('Percent', 25), @('AutoSize', 0), @('Percent', 20), @('AutoSize', 0), @('AutoSize', 0))) {
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]$h[0], [single]$h[1])))
+}
+
+$lblStatus = New-Object Windows.Forms.Label
+$lblStatus.UseMnemonic = $false; $lblStatus.AutoSize = $true; $lblStatus.MaximumSize = New-Object Drawing.Size(950, 0)
+$lblStatus.Font = New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold); $lblStatus.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 8)
+
+$lvAlerts = New-Object Windows.Forms.ListView
+$lvAlerts.View = 'Details'; $lvAlerts.FullRowSelect = $true; $lvAlerts.MultiSelect = $false; $lvAlerts.HideSelection = $false; $lvAlerts.Dock = 'Fill'
+foreach ($c in @(@('Time', 135), @('Severity', 65), @('Mode', 60), @('What happened', 680))) { [void]$lvAlerts.Columns.Add($c[0], $c[1]) }
+
+$row = New-Object Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.Dock = 'Fill'
+$btnOpen = New-Object Windows.Forms.Button; $btnOpen.Text = 'Open report'; $btnOpen.AutoSize = $true
+$lblHint = New-Object Windows.Forms.Label; $lblHint.AutoSize = $true; $lblHint.Padding = New-Object Windows.Forms.Padding(0, 6, 0, 0)
+$lblHint.Text = 'The report explains what happened and what to do now (change passwords from another device, end other Telegram sessions, ...).'
+$row.Controls.AddRange(@($btnOpen, $lblHint))
+
+$txtDetails = New-Object Windows.Forms.TextBox
+$txtDetails.Multiline = $true; $txtDetails.ReadOnly = $true; $txtDetails.ScrollBars = 'Vertical'; $txtDetails.Dock = 'Fill'
+$txtDetails.Font = New-Object Drawing.Font('Consolas', 9)
+
+$lblQ = New-Object Windows.Forms.Label; $lblQ.AutoSize = $true; $lblQ.Text = 'Quarantine (files SpyCut moved away so nothing can start them again):'
+$lblQ.Margin = New-Object Windows.Forms.Padding(0, 8, 0, 2)
+$lvQ = New-Object Windows.Forms.ListView
+$lvQ.View = 'Details'; $lvQ.FullRowSelect = $true; $lvQ.Dock = 'Fill'
+foreach ($c in @(@('Original path', 430), @('SHA-256', 220), @('Signature', 120), @('Status', 160))) { [void]$lvQ.Columns.Add($c[0], $c[1]) }
+
+$chkRead = New-Object Windows.Forms.CheckBox
+$chkRead.Text = 'I have read the report'; $chkRead.AutoSize = $true; $chkRead.Margin = New-Object Windows.Forms.Padding(0, 10, 0, 4)
+
+$buttons = New-Object Windows.Forms.FlowLayoutPanel; $buttons.AutoSize = $true; $buttons.Dock = 'Fill'
+$btnRestore = New-Object Windows.Forms.Button; $btnRestore.Text = 'Restore network'; $btnRestore.AutoSize = $true
+$btnFalse = New-Object Windows.Forms.Button; $btnFalse.Text = 'False positive: restore and whitelist this program'; $btnFalse.AutoSize = $true
+$btnKeep = New-Object Windows.Forms.Button; $btnKeep.Text = 'Keep offline'; $btnKeep.AutoSize = $true
+$buttons.Controls.AddRange(@($btnRestore, $btnFalse, $btnKeep))
+
+$layout.Controls.Add($lblStatus, 0, 0); $layout.Controls.Add($lvAlerts, 0, 1); $layout.Controls.Add($row, 0, 2)
+$layout.Controls.Add($txtDetails, 0, 3); $layout.Controls.Add($lblQ, 0, 4); $layout.Controls.Add($lvQ, 0, 5)
+$layout.Controls.Add($chkRead, 0, 6); $layout.Controls.Add($buttons, 0, 7)
+$form.Controls.Add($layout)
+
+function Invoke-Safely([scriptblock]$Action) {
+    try { & $Action } catch {
+        Write-STLog ERROR "restore window: $($_.Exception.Message) $($_.ScriptStackTrace)"
+        [void](Show-Box "Something went wrong: $($_.Exception.Message)`n`nIf the network is still off, run emergency-restore.cmd from the folder you installed SpyCut from." 'SpyCut' 'Error')
+    }
+}
+$lvAlerts.add_SelectedIndexChanged({ Invoke-Safely { Update-Details; Update-Buttons } })
+$chkRead.add_CheckedChanged({ Invoke-Safely { Update-Buttons } })
+$btnOpen.add_Click({ Invoke-Safely {
+    $a = Get-Selected
+    if ($a -and $a.txt -and (Test-STPathUnder $a.txt $paths.Reports) -and [IO.File]::Exists($a.txt)) {
+        Start-Process -FilePath (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'notepad.exe') -ArgumentList "`"$($a.txt)`""
+    }
+} })
+$btnRestore.add_Click({ Invoke-Safely { On-RestoreNetwork } })
+$btnFalse.add_Click({ Invoke-Safely { On-FalsePositive } })
+$btnKeep.add_Click({ Invoke-Safely { On-KeepOffline } })
+$form.add_Shown({ Invoke-Safely { Update-Data; $form.TopMost = $false; $form.Activate() } })
+
+try { [Windows.Forms.Application]::EnableVisualStyles(); [void]$form.ShowDialog() }
+finally {
+    Write-STLog INFO 'restore window closed'
+    $form.Dispose()
+    if ($owned) { $single.ReleaseMutex() }; $single.Dispose()
+}

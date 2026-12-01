@@ -49,7 +49,11 @@ function New-STFilter {
     foreach ($u in @(Get-Prop $Config.whitelist 'user' @())) {
         if (-not $u -or -not (Get-Prop $u 'image')) { continue }
         $p = $f.AddPrincipal("user:$i", 'user', 'user', [string](Get-Prop $u 'name' $u.image), [string[]]@(Get-Prop $u 'signers' @()))
-        $f.AddPattern($p, [string]$u.image); $i++
+        $f.AddPattern($p, [string]$u.image)
+        # Unsigned image the user confirmed in the Restore UI: trusted only in this exact version.
+        $pin = Get-Prop $u 'pin'
+        if ($pin -and (Get-Prop $pin 'lastWriteTicks') -and $null -ne (Get-Prop $pin 'length')) { $f.AddPin($p, [int64]$pin.lastWriteTicks, [int64]$pin.length) }
+        $i++
     }
     return $f
 }

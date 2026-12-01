@@ -5,7 +5,8 @@
 .DESCRIPTION
     In order: stops and deletes the scheduled tasks, resumes any process the watcher left
     suspended, lifts an active network lockdown (adapters, firewall profiles) and removes the
-    SpyCut firewall rules, removes SpyCut's own audit ACEs (never ACEs that were there
+    SpyCut firewall rules, removes the Restore shortcut from the Desktops (only links that
+    start SpyCut's Restore.ps1), removes SpyCut's own audit ACEs (never ACEs that were there
     before), restores the audit settings (File System, Process Creation, command-line logging)
     and the Security log size, removes the event source, and deletes %ProgramData%\SpyCut
     (quarantined files included). Works on a partial install.
@@ -18,7 +19,7 @@ param([switch]$KeepReports)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Arming', 'Lockdown') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Lockdown', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'uninstall.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
@@ -59,6 +60,15 @@ try {
     $out = & netsh.exe advfirewall firewall delete rule "name=all" "group=$(Get-STFirewallGroup)" 2>&1
     if ($LASTEXITCODE -ne 0) { $problems.Add("netsh: $out") }
 }
+
+Step 'Removing the Restore shortcut from the Desktops'
+try {
+    $cfg = $null; try { $cfg = Read-STJson $paths.Config } catch { }
+    $name = if ($cfg -and $cfg.PSObject.Properties['response'] -and $cfg.response -and $cfg.response.PSObject.Properties['restoreShortcut']) { [string]$cfg.response.restoreShortcut } else { $null }
+    $recs = if ($state -and $state.PSObject.Properties['restoreShortcuts']) { @($state.restoreShortcuts) } else { @() }
+    $out = @(Remove-STRestoreShortcuts -Records $recs -Name $(if (Test-STShortcutName $name) { $name } else { $null }))
+    if ($out.Count) { $out | ForEach-Object { Write-Host "  $_"; if ($_ -like 'could not*') { $problems.Add("shortcut: $_") } } } else { Write-Host '  none found' }
+} catch { $problems.Add("shortcut: $_") }
 
 if ($state -and $state.PSObject.Properties['quarantine'] -and @($state.quarantine).Count) {
     Write-Host "  note: $(@($state.quarantine).Count) quarantined file(s) are deleted with the install folder (use -KeepReports to keep only the reports)." -ForegroundColor Yellow

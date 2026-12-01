@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Installs SpyCut (milestone 3: detection + response).
+    Installs SpyCut (milestone 4: detection, response and the Restore window).
 
 .DESCRIPTION
     Run from an elevated Windows PowerShell 5.1 prompt in the repository folder. It:
@@ -12,6 +12,8 @@
       * offers to enlarge the Security log (only with your consent; restored on uninstall)
       * pre-creates the network lockdown firewall rules (DISABLED until a detection in Armed mode)
       * registers the event source "SpyCut" in the Application log
+      * puts a randomly named Restore shortcut on every user's Desktop (it opens the elevated
+        Restore window after a lockdown; the name is shown once at the end)
       * registers three SYSTEM tasks (Watcher, Watchdog, Rediscover) and starts the watcher
     Everything is undone by uninstall.ps1.
 
@@ -39,6 +41,8 @@
     Never prompt: third-party readers only via -AcceptReaders, Security log only via -SecurityLogSizeMB.
 .PARAMETER SearchBudgetSec
     Time budget for the bounded search for portable apps (default 20 s).
+.PARAMETER NewRestoreShortcut
+    Give the Restore shortcut a new random name (the old shortcuts are removed).
 #>
 [CmdletBinding()]
 param(
@@ -50,7 +54,8 @@ param(
     [string[]]$AcceptReaders = @(),
     [ValidateRange(-1, 4096)][int]$SecurityLogSizeMB = 0,
     [switch]$NonInteractive,
-    [ValidateRange(0, 300)][int]$SearchBudgetSec = 20
+    [ValidateRange(0, 300)][int]$SearchBudgetSec = 20,
+    [switch]$NewRestoreShortcut
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -63,7 +68,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 }
 
 $repo = $PSScriptRoot
-foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown') {
+foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown', 'Restore') {
     Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking
 }
 
@@ -187,6 +192,23 @@ try {
     Write-Host '  Application log, source SpyCut.'
 } catch { Write-Warn "could not register the event source: $($_.Exception.Message)" }
 
+Write-Step "Restore shortcut on every user's Desktop"
+$oldName = if ($resp.PSObject.Properties['restoreShortcut']) { [string]$resp.restoreShortcut } else { '' }
+$newName = if ($NewRestoreShortcut -or -not (Test-STShortcutName $oldName)) { New-STShortcutName } else { $oldName }
+$resp | Add-Member -NotePropertyName restoreShortcut -NotePropertyValue $newName -Force
+$oldLinks = if ($state0 -and $state0.PSObject.Properties['restoreShortcuts']) { @($state0.restoreShortcuts) } else { @() }
+if ($oldName -and $oldName -ne $newName) { foreach ($l in @(Remove-STRestoreShortcuts -Records $oldLinks -Name $oldName)) { Write-Host "  $l" } }
+$shortcuts = @()
+try {
+    $shortcuts = @(Install-STRestoreShortcuts -Name $newName)
+    foreach ($s in $shortcuts) {
+        if ($s.ok) { Write-Host "  $($s.user): created" } else { Write-Warn "$($s.user): no shortcut ($($s.error))" }
+    }
+} catch {
+    Write-Warn "could not create the Restore shortcut ($($_.Exception.Message)). Use emergency-restore.cmd after a lockdown."
+    Write-STLog WARN "restore shortcut not created: $_"
+}
+
 # ---------------------------------------------------------------- arming
 $armResult = Invoke-STLocked {
     Save-STJson -InputObject $cfg -Path $paths.Config
@@ -224,6 +246,7 @@ $armResult = Invoke-STLocked {
     $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses
     $state.armed = $r.Armed
     $state | Add-Member -NotePropertyName installedUtc -NotePropertyValue $cfg.installedUtc -Force
+    $state | Add-Member -NotePropertyName restoreShortcuts -NotePropertyValue @($shortcuts | Where-Object { $_.ok } | ForEach-Object { [pscustomobject]@{ userSid = $_.userSid; path = $_.path } }) -Force
     Save-STJson -InputObject $state -Path $paths.State
     $r.Stats
 }
@@ -259,6 +282,10 @@ if ($Mode -eq 'Armed') {
 }
 Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
 Write-Host ''
+if (@($shortcuts | Where-Object { $_.ok }).Count) {
+    Write-Host "RESTORE SHORTCUT: after a lockdown, double-click  '$newName'  on your Desktop (it asks for administrator rights)." -ForegroundColor Cyan
+    Write-Host '  Its name is random on purpose and is shown only now. A new name: install.ps1 -NewRestoreShortcut' -ForegroundColor Cyan
+}
 Write-Host 'EMERGENCY (false positive, no Restore shortcut): double-click emergency-restore.cmd in this folder,' -ForegroundColor Yellow
 Write-Host "or from an elevated prompt: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $paths.App 'emergency-restore.ps1')`"" -ForegroundColor Yellow
 Write-Host '(no files at all: netsh advfirewall firewall set rule group="SpyCut" new enable=no)' -ForegroundColor Yellow

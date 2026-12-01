@@ -86,6 +86,26 @@ Describe 'TargetFilter.Evaluate' {
         Set-Cached $g "$TestDrive\app\chrome.exe" 'NotSigned' $null $false
         [string]$g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
     }
+    It 'trusts a user-whitelisted unsigned, user-writable image only in its pinned version' {
+        $img = "$TestDrive\tool\mytool.exe"; New-File $img 'v1'
+        $fi = New-Object IO.FileInfo $img
+        $g = New-Object SpyCut.Core.TargetFilter
+        $own = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddFileTarget($login, $own, 'a|1', 'Login Data')
+        $u = $g.AddPrincipal('user:0', 'user', 'user', 'My tool', [string[]]@()); $g.AddPattern($u, $img)
+        Set-Cached $g $img 'NotSigned' $null $true
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Alert'          # no pin: never path-only
+        $g.AddPin($u, $fi.LastWriteTimeUtc.Ticks, $fi.Length)
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Allowed'
+        $g.AddPin($own, $fi.LastWriteTimeUtc.Ticks, $fi.Length)                       # ignored: app principals take no pins
+        $g.GetPrincipal($own).Pins.Count | Should Be 0
+        # the file changes (same path): re-verified, still unsigned, pin no longer matches
+        [IO.File]::WriteAllText($img, 'v2 longer'); (New-Object IO.FileInfo $img).LastWriteTimeUtc = $fi.LastWriteTimeUtc.AddMinutes(5)
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'NeedsVerify'
+        Set-Cached $g $img 'NotSigned' $null $true
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Alert'
+        Set-Cached $g $img 'Invalid' $null $true
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Alert'
+    }
     It 'reports another signed browser reading the store as cross-app (low severity)' {
         $d = $f.Evaluate((New-Ev $login "$TestDrive\edge\msedge.exe"))
         [string]$d.Verdict | Should Be 'CrossApp'

@@ -136,8 +136,8 @@ Response actions (kill, lockdown) arrive in milestone 3. Until v1.0 is stabilize
 
 Restoring the network through a SACL-watched `.txt` file on the Desktop was rejected:
 stealer file-grabbers read `.txt` files from the Desktop, so the malware itself could
-restore the network. Restore will be an elevated shortcut instead (UAC on the secure
-desktop), in milestone 4.
+restore the network. Restore is an elevated shortcut instead (UAC on the secure desktop,
+see D26).
 
 ## D12 — Tests use Pester 3.4 syntax
 
@@ -405,3 +405,80 @@ only after the caller turns them on (`Enable-STIncidentOutputs -Desktop -EventLo
 -MessageBox`). Only the watcher does that; the watchdog enables only the event log. Tests
 and tools that run the incident pipeline therefore never put a real `WTSSendMessage` box
 on the developer's screen, nor a report on their Desktop.
+
+## D26 — The Restore shortcut: random name, elevated, written safely
+
+At install, a shortcut named from two random words plus two digits (e.g. `Maple Harbor 47`,
+built-in word list, system RNG) goes on the Desktop of every user profile. The Desktop is
+resolved from the user's own hive. The name is stored in `config.json`, shown once at the end
+of install, and changed with `install.ps1 -NewRestoreShortcut`.
+
+* The link starts Windows PowerShell with `Restore.ps1` from the protected install folder.
+  The link's run-as-administrator flag is set, so Explorer asks for elevation. `Restore.ps1`
+  also relaunches itself elevated if it is started without it.
+* The random name only keeps casual scanners from finding it; it is not a security control.
+  A program running as the user can rewrite any `.lnk` on that user's Desktop. It could
+  equally ask for elevation itself, though. The gate is the UAC prompt on the secure
+  desktop, which no program can click.
+* Install runs as an administrator and writes into user-owned folders. It skips Desktops
+  behind a junction or symbolic link, and replaces an existing file only if it is a plain
+  file. The logon task (SYSTEM) re-adds a missing shortcut for logged-on users, writing as
+  that user (same impersonated write as the Desktop reports). It never writes as SYSTEM
+  into a user folder.
+* Uninstall removes the recorded links and any `<name>.lnk` on a user Desktop, but only if
+  the link really starts SpyCut's `Restore.ps1`.
+
+## D27 — Restore window: read first, revert exactly what was changed
+
+The elevated WinForms window lists alert reports and quarantined files. Every action button
+stays disabled until "I have read the report" is ticked.
+
+* **Restore network** disables every enabled SpyCut block rule (the recorded ones and any
+  other of the group), re-enables the adapters the lockdown disabled, and turns off the
+  firewall profiles it turned on. It then writes the D19 fields to `state.json` (`active =
+  false`, `endedUtc`, `endedBy = "restore-ui"`) and empties the relaunch hotlist. The running
+  watcher sees the ended lockdown within ~10 s and forgets its in-memory hotlist.
+  Quarantine is not touched.
+* Unlike the emergency restore, it does **not** switch to Test mode. The user has read the
+  report and chosen; a false positive is handled by whitelisting, not by disarming.
+* Every decision (restore, false positive, keep offline) is appended to the report (TXT, and
+  `restoreDecisions` in the JSON), to `state.json` (`decisions`, last 200), the SpyCut log and
+  the Application log (event 1001).
+* Report and state contents are untrusted. They are only shown as plain text (control
+  characters replaced, no mnemonics) and never executed. "Open report" opens only files in
+  the install folder's reports directory, with Notepad.
+
+## D28 — False-positive whitelisting: signer, or a pinned version
+
+A whitelist entry (`config.whitelist.user`) is path + expected signer. The decision uses the
+file as it is now (or the quarantined copy), never what the report says:
+
+* **Validly signed:** path + signer. If the folder is user-writable, the user must also type
+  the confirmation word.
+* **Unsigned:** the filter never trusts an unsigned file in a user-writable folder by path
+  alone. So the entry **pins** the exact version: last-write time and size, as the signature
+  cache already keys files. A changed file misses the cache, is suspended and re-verified,
+  is still unsigned, no longer matches the pin, and is handled as unknown. This always needs
+  the typed confirmation word, after a warning that real stealers look exactly like this.
+  The SHA-256 is recorded with the entry for the report. Hashing stays off the hot path.
+* **Invalid or unverifiable signature:** refused. A broken signature means the file was
+  changed after signing.
+* The matching signature-cache entry is written together with the config change, under the
+  data lock, so the watcher trusts the file without a suspend-verify cycle after its reload.
+
+## D29 — Restore from quarantine
+
+"False positive" first puts a quarantined file back, then whitelists it, so the pin is taken
+from the restored file. A plain network restore leaves quarantine alone.
+
+* Before anything moves, the quarantined file's SHA-256 must match the record, the original
+  path must be free, and its folder must exist and not be behind a junction or symbolic link.
+  The quarantine path must lie inside the quarantine folder.
+* The original ACL is re-applied from the recorded SDDL. The owner too, with
+  `SeRestorePrivilege`; otherwise only the access rules. The `Zone.Identifier` stream
+  (Mark-of-the-Web) is written back. The record in `state.json` becomes `restored`.
+* A "locked" quarantine whose move has not happened yet (no restart since): the file is
+  still in place. The original ACL replaces the Deny Execute entry, and the pending move is
+  removed from `PendingFileRenameOperations`.
+* If any check fails, nothing is whitelisted and the network stays as it is. The window
+  says why.

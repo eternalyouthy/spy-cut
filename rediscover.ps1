@@ -52,3 +52,25 @@ if ($stats) {
 } else { Write-STLog INFO "rediscovery: $ready app instance(s) ready" }
 Write-Host (Format-STDiscoverySummary $cfg.discovery)
 if ($stats) { Write-Host ("SACLs: {0} newly armed, {1} re-armed, {2} removed, {3} failed." -f $stats.armed, $stats.rearmed, $stats.removed, $stats.failed) }
+
+# Restore shortcut for logged-on users who do not have it (new profile, deleted by mistake).
+# Written as the user, never as SYSTEM into a user folder. Only meaningful as SYSTEM (logon task).
+try {
+    $name = if ($cfg.response -and $cfg.response.PSObject.Properties['restoreShortcut']) { [string]$cfg.response.restoreShortcut } else { '' }
+    if ($name -and [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq (Get-STSid System)) {
+        foreach ($m in 'Response', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+        $made = @(Sync-STRestoreShortcutsForSessions -Name $name -Sessions @(Get-STSessionDesktops))
+        foreach ($s in $made) { if ($s.ok) { Write-STLog INFO "restore shortcut created for $($s.user)" } else { Write-STLog WARN "restore shortcut for $($s.user) not created: $($s.error)" } }
+        $ok = @($made | Where-Object { $_.ok })
+        if ($ok.Count) {
+            Invoke-STLocked {
+                $st = Read-STJson $paths.State
+                if ($st) {
+                    $old = if ($st.PSObject.Properties['restoreShortcuts']) { @($st.restoreShortcuts) } else { @() }
+                    $st | Add-Member -NotePropertyName restoreShortcuts -NotePropertyValue @($old + @($ok | ForEach-Object { [pscustomobject]@{ userSid = $_.userSid; path = $_.path } })) -Force
+                    Save-STJson -InputObject $st -Path $paths.State
+                }
+            }
+        }
+    }
+} catch { Write-STLog WARN "restore shortcut sync failed: $_" }

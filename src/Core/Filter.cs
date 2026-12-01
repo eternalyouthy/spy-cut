@@ -42,6 +42,8 @@ namespace SpyCut.Core
         public string AppId;
         public string Name;
         public string[] Signers;
+        /// <summary>User whitelist only: exact versions (LastWriteTimeUtc ticks, length) of an unsigned image the user confirmed.</summary>
+        public List<KeyValuePair<long, long>> Pins = new List<KeyValuePair<long, long>>();
     }
 
     public sealed class TargetHit
@@ -133,8 +135,14 @@ namespace SpyCut.Core
             if (s == null || p == null) return false;
             if (s.Status == "Valid" && s.Signer != null && p.Signers != null)
                 foreach (var x in p.Signers) if (string.Equals(x, s.Signer, StringComparison.OrdinalIgnoreCase)) return true;
-            // Unsigned binaries are trusted by path only where no normal user can modify them.
-            return s.Status == "NotSigned" && !s.UserWritable;
+            // Unsigned binaries are trusted by path only where no normal user can modify them,
+            // or (user whitelist) in exactly the version the user confirmed. A changed file is
+            // re-verified, is still unsigned, and no longer matches the pin.
+            if (s.Status != "NotSigned") return false;
+            if (!s.UserWritable) return true;
+            if (p.Kind == "user" && p.Pins != null)
+                foreach (var pin in p.Pins) if (pin.Key == s.Ticks && pin.Value == s.Length) return true;
+            return false;
         }
     }
 
@@ -171,6 +179,14 @@ namespace SpyCut.Core
             _principals.Add(p);
             if (kind == "reader" || kind == "user") _global.Add(p.Id);
             return p.Id;
+        }
+
+        /// <summary>User whitelist: trust this exact version (timestamp + size) of an unsigned image.</summary>
+        public void AddPin(int principal, long ticks, long length)
+        {
+            var p = GetPrincipal(principal);
+            if (p == null || p.Kind != "user" || ticks <= 0 || length < 0) return;
+            p.Pins.Add(new KeyValuePair<long, long>(ticks, length));
         }
 
         /// <summary>Executable path pattern for a principal; * and ? never cross a backslash.</summary>
