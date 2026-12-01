@@ -221,7 +221,7 @@ function Get-STAlertHistory {
         $rec = [ordered]@{ id = $id; utc = $null; severity = $null; mode = $null; kind = $null; verdict = $null; image = $null; signature = $null
                            sha256 = $null; armed = $false; quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $f.FullName; error = $null }
         try {
-            $j = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json
+            $j = Read-STText $f.FullName | ConvertFrom-Json
             $p = Get-Prop $j 'process'
             $rec.utc = [string](Get-Prop $j 'firstUtc' (Get-Prop $j 'detectedUtc'))
             $rec.severity = [string](Get-Prop $j 'severity'); $rec.mode = [string](Get-Prop $j 'mode'); $rec.kind = [string](Get-Prop $j 'kind')
@@ -389,7 +389,7 @@ function Add-STReportDecision {
         }
         if (Test-Path -LiteralPath $json) {
             Assert-STRuntimePath $json
-            $j = [IO.File]::ReadAllText($json) | ConvertFrom-Json
+            $j = Read-STText $json | ConvertFrom-Json
             $j | Add-Member -NotePropertyName restoreDecisions -NotePropertyValue (@(Get-Prop $j 'restoreDecisions' @()) + $Decision) -Force
             [IO.File]::WriteAllText($json, (ConvertTo-Json -InputObject $j -Depth 12), (New-Object Text.UTF8Encoding($false)))
         }

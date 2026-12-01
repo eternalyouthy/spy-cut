@@ -127,14 +127,44 @@ function Save-STJson {
     $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth
     $tmp = "$Path.tmp"
     [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
-    else { [IO.File]::Move($tmp, $Path) }
+    # A reader that opened the file without FileShare.Delete (another tool, an editor) blocks the
+    # replace for a moment: retry briefly instead of losing the write.
+    for ($i = 1; ; $i++) {
+        try {
+            if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+            else { [IO.File]::Move($tmp, $Path) }
+            return
+        } catch [IO.IOException] { if ($i -ge 40) { throw } }
+          catch [UnauthorizedAccessException] { if ($i -ge 40) { throw } }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
+function Read-STText {
+    <#
+        Reads a runtime file that another process may be replacing right now (Save-STJson). Opens it
+        with ReadWrite + Delete sharing, so it never blocks the writer's replace, and retries the
+        short window in which the replace itself holds the file. $null if the file does not exist.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    for ($i = 1; ; $i++) {
+        if (-not [IO.File]::Exists($Path)) { return $null }
+        try {
+            $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try { $sr = New-Object IO.StreamReader($fs, (New-Object Text.UTF8Encoding($false)), $true); return $sr.ReadToEnd() }
+            finally { $fs.Dispose() }
+        } catch [IO.FileNotFoundException] { return $null }
+          catch [IO.IOException] { if ($i -ge 40) { throw } }
+          catch [UnauthorizedAccessException] { if ($i -ge 40) { throw } }
+        Start-Sleep -Milliseconds 25
+    }
 }
 
 function Read-STJson {
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json)
+    $t = Read-STText $Path
+    if ($null -eq $t) { return $null }
+    return ($t | ConvertFrom-Json)
 }
 
 # ------------------------------------------------------------------ cross-process lock

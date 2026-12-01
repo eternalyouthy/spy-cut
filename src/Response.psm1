@@ -128,7 +128,7 @@ function Find-STIncidentById {
     $json = Join-Path (Get-STPaths).Reports "$Id.json"
     if (-not (Test-Path -LiteralPath $json)) { return $null }
     try {
-        $i = [IO.File]::ReadAllText($json) | ConvertFrom-Json
+        $i = Read-STText $json | ConvertFrom-Json
         $i | Add-Member -NotePropertyName reportBase -NotePropertyValue (Join-Path (Get-STPaths).Reports $Id) -Force
         foreach ($n in 'dirty', 'written', 'notified') { $i | Add-Member -NotePropertyName $n -NotePropertyValue $true -Force }
         foreach ($n in 'relaunches', 'quarantine', 'desktopCopies', 'events', 'actions', 'targets') { if (-not $i.PSObject.Properties[$n]) { $i | Add-Member -NotePropertyName $n -NotePropertyValue @() } }

@@ -76,6 +76,17 @@ Describe 'Runtime write guard' {
         @($j.b).Count | Should Be 1
         Test-Path "$f.tmp" | Should Be $false
     }
+    It 'reads while another process holds the file open, and a reader never blocks the next write' {
+        $f = Join-Path $p.Data 'state.json'
+        Save-STJson -InputObject @{ a = 1 } -Path $f
+        # a writer that keeps the file open (shares only Read): the read still works
+        $w = New-Object IO.FileStream($f, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        try { (Read-STJson $f).a | Should Be 1 } finally { $w.Dispose() }
+        # a reader like Read-STText (ReadWrite + Delete sharing) does not block the atomic replace
+        $r = New-Object IO.FileStream($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { Save-STJson -InputObject @{ a = 2 } -Path $f } finally { $r.Dispose() }
+        (Read-STJson $f).a | Should Be 2
+    }
     Set-STInstallRootOverride $null
 }
 
