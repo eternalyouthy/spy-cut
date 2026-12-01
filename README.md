@@ -245,7 +245,11 @@ are always cut off. If the adapter fallback is used, no exemption works at all.
 
 ### How detection works
 
-1. Windows writes Security event 4663 when a process reads an audited file.
+1. Windows writes Security event 4663 when a process reads an audited file. By default
+   Windows hands Security events to subscribers in batches, up to about a second late. The
+   watcher asks Windows to hand them over every 100 ms (an ETW flush; no setting is changed,
+   `response.securityLogFlushMs` in `config.json`, 0 turns it off). That cuts the time from
+   the read to the kill from about 0.9 s to well under 0.2 s.
 2. The watcher subscribes to those events through a small C# shim. It filters every event
    inside the callback in microseconds:
    * the owning app (path **and** a valid signature from the expected publisher, checked
@@ -291,8 +295,9 @@ not measured yet.
 
 | What | Result | How |
 |---|---|---|
-| Read → process killed (median / p95) | 941 ms / 1101 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
-| Read → block rules on (median / p95) | 969 ms / 1133 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Read → process killed (median / p95) | 50–91 ms / 111–188 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Read → block rules on (median / p95) | 94–120 ms / 154–246 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Event written → event reaches the watcher (median) | 38–69 ms with the flush; 891–893 ms without ¹ | `tests/e2e/Invoke-E2E.ps1` (stage breakdown) |
 | Freeze → kill, tree of 5 processes | ~12 ms | Pester (`Response.Tests.ps1`) |
 | Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
 | Child holding the socket stopped with the tree | – | `sim-exfil-race.ps1 -Mode Child` |
@@ -303,9 +308,12 @@ not measured yet.
 | Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §10](docs/TESTING.md) |
 | Smart App Control | – | [TESTING.md §10](docs/TESTING.md) |
 
-¹ 10 trials on a GitHub-hosted Windows runner (build 26100), measured from the
-moment the test program finished reading `Login Data`. Every CI run prints its own numbers
-as a notice on the run page. The design target is under 1 s; the p95 is above it.
+¹ Range over four CI runs of 10 trials each on GitHub-hosted Windows runners (build 26100),
+measured from the moment the test program finished reading `Login Data`. Every CI run
+prints its own numbers as notices on the run page. Without the Security-log flush
+([D31](docs/DECISIONS.md)) the same test gave 900–941 ms / 971–1101 ms to the kill. Almost
+all of the time left is Windows delivering the event; freezing and killing take a few
+milliseconds, switching the block rules on a few dozen.
 
 ## Roadmap
 
