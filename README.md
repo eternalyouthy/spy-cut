@@ -13,7 +13,9 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 > watchdog and, in `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop
 > report and the alert message box, plus the [Restore window](#after-an-alert-the-restore-window)
 > behind a randomly named Desktop shortcut. The default is still **Test mode** (report only).
-> Not yet run end-to-end, elevated, on a clean VM (milestone 5). See [Roadmap](#roadmap).
+> CI runs the full Armed-mode cycle (install, kill, lockdown, report, quarantine, restore,
+> uninstall) elevated on a fresh runner on every push. Manual tests on a desktop VM with
+> real apps are still open (milestone 5). See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
@@ -289,8 +291,8 @@ not measured yet.
 
 | What | Result | How |
 |---|---|---|
-| Read → process killed (median / p95) | – | `tests/e2e/Invoke-E2E.ps1` |
-| Read → block rules on (median / p95) | – | `tests/e2e/Invoke-E2E.ps1` |
+| Read → process killed (median / p95) | 941 ms / 1101 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Read → block rules on (median / p95) | 969 ms / 1133 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
 | Freeze → kill, tree of 5 processes | ~12 ms | Pester (`Response.Tests.ps1`) |
 | Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
 | Child holding the socket stopped with the tree | – | `sim-exfil-race.ps1 -Mode Child` |
@@ -300,6 +302,10 @@ not measured yet.
 | False positives in a 30-minute soak | – | [TESTING.md §8](docs/TESTING.md) |
 | Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §10](docs/TESTING.md) |
 | Smart App Control | – | [TESTING.md §10](docs/TESTING.md) |
+
+¹ 10 trials on a GitHub-hosted Windows runner (build 26100), measured from the
+moment the test program finished reading `Login Data`. Every CI run prints its own numbers
+as a notice on the run page. The design target is under 1 s; the p95 is above it.
 
 ## Roadmap
 

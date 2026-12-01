@@ -11,7 +11,7 @@ jobs:
   privacy:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Leak guard (generic patterns)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-privacy.ps1 -All -NoMachineValues
@@ -20,7 +20,7 @@ jobs:
     runs-on: windows-latest
     needs: privacy
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Pester (Windows PowerShell 5.1)
         shell: powershell
         env:
@@ -42,7 +42,7 @@ jobs:
     needs: tests
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: End-to-end (Windows PowerShell 5.1, elevated)
         shell: powershell
         env:
