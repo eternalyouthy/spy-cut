@@ -337,6 +337,14 @@ try {
             $qr = Restore-STQuarantinedFile -Record $q.record
             Check ($qr.Ok) "locked: restore $(if (-not $qr.Ok) { '(' + ($qr.Problems -join '; ') + ')' })"
             Check (-not (Test-PendingMove $exe)) 'locked: scheduled move cancelled'
+            if ((Test-PendingMove $exe) -and $ci) {
+                # Diagnostics (runner paths only): where our pair sits in the list and what the restore did.
+                $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+                try { $all = @($k.GetValue('PendingFileRenameOperations', $null)) } finally { $k.Close() }
+                $leaf = Split-Path -Leaf $dir
+                $hits = @(for ($i = 0; $i -lt $all.Count; $i++) { if ([string]$all[$i] -like "*$leaf*") { "[$i] $($all[$i])" } })
+                Write-Host ("::notice::locked diag: {0} entries; ours: {1} | record path: {2} | exe: {3} | restore: {4}" -f $all.Count, ($hits -join ' ; '), $q.record.originalPath, $exe, (@($qr.Steps) -join '; '))
+            }
             $started = $false
             try { $p = Start-Sim $exe 'sleep 1'; $started = $true; [void]$p.WaitForExit(5000); $p.Dispose() } catch { }
             Check $started 'locked: the file can be started again'
