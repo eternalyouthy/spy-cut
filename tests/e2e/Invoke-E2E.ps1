@@ -33,8 +33,15 @@
 param([ValidateRange(1, 50)][int]$Trials = 5, [string]$OutFile = (Join-Path ([IO.Path]::GetTempPath()) 'spycut-e2e-results.json'))
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+$ci = $env:GITHUB_ACTIONS -eq 'true'
+trap {
+    # In CI the log needs a sign-in; annotations are public, so the reason shows up there too.
+    $m = "E2E harness error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim()))"
+    if ($ci) { Write-Host "::error::$m" } else { Write-Host $m -ForegroundColor Red }
+    exit 1
+}
 
-$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$repo =Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $admin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
 if (-not $admin) { throw 'Run elevated.' }
 if ($env:SPYCUT_E2E -ne '1') { throw 'Set SPYCUT_E2E=1: this installs, triggers and uninstalls SpyCut. Throw-away machines only.' }
@@ -198,7 +205,7 @@ try {
         }
     }
 } catch {
-    $failures.Add("harness error: $($_.Exception.Message)")
+    $failures.Add("harness error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))")
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
 } finally {
     # ------------------------------------------------------------------ 6. uninstall + verification
@@ -240,7 +247,7 @@ Write-Host ('read -> block: median {0} ms, p95 {1} ms   (n={2})' -f $summary.rea
 Write-Host "results: $OutFile"
 if ($failures.Count) {
     Write-Host "E2E FAILED ($($failures.Count)):" -ForegroundColor Red
-    $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red; if ($ci) { Write-Host "::error::E2E: $_" } }
     exit 1
 }
 Write-Host 'E2E passed.' -ForegroundColor Green
