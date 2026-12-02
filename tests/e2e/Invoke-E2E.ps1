@@ -368,6 +368,20 @@ try {
         Check ([string]$sd -and [string]$sd -notmatch '\(D;') 'retry: original permissions back, no Deny entry'
     }
 
+    Step '-KeepRdpFromLan rules: accepted by the real firewall (created disabled, checked, then the test rules put back)'
+    $rdp = @(Get-STFirewallRuleSpecs -KeepRdpFromLan)
+    try {
+        [void](Install-STFirewallRules -Specs $rdp)
+        $fw2 = New-Object -ComObject HNetCfg.FwPolicy2
+        foreach ($sp in $rdp) {
+            $rule = $null; try { $rule = $fw2.Rules.Item($sp.Name) } catch { }
+            Check ($null -ne $rule -and -not $rule.Enabled) "rdp rule created, disabled: $($sp.Name)"
+            if ($rule -and $sp.RemoteAddresses) { Check ([string]$rule.RemoteAddresses -ne '*' -and [string]$rule.RemoteAddresses) "rdp rule keeps its address scope: $($sp.Name)" }
+            if ($rule -and $sp.LocalPorts) { Check ([string]$rule.LocalPorts -ne '*') "rdp rule keeps its port scope: $($sp.Name)" }
+        }
+    } catch { Check $false "rdp rules: $($_.Exception.Message)" }
+    finally { [void](Install-STFirewallRules -Specs $specs) }      # back to the same-named TEST-NET rules the run uses
+
     # The heartbeat is written every 60 s; this run is longer, so it shows whether the flush ran.
     try { $hbNow = Read-STJson $hbPath; if ($hbNow -and $hbNow.PSObject.Properties['securityLogFlush']) { $flushInfo = $hbNow.securityLogFlush } } catch { }
 } catch {
