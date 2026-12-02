@@ -90,9 +90,16 @@ if ($Listen) {
                     if ($n -le 0) { break }
                     $x.Total += $n; $x.Last = Get-Date
                     if ($x.Header.Length -lt 200) {
+                        $before = $x.Header.Length
                         $x.Header += [Text.Encoding]::ASCII.GetString($buf, 0, [math]::Min($n, 200))
                         if ($x.Header -match 'SPYCUT-SIM (\w+)') { $x.Label = $Matches[1] }
-                        if (-not $x.ReadSeen -and $x.Header -match 'READ (\d+)\n') { $x.ReadSeen = $true; $x.AfterRead = 0; continue }
+                        $mr = [regex]::Match($x.Header, 'READ (\d+)\n')
+                        if (-not $x.ReadSeen -and $mr.Success) {
+                            # Count what followed the READ line in this same chunk (the upload starts right after it).
+                            $x.ReadSeen = $true
+                            $x.AfterRead = [math]::Max(0, $n - (($mr.Index + $mr.Length) - $before))
+                            continue
+                        }
                     }
                     if ($x.ReadSeen) { $x.AfterRead += $n }
                 }

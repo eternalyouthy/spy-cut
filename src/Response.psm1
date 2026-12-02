@@ -25,6 +25,7 @@ $script:EventLogEnabled = $false
 $script:MessageBoxEnabled = $false    # real WTSSendMessage boxes: only the watcher turns this on, never tests
 $script:DesktopCache = @{}
 $script:EventSource = 'SpyCut'
+$script:RestoreShortcut = $null      # name of the Restore shortcut (from the pipeline options), for the report text
 
 function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
 function ConvertTo-STIso($dt) { if ($null -eq $dt) { return $null }; $d = [datetime]$dt; if ($d -eq [datetime]::MinValue) { return $null }; return $d.ToUniversalTime().ToString('o') }
@@ -277,16 +278,18 @@ function Find-STPersistence {
     $runKeys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
     $hives = @(@{ Root = [Microsoft.Win32.Registry]::LocalMachine; Label = 'HKLM' })
     try { foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { if ($sid -match '^S-1-(5-21|12-1)-[\d-]+$') { $hives += @{ Root = [Microsoft.Win32.Registry]::Users.OpenSubKey($sid); Label = "HKU\$sid" } } } } catch { }
-    foreach ($h in $hives) {
-        if (-not $h.Root) { continue }
-        foreach ($rk in $runKeys) {
-            try {
-                $k = $h.Root.OpenSubKey($rk); if (-not $k) { continue }
-                foreach ($v in $k.GetValueNames()) { $c = [string]$k.GetValue($v); $m = Test-Ref $c; if ($m) { Add 'Run key' "$($h.Label)\$rk" $v $c $m } }
-                $k.Close()
-            } catch { }
+    try {
+        foreach ($h in $hives) {
+            if (-not $h.Root) { continue }
+            foreach ($rk in $runKeys) {
+                try {
+                    $k = $h.Root.OpenSubKey($rk); if (-not $k) { continue }
+                    foreach ($v in $k.GetValueNames()) { $c = [string]$k.GetValue($v); $m = Test-Ref $c; if ($m) { Add 'Run key' "$($h.Label)\$rk" $v $c $m } }
+                    $k.Close()
+                } catch { }
+            }
         }
-    }
+    } finally { foreach ($h in $hives) { if ($h.Label -ne 'HKLM' -and $h.Root) { try { $h.Root.Close() } catch { } } } }
     try {
         $svc = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
         foreach ($n in $svc.GetSubKeyNames()) {
@@ -357,11 +360,11 @@ function Get-STLogonInfo {
     }
 }
 
-function Invoke-STIncidentEnrichment {
-    <# Everything that may take seconds; runs after the threat is contained. $Pump: for 4688 children. #>
-    param([Parameter(Mandatory)]$Incident, $Pump)
+function Invoke-STIncidentFileFacts {
+    <# Facts about the image file itself (size, signature, SHA-256, Mark-of-the-Web): read before quarantine moves it. #>
+    param([Parameter(Mandatory)]$Incident)
     $p = $Incident.process; $img = $p.image
-    $en = [ordered]@{ persistence = @(); logon = $null; sessions = @(); spawned = @(); errors = @() }
+    $errs = @()
     try {
         if ($img -and [IO.File]::Exists($img)) {
             $fi = New-Object IO.FileInfo $img
@@ -372,7 +375,15 @@ function Invoke-STIncidentEnrichment {
             $mw = Get-STZoneIdentifier $img
             if ($mw) { $p.downloadedFrom = [pscustomobject]@{ zoneId = $mw.zoneId; hostUrl = $mw.hostUrl; referrerUrl = $mw.referrerUrl } }
         } elseif ($img) { $p.signature = 'file not found (already removed?)' }
-    } catch { $en.errors += "file: $($_.Exception.Message)" }
+    } catch { $errs += "file: $($_.Exception.Message)" }
+    $Incident | Add-Member -NotePropertyName fileFactErrors -NotePropertyValue $errs -Force
+}
+
+function Invoke-STIncidentEnrichment {
+    <# Everything that may take seconds (autostart scan, logon session, children); runs after containment and quarantine. #>
+    param([Parameter(Mandatory)]$Incident, $Pump)
+    $p = $Incident.process; $img = $p.image
+    $en = [ordered]@{ persistence = @(); logon = $null; sessions = @(); spawned = @(); errors = @(Get-Prop $Incident 'fileFactErrors' @()) }
     try { if ($img) { $en.persistence = @(Find-STPersistence -Image $img) } } catch { $en.errors += "persistence: $($_.Exception.Message)" }
     try { $en.logon = Get-STLogonInfo $p.logonId } catch { $en.errors += "logon: $($_.Exception.Message)" }
     try { $en.sessions = @([SpyCut.Core.Sessions]::List() | ForEach-Object { [pscustomobject]@{ id = $_.SessionId; state = $_.State; user = $_.User; protocol = $_.Protocol; client = $_.ClientName; clientAddress = $_.ClientAddress } }) } catch { }
@@ -464,11 +475,14 @@ function Format-STIncidentText {
         & $L '   - If the theft may have succeeded, from ANOTHER device: change your passwords;'
         & $L '     Telegram: Settings > Devices > terminate other sessions; Discord: change password (revokes the token);'
         & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'
-        if ($r -and $r.armed -and ($r.lockdownOk -or $r.lockdownAlreadyActive)) {
+        if ($r -and $r.armed -and (Test-STNetworkBlocked $i)) {
             & $L '   - The network stays OFF until you restore it. Restore only after reading this report:'
-            & $L '     double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for'
-            & $L '     administrator rights), or from an elevated prompt:'
-            & $L '     netsh advfirewall firewall set rule group="SpyCut" new enable=no'
+            if ($script:RestoreShortcut) { & $L "     double-click the '$($script:RestoreShortcut)' shortcut on your Desktop (it asks for administrator rights)." }
+            & $L '     If that shortcut is missing: double-click emergency-restore.cmd in the folder you installed'
+            & $L '     SpyCut from (it asks for administrator rights). It also turns network adapters back on.'
+            if (-not @(@(Get-Prop $i 'actions' @()) | Where-Object { $_.action -eq 'disable adapters' -and [string]$_.result -like 'ok*' }).Count) {
+                & $L '     Without any files, from an elevated prompt: netsh advfirewall firewall set rule group="SpyCut" new enable=no'
+            }
         }
     }
     & $L ''
@@ -578,6 +592,14 @@ function Publish-STIncidentToDesktops {
     $Incident.desktopCopies = $copies
 }
 
+function Test-STNetworkBlocked {
+    <# Lockdown in place for this incident: firewall rules, an earlier lockdown, or the adapter fallback. #>
+    param([Parameter(Mandatory)]$Incident)
+    $r = Get-Prop $Incident 'response'
+    if ($r -and ((Get-Prop $r 'lockdownOk' $false) -or (Get-Prop $r 'lockdownAlreadyActive' $false))) { return $true }
+    return [bool](@(@(Get-Prop $Incident 'actions' @()) | Where-Object { $_.action -eq 'disable adapters' -and [string]$_.result -like 'ok*' }).Count)
+}
+
 function Get-STAlertText {
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
     $p = $Incident.process; $r = $Incident.response
@@ -591,7 +613,7 @@ function Get-STAlertText {
         return @{ Title = 'SpyCut (Test mode): suspicious access to saved passwords'
                   Text = "A program read your saved passwords or session data:`n  $($p.image)`n  $what`n`nTest mode: nothing was stopped. In Armed mode it would have been killed and the network blocked.`nRead $report." }
     }
-    $net = if ($r.lockdownOk -or $r.lockdownAlreadyActive) { 'The network is now OFF to block the upload.' } else { 'WARNING: the network could not be blocked.' }
+    $net = if (Test-STNetworkBlocked $Incident) { 'The network is now OFF to block the upload.' } else { 'WARNING: the network could not be blocked.' }
     $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { 'The program had already exited.' } else { 'The program could NOT be stopped.' }
     $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for administrator rights)' }
     return @{ Title = 'SpyCut: possible password theft stopped'
@@ -664,6 +686,7 @@ function Invoke-STIncidentPipeline {
         Returns the incident.
     #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, $Pump, $Options)
+    if ($Options -and $Options.PSObject.Properties['restoreShortcut']) { $script:RestoreShortcut = [string]$Options.restoreShortcut }
     $inc = Add-STIncidentItem -Item $Item -Mode $Mode
     $r = $Item.Response
     $relaunch = $Item.Type -eq 'relaunch'
@@ -697,13 +720,13 @@ function Invoke-STIncidentPipeline {
     }
     if ($inc.isNew -or $relaunch) { Write-STIncidentEventLog -Incident $inc -Relaunch:$relaunch }
 
-    # 4. enrichment
+    # 4. facts of the image file (fast; must be read before quarantine moves the file)
     if ($inc.isNew) {
-        try { Invoke-STIncidentEnrichment -Incident $inc -Pump $Pump } catch { Write-STLog ERROR "enrichment failed: $_" }
+        try { Invoke-STIncidentFileFacts -Incident $inc } catch { Write-STLog ERROR "file facts failed: $_" }
         if ($Pump -and $inc.process.sha256 -and $inc.process.image) { $Pump.Hot.SetHash([string]$inc.process.image, [string]$inc.process.sha256, [int64]$inc.process.size) }
     }
 
-    # 5. quarantine: killed images (Armed, option on) or what would be quarantined (Test)
+    # 5. quarantine (before the slow enrichment: nothing should delay it): killed images (Armed, option on) or what would be quarantined (Test)
     $doQ = [bool]$r -and ($null -eq $Options -or $Options.quarantine)
     if ($doQ) {
         $images = @()
@@ -724,6 +747,11 @@ function Invoke-STIncidentPipeline {
         if ($r.Armed -and @($qrecs | Where-Object { $_.status -in 'quarantined', 'locked' }).Count) {
             try { Save-STResponseState -IncidentId $inc.id -Quarantine $qrecs } catch { Write-STLog ERROR "state (quarantine) update failed: $_" }
         }
+    }
+
+    # 6. slow enrichment: autostart entries, logon session, children
+    if ($inc.isNew) {
+        try { Invoke-STIncidentEnrichment -Incident $inc -Pump $Pump } catch { Write-STLog ERROR "enrichment failed: $_" }
     }
     $inc.verdict = Get-STVerdictLine $inc
     Write-STIncidentReport $inc
@@ -749,6 +777,6 @@ function Write-STSystemAlert {
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
     Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine, Enable-STIncidentOutputs,
-    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STLogonInfo,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById

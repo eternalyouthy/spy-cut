@@ -141,7 +141,9 @@ function Set-STPumpOptions {
     $fw = New-Object SpyCut.Core.FirewallLockdown
     $fw.RuleNames = [string[]]@($o.firewallRules)
     $rs.Lockdown = $fw
-    $rs.LockdownEnabled = (@($o.firewallRules).Count -gt 0)
+    # Always attempt: without pre-created rules Apply() fails explicitly and the pipeline falls back to
+    # disabling the network adapters (an empty rule list used to skip the lockdown altogether).
+    $rs.LockdownEnabled = $true
     $m = Get-STMachineFolders
     $rs.ProtectedRoots = [string[]]@(@($m.SystemRoot, $m.ProgramFiles, $m.ProgramFilesX86) | Where-Object { $_ } | Select-Object -Unique)
     $Pump.HoldOnVerifyFailure = $armed
@@ -168,7 +170,7 @@ function New-STHeartbeat {
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
-                                                                          failures = $Flusher.Failures; stopped = $Flusher.StoppedReason } } else { $null })
+                                                                          failures = $Flusher.Failures; stopped = $Flusher.StoppedReason; eventsLost = $Flusher.EventsLost; realTimeBuffersLost = $Flusher.RealTimeBuffersLost } } else { $null })
     }
 }
 

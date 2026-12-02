@@ -74,15 +74,31 @@ function Get-ERProp($o, [string]$n, $d = $null) {
 }
 
 function Read-ERJson([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json)
+    # Like Read-STText: never blocks the watcher's atomic replace, retries the moment of the replace itself.
+    for ($i = 1; ; $i++) {
+        if (-not [IO.File]::Exists($Path)) { return $null }
+        try {
+            $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try { $t = (New-Object IO.StreamReader($fs, (New-Object Text.UTF8Encoding($false)), $true)).ReadToEnd() } finally { $fs.Dispose() }
+            return ($t | ConvertFrom-Json)
+        } catch [IO.FileNotFoundException] { return $null }
+          catch [IO.IOException] { if ($i -ge 40) { throw } }
+        Start-Sleep -Milliseconds 25
+    }
 }
 
 function Save-ERJson($Object, [string]$Path) {
     # Atomic, like Save-STJson. Depth 32: never truncate the caller's structure.
     $tmp = "$Path.tmp"
     [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Object -Depth 32), (New-Object Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }
+    for ($i = 1; ; $i++) {
+        try {
+            if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }
+            return
+        } catch [IO.IOException] { if ($i -ge 40) { throw } }
+          catch [UnauthorizedAccessException] { if ($i -ge 40) { throw } }
+        Start-Sleep -Milliseconds 25
+    }
 }
 
 function Invoke-ERLocked([scriptblock]$Script) {
@@ -296,9 +312,9 @@ function Invoke-EmergencyRestore {
 
     # ---- 6. second pass: a lockdown that fired before the watcher saw Test mode
     if ($modeSwitched -and -not $WhatIfPreference) {
-        Step 'Waiting for the watcher to confirm Test mode (up to 15 s)'
+        Step 'Waiting for the watcher to confirm Test mode (up to 25 s)'
         $confirmed = $false
-        for ($i = 0; $i -lt 30; $i++) {
+        for ($i = 0; $i -lt 50; $i++) {
             try { $hb = Read-ERJson $paths.Heartbeat; if ($hb -and [string](Get-ERProp $hb 'mode') -eq 'Test') { $confirmed = $true; break } } catch { }
             Start-Sleep -Milliseconds 500
         }

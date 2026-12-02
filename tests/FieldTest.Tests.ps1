@@ -222,3 +222,16 @@ Describe 'Field test report parsing' {
         $i.startUtc | Should Be ''
     }
 }
+
+Describe 'Field test: flush cost and losses' {
+    It 'reports the Event Log service CPU and fails on lost events only when they grow during the test' {
+        $smp = @()
+        for ($m = 0; $m -le 120; $m += 10) { $smp += New-Sample -Min $m -Extra @{ eventLogPid = 900; eventLogCpuSec = [math]::Round($m * 60 * 0.003, 3); eventsLost = 7; realTimeBuffersLost = 0 } }
+        $s = Get-FTSummary -Samples $smp -NowUtc $T0.AddHours(2)
+        $s.numbers.eventLogCpuPercentAvg | Should Be 0.3
+        $s.numbers.securityEventsLostDuringTest | Should Be 0
+        ($s.fail -join "`n") | Should Not Match 'lost'
+        $smp[-1].eventsLost = 9
+        ((Get-FTSummary -Samples $smp -NowUtc $T0.AddHours(2)).fail -join "`n") | Should Match 'lost 2 event'
+    }
+}

@@ -68,7 +68,26 @@ namespace SpyCut.Core
         Thread _responderThread;
         readonly BlockingCollection<RespondJob> _respond = new BlockingCollection<RespondJob>(1000);
         // pid|image -> incident key: later items of an offender (even after it was killed) join its incident
-        readonly ConcurrentDictionary<string, KeyValuePair<string, DateTime>> _keys = new ConcurrentDictionary<string, KeyValuePair<string, DateTime>>(StringComparer.OrdinalIgnoreCase);
+        sealed class KeyClaim { public string Key; public DateTime Utc; public long CreatedTicks; }
+        // pid|image -> the offender's incident: later events of the SAME process (same start time) join it and get no
+        // second response. A claim expires after 30 min, and a different start time (PID reused) never matches.
+        readonly ConcurrentDictionary<string, KeyClaim> _keys = new ConcurrentDictionary<string, KeyClaim>(StringComparer.OrdinalIgnoreCase);
+        public const int KeyClaimMinutes = 30;
+
+        /// <summary>Forgets all offender claims (the lockdown ended: a new event is a new incident).</summary>
+        public void ClearKeys() { _keys.Clear(); }
+
+        /// <summary>Claims the response for this process; false if this very process already has one.</summary>
+        bool TryClaim(string pk, long createdTicks)
+        {
+            var mine = new KeyClaim { Utc = DateTime.UtcNow, CreatedTicks = createdTicks };
+            if (_keys.TryAdd(pk, mine)) return true;
+            KeyClaim old;
+            if (!_keys.TryGetValue(pk, out old)) return _keys.TryAdd(pk, mine);
+            bool reused = createdTicks != 0 && old.CreatedTicks != 0 && createdTicks != old.CreatedTicks;
+            bool stale = (DateTime.UtcNow - old.Utc).TotalMinutes > KeyClaimMinutes;
+            return (reused || stale) && _keys.TryUpdate(pk, mine, old);
+        }
 
         public long Received, Dropped, Allowed, Enqueued, Overflow, Errors, Verified, VerifyFailed, Suspends, LastRecordId;
         public long Received4663, Received4688, Relaunches, HashChecks;
@@ -120,6 +139,30 @@ namespace SpyCut.Core
             _watcher = new EventLogWatcher(q, null, readExisting);
             _watcher.EventRecordWritten += OnRecord;
             _watcher.Enabled = true;
+        }
+
+        /// <summary>
+        /// Replaces only the event subscription (verifier and responder keep running), live events only. Used when
+        /// the Security log was cleared: a subscription filtered "after record N" would hide every new event.
+        /// </summary>
+        public void Resubscribe(string xpath)
+        {
+            try { if (_watcher != null) { _watcher.Enabled = false; _watcher.Dispose(); } } catch { }
+            Interlocked.Exchange(ref LastRecordId, 0);
+            bool structured = xpath != null && xpath.TrimStart().StartsWith("<", StringComparison.Ordinal);
+            var q = new EventLogQuery(structured ? null : "Security", PathType.LogName, xpath);
+            _watcher = new EventLogWatcher(q, null, false);
+            _watcher.EventRecordWritten += OnRecord;
+            _watcher.Enabled = true;
+        }
+
+        /// <summary>Record id of the newest event in a log, or -1.</summary>
+        public static long NewestRecordId(string log)
+        {
+            var q = new EventLogQuery(log, PathType.LogName) { ReverseDirection = true };
+            using (var r = new EventLogReader(q))
+            using (var e = r.ReadEvent())
+                return e != null && e.RecordId.HasValue ? e.RecordId.Value : -1;
         }
 
         public void Stop()
@@ -239,11 +282,12 @@ namespace SpyCut.Core
         void Alert(string type, RawEvent e, Decision d, bool suspended, string msg)
         {
             string pk = e.ProcessId + "|" + e.ProcessName;
-            if (e.Live && RespondEnabled && !_keys.ContainsKey(pk))
+            DateTime? created = e.Live && RespondEnabled ? Proc.GetCreationUtc(e.ProcessId) : null;
+            if (e.Live && RespondEnabled && TryClaim(pk, created.HasValue ? created.Value.Ticks : 0))
             {
-                _keys[pk] = new KeyValuePair<string, DateTime>(null, DateTime.UtcNow);      // claimed; key filled in by the responder
+                // claimed; the incident key is filled in by the responder
                 if (_respond.TryAdd(new RespondJob { Type = type, Event = e, Decision = d, Suspended = suspended, Message = msg })) return;
-                KeyValuePair<string, DateTime> dummy; _keys.TryRemove(pk, out dummy);
+                KeyClaim dummy; _keys.TryRemove(pk, out dummy);
                 msg = (msg == null ? "" : msg + "; ") + "response queue full";
             }
             if (suspended) ResumeTracked(e.ProcessId);       // never leave a process frozen without a responder
@@ -283,7 +327,7 @@ namespace SpyCut.Core
                     var r = Responder.Respond(job.Type, e.ProcessId, e.ProcessName, e.TimeUtc, job.Suspended);
                     StampDelivery(r, e);
                     string pk = e.ProcessId + "|" + e.ProcessName;
-                    _keys[pk] = new KeyValuePair<string, DateTime>(r.Key, DateTime.UtcNow);
+                    KeyClaim c; if (_keys.TryGetValue(pk, out c)) { c.Key = r.Key; c.Utc = DateTime.UtcNow; if (c.CreatedTicks == 0 && r.Offender != null && r.Offender.CreatedUtc != default(DateTime)) c.CreatedTicks = r.Offender.CreatedUtc.Ticks; }
                     if (job.Suspended)
                     {
                         if (r.Killed || !Responder.Armed || r.OffenderGone) LedgerRemove(e.ProcessId);   // else stays suspended, ledger resumes it on restart
@@ -309,15 +353,15 @@ namespace SpyCut.Core
 
         void PruneKeys()
         {
-            if (_keys.Count < 2000) return;
-            foreach (var kv in _keys) if ((DateTime.UtcNow - kv.Value.Value).TotalMinutes > 30) { KeyValuePair<string, DateTime> d; _keys.TryRemove(kv.Key, out d); }
+            if (_keys.Count < 200) return;
+            foreach (var kv in _keys) if ((DateTime.UtcNow - kv.Value.Utc).TotalMinutes > KeyClaimMinutes) { KeyClaim d; _keys.TryRemove(kv.Key, out d); }
         }
 
         /// <summary>The incident key the responder assigned to this offender, if any.</summary>
         public string KeyFor(int pid, string processName)
         {
-            KeyValuePair<string, DateTime> v;
-            return _keys.TryGetValue(pid + "|" + processName, out v) ? v.Key : null;
+            KeyClaim v;
+            return _keys.TryGetValue(pid + "|" + processName, out v) && v != null ? v.Key : null;
         }
 
         // ---------------------------------------------------------------- suspend -> verify -> resume

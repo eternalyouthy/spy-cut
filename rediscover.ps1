@@ -34,6 +34,14 @@ $stats = Invoke-STLocked {
     $onDisk = Import-STSigCache -Path $paths.SigCache
     foreach ($k in $onDisk.Keys) { if (-not $cache.ContainsKey($k)) { $cache[$k] = $onDisk[$k] } }
     Export-STSigCache -Cache $cache -Path $paths.SigCache
+    # Discovery ran outside the lock for up to a minute: user decisions made meanwhile (Restore window
+    # whitelist, emergency-restore's switch to Test mode, accepted readers) are taken from disk now.
+    $latest = Read-STJson $paths.Config
+    if ($latest) {
+        foreach ($k in 'mode', 'response', 'core', 'whitelist') { if ($latest.PSObject.Properties[$k]) { $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $latest.$k -Force } }
+        $acc = @(); if ($latest.PSObject.Properties['whitelist'] -and $latest.whitelist -and $latest.whitelist.PSObject.Properties['acceptedReaders']) { $acc = @($latest.whitelist.acceptedReaders) }
+        if ($cfg.discovery -and $cfg.discovery.PSObject.Properties['readers']) { foreach ($r in @($cfg.discovery.readers)) { if ($r -and $r.PSObject.Properties['accepted']) { $r.accepted = [bool]($acc -contains $r.id) } } }
+    }
     Save-STJson -InputObject $cfg -Path $paths.Config
 
     $state = Read-STJson $paths.State

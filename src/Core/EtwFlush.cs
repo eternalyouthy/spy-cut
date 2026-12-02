@@ -33,24 +33,32 @@ namespace SpyCut.Core
         Thread _thread;
         readonly ManualResetEvent _stop = new ManualResetEvent(false);
 
+        // EVENT_TRACE_PROPERTIES (evntrace.h). WNODE_HEADER holds a ULONG64, so the struct is 8-byte aligned and
+        // 120 bytes on 32-bit and 64-bit alike; only LoggerThreadId (a HANDLE) moves the two name offsets.
+        const int StructSize = 120;
+        const int OffWnodeFlags = 44, OffEventsLost = 88, OffRealTimeBuffersLost = 100;
+        static int OffLogFileNameOffset { get { return IntPtr.Size == 8 ? 112 : 108; } }
+        static int OffLoggerNameOffset { get { return IntPtr.Size == 8 ? 116 : 112; } }
+        const int WNODE_FLAG_TRACED_GUID = 0x00020000;
+        const int BufferBytes = StructSize + 2 * MaxNameChars * 2;
+
+        /// <summary>Lost-event counters the session reported on the last successful flush.</summary>
+        public long EventsLost, RealTimeBuffersLost;
+
+        static void Prepare(IntPtr p)
+        {
+            for (int i = 0; i < BufferBytes; i += 4) Marshal.WriteInt32(p, i, 0);
+            Marshal.WriteInt32(p, 0, BufferBytes);                                     // Wnode.BufferSize
+            Marshal.WriteInt32(p, OffWnodeFlags, WNODE_FLAG_TRACED_GUID);              // Wnode.Flags
+            Marshal.WriteInt32(p, OffLoggerNameOffset, StructSize);                    // LoggerNameOffset
+            Marshal.WriteInt32(p, OffLogFileNameOffset, StructSize + MaxNameChars * 2); // LogFileNameOffset
+        }
+
         /// <summary>One flush of the named session. Returns the Win32 error code (0 = success).</summary>
         public static uint FlushOnce(string sessionName)
         {
-            // EVENT_TRACE_PROPERTIES: 120 bytes on 64-bit (LoggerThreadId is a HANDLE), 116 on 32-bit;
-            // the logger name and log file name buffers follow it.
-            int structSize = IntPtr.Size == 8 ? 120 : 116;
-            int loggerNameOffset = structSize;
-            int logFileNameOffset = structSize + MaxNameChars * 2;
-            int total = logFileNameOffset + MaxNameChars * 2;
-            IntPtr p = Marshal.AllocHGlobal(total);
-            try
-            {
-                for (int i = 0; i < total; i += 4) Marshal.WriteInt32(p, i, 0);
-                Marshal.WriteInt32(p, 0, total);                               // Wnode.BufferSize
-                Marshal.WriteInt32(p, structSize - 8, logFileNameOffset);      // LogFileNameOffset
-                Marshal.WriteInt32(p, structSize - 4, loggerNameOffset);       // LoggerNameOffset
-                return ControlTraceW(0, sessionName, p, EVENT_TRACE_CONTROL_FLUSH);
-            }
+            IntPtr p = Marshal.AllocHGlobal(BufferBytes);
+            try { Prepare(p); return ControlTraceW(0, sessionName, p, EVENT_TRACE_CONTROL_FLUSH); }
             finally { Marshal.FreeHGlobal(p); }
         }
 
@@ -59,29 +67,41 @@ namespace SpyCut.Core
             if (_thread != null || IntervalMs <= 0) return;
             _stop.Reset();
             StoppedReason = null;
-            _thread = new Thread(Loop) { IsBackground = true, Name = "SpyCut.Flush", Priority = ThreadPriority.AboveNormal };
+            _thread = new Thread(Loop) { IsBackground = true, Name = "SpyCut.Flush" };
             _thread.Start();
         }
 
         void Loop()
         {
             int consecutive = 0;
-            while (!_stop.WaitOne(Math.Max(10, IntervalMs)))
+            IntPtr p = Marshal.AllocHGlobal(BufferBytes);           // one buffer for the life of the thread
+            try
             {
-                uint rc;
-                try { rc = FlushOnce(SessionName); }
-                catch (Exception ex) { StoppedReason = "flush failed: " + ex.Message; return; }
-                if (rc == 0) { Interlocked.Increment(ref Flushes); consecutive = 0; continue; }
-                Interlocked.Increment(ref Failures);
-                LastError = rc;
-                // Access denied / no such session on the first try: this Windows does not allow it.
-                // Anything else: give up after a run of failures rather than spin.
-                if ((Flushes == 0 && (rc == 5 || rc == 4201)) || ++consecutive >= 50)
+                while (!_stop.WaitOne(Math.Max(10, IntervalMs)))
                 {
-                    StoppedReason = "ControlTrace(FLUSH) on " + SessionName + " failed with error " + rc;
-                    return;
+                    uint rc;
+                    try { Prepare(p); rc = ControlTraceW(0, SessionName, p, EVENT_TRACE_CONTROL_FLUSH); }
+                    catch (Exception ex) { StoppedReason = "flush failed: " + ex.Message; return; }
+                    if (rc == 0)
+                    {
+                        Interlocked.Increment(ref Flushes); consecutive = 0;
+                        // The session writes its statistics back: keep the loss counters for the heartbeat.
+                        Interlocked.Exchange(ref EventsLost, (uint)Marshal.ReadInt32(p, OffEventsLost));
+                        Interlocked.Exchange(ref RealTimeBuffersLost, (uint)Marshal.ReadInt32(p, OffRealTimeBuffersLost));
+                        continue;
+                    }
+                    Interlocked.Increment(ref Failures);
+                    LastError = rc;
+                    // Access denied / no such session on the first try: this Windows does not allow it.
+                    // Anything else: give up after a run of failures rather than spin.
+                    if ((Flushes == 0 && (rc == 5 || rc == 4201)) || ++consecutive >= 50)
+                    {
+                        StoppedReason = "ControlTrace(FLUSH) on " + SessionName + " failed with error " + rc;
+                        return;
+                    }
                 }
             }
+            finally { Marshal.FreeHGlobal(p); }
         }
 
         public void Stop()

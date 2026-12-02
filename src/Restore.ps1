@@ -83,8 +83,17 @@ function Get-Selected {
 }
 
 function Get-QuarantineFor($Alert) {
+    <# The record of the alert's own image first; another file of the same incident (e.g. its loader) only if there is none. #>
     if (-not $Alert) { return $null }
-    return @($script:Quarantine | Where-Object { ($Alert.image -and [string]::Equals($_.originalPath, $Alert.image, [StringComparison]::OrdinalIgnoreCase)) -or $_.incidentId -eq $Alert.id }) | Select-Object -First 1
+    $own = @($script:Quarantine | Where-Object { $Alert.image -and [string]::Equals($_.originalPath, $Alert.image, [StringComparison]::OrdinalIgnoreCase) })
+    if ($own.Count) { return $own[0] }
+    return @($script:Quarantine | Where-Object { $_.incidentId -eq $Alert.id }) | Select-Object -First 1
+}
+
+function Get-QuarantineOthersFor($Alert, $Primary) {
+    <# Other files the same incident quarantined (a killed loader / parent). #>
+    if (-not $Alert) { return @() }
+    return @($script:Quarantine | Where-Object { $_.incidentId -eq $Alert.id -and -not ($Primary -and [string]::Equals($_.originalPath, $Primary.originalPath, [StringComparison]::OrdinalIgnoreCase)) })
 }
 
 function Format-Local([string]$Utc) {
@@ -243,6 +252,12 @@ function On-FalsePositive {
                 return
             }
             foreach ($p in $qr.Problems) { $notes.Add("quarantine PROBLEM: $p") }
+        }
+        # The incident was a false positive: whatever else it quarantined (a parent killed with it) goes back too.
+        # Only the alert's own program is whitelisted.
+        foreach ($o in @(Get-QuarantineOthersFor $a $q)) {
+            $or = Restore-STQuarantinedFile -Record $o.record
+            if ($or.Ok) { $notes.Add("quarantine: also restored $($o.originalPath)") } else { foreach ($p in $or.Problems) { $notes.Add("quarantine PROBLEM ($($o.originalPath)): $p") } }
         }
         try {
             $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed

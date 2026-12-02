@@ -271,6 +271,7 @@ namespace SpyCut.Core
                 r.Key = KeyOf(pid, null, expectedImage);
                 r.Act(Armed ? "kill" : "would kill", pid + " " + expectedImage, false, "process already gone");
                 LockdownStep(r);
+                if (Armed && !string.IsNullOrEmpty(expectedImage)) HotlistGone(r, expectedImage, known);
                 return;
             }
             held.Add(off);
@@ -331,7 +332,15 @@ namespace SpyCut.Core
             }
             LockdownStep(r);
 
-            // ---- 4. parent candidates: verify, then kill or resume (one level at a time)
+            // ---- 4. parent candidates: verify, then kill or resume (one level at a time). A parent candidate that
+            //         was frozen with the tree must never stay frozen: whatever happens below, it is thawed unless killed.
+            try { RunAncestors(r, off, anc, held); }
+            finally { foreach (var a in anc) if (a.Frozen && !a.Killed && !Proc.HasExited(a)) Proc.Thaw(a); }
+        }
+
+        void RunAncestors(ResponseResult r, Held off, List<Held> anc, List<Held> held)
+        {
+            int pid = off.Pid;
             bool chain = r.Killed || !Armed;
             DateTime? childCreated = off.CreatedUtc;
             Held survivingParent = null;
@@ -483,6 +492,28 @@ namespace SpyCut.Core
             return list;
         }
 
+        /// <summary>Hotlist for an offender that exited before the response (a fast reader whose loader may restart it).</summary>
+        void HotlistGone(ResponseResult r, string image, ProcInfo known)
+        {
+            try
+            {
+                bool exact = Policy.IsInterpreter(image) || Policy.IsUnder(image, _systemRoot);
+                string cmd = known != null ? known.CommandLine : null;
+                if (exact && string.IsNullOrEmpty(cmd)) return;
+                var fi = new FileInfo(image);
+                var e = new HotEntry
+                {
+                    Image = image, Size = fi.Exists ? fi.Length : 0, MatchCommandLine = exact, CommandLine = exact ? cmd : null,
+                    ParentPid = known != null ? known.ParentPid : 0, ParentImage = known != null ? known.ParentImage : null,
+                    IncidentKey = r.Key, AddedUtc = DateTime.UtcNow
+                };
+                if (!exact) { try { e.Sha256 = SpyCut.Core.Hotlist.Sha256Of(image, Hot.MaxHashBytes); } catch { } }
+                Hot.Add(e);
+                r.Hotlisted.Add(e);
+            }
+            catch (Exception ex) { r.Act("hotlist", image, false, ex.Message); }
+        }
+
         void Hotlist(ResponseResult r, Held h, Held parent)
         {
             try
@@ -497,6 +528,9 @@ namespace SpyCut.Core
                     ParentImage = parent != null ? parent.Image : null, IncidentKey = r.Key, AddedUtc = DateTime.UtcNow
                 };
                 if (exact && string.IsNullOrEmpty(e.CommandLine)) return;    // never hotlist a bare interpreter
+                // Hash now (the kill and the lockdown are done): renamed copies are caught from the first relaunch,
+                // and the hash is in state.json before a reboot. Interpreters match by command line, not hash.
+                if (!exact) { try { e.Sha256 = SpyCut.Core.Hotlist.Sha256Of(h.Image, Hot.MaxHashBytes); } catch { } }
                 Hot.Add(e);
                 r.Hotlisted.Add(e);
             }

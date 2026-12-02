@@ -600,3 +600,47 @@ Describe 'Security log flush (event delivery delay)' {
         $f.Dispose()
     }
 }
+
+Describe 'Review fixes: hotlist hash, one response per process, lockdown without rules' {
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory (Join-Path $TestDrive 'bin')
+    It 'hotlists a killed image with its SHA-256 at once (renamed copies are caught from the first relaunch)' {
+        $p = Start-Process -FilePath $exe -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            $r = New-Object SpyCut.Core.Responder($win, $null, $null, $null)
+            $r.Armed = $true; $r.LockdownEnabled = $false; $r.KillAncestors = $false
+            $res = $r.Respond('alert', $p.Id, $exe, [datetime]::UtcNow, $false)
+            $res.Killed | Should Be $true
+            $res.Hotlisted.Count | Should Be 1
+            $res.Hotlisted[0].Sha256 | Should Be (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        } finally { try { $p.Kill() } catch { } }
+    }
+    It 'fails the firewall lockdown explicitly without rules (so the adapter fallback runs)' {
+        $fw = New-Object SpyCut.Core.FirewallLockdown
+        $fw.RuleNames = [string[]]@()
+        $lr = $fw.Apply()
+        $lr.Ok | Should Be $false
+        $lr.Error | Should Match 'no pre-created'
+    }
+    It 'responds once per offender process, and again after the claims are cleared (lockdown ended)' {
+        $target = Join-Path $TestDrive 'Login Data'; [IO.File]::WriteAllText($target, 'x')
+        $f = New-Object SpyCut.Core.TargetFilter
+        $f.AddFileTarget($target, -1, 'app', 'Login Data')
+        $pump = New-Object SpyCut.Core.Pump($f, (Join-Path $TestDrive 'l2.txt'), $win)
+        $pump.Responder.Armed = $false; $pump.Responder.LockdownEnabled = $false
+        $pump.StartResponder()
+        $p = Start-Process -FilePath $exe -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            function Send { $e = New-Object SpyCut.Core.RawEvent; $e.EventId = 4663; $e.RecordId = 1; $e.TimeUtc = [datetime]::UtcNow
+                            $e.ObjectName = $target; $e.AccessMask = 1; $e.ProcessId = $p.Id; $e.ProcessName = $exe; $pump.Process($e) }
+            function Count-Responses { $n = 0; $it = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
+                                       while ($sw.ElapsedMilliseconds -lt 2500) { if ($pump.Queue.TryTake([ref]$it, 100) -and $it.Response) { $n++ } }; return $n }
+            Send; Send
+            Count-Responses | Should Be 1
+            $pump.ClearKeys()
+            Send
+            Count-Responses | Should Be 1
+        } finally { try { $p.Kill() } catch { }; $pump.Dispose() }
+    }
+}

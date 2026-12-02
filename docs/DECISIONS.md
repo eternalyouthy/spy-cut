@@ -569,3 +569,30 @@ user controls. A folder above the file can be swapped for a junction at any mome
   folder (held without delete sharing, so it cannot be swapped meanwhile).
 * The install folder is not secured if anything inside it is a junction or link (a normal
   user can create `%ProgramData%\SpyCut` before install); `icacls` runs with `/L`.
+
+## D35 — Review fixes in the response path and the watcher
+
+* **Hotlist hash at kill time.** A killed image is hashed (up to 64 MB) right after the kill and
+  the lockdown, on the responder thread. Renamed copies are recognised from the first relaunch,
+  the hash is in `state.json` before a reboot, and killed parents are covered too. An offender
+  that exited before the response is hotlisted as well.
+* **One response per offender process.** The claim is keyed by PID and image, carries the
+  process start time (a reused PID is a new process), expires after 30 minutes, and all claims
+  are cleared when a lockdown ends.
+* **Adapter fallback reachable.** The lockdown is always attempted in Armed mode; without
+  pre-created rules it fails explicitly and the pipeline disables the adapters, as documented.
+  The alert and the report count the adapter fallback as "network off".
+* **Cleared Security log.** At start the watcher replays the backlog only if the remembered
+  record can still exist. While running it compares the newest record with the last one seen;
+  after a clear it renews the subscription and writes a tamper report.
+* **Parents frozen with the tree are thawed** if anything goes wrong before they are judged.
+* **Quarantine before the slow enrichment.** File facts (hash, signature, Mark-of-the-Web) are
+  read first, then the file is quarantined, then the autostart scan and the logon lookup run.
+* **Rediscovery** takes the latest user decisions (mode, response options, whitelist) from
+  `config.json` under the lock before writing, so a whitelist entry or an emergency switch to
+  Test mode made meanwhile is not lost. The watcher writes a heartbeat right after a config
+  reload (emergency restore waits for it).
+* **ETW flush (D31):** the `EVENT_TRACE_PROPERTIES` buffer is 120 bytes on 32-bit too (the
+  struct is 8-byte aligned); `Wnode.Flags = WNODE_FLAG_TRACED_GUID`; normal thread priority;
+  one buffer per thread; the session's `EventsLost` and `RealTimeBuffersLost` go into the
+  heartbeat, and the field test fails if they grow.

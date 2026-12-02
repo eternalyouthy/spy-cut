@@ -256,6 +256,27 @@ function Get-FTSummary {
             $mins += $dt / 60
         }
         if ($cpu.Count) { $n.cpuPercentAvg = [math]::Round(($cpu | Measure-Object -Average).Average, 2); $n.cpuPercentMax = [math]::Round(($cpu | Measure-Object -Maximum).Maximum, 2) }
+        # Event Log service (svchost) CPU, same intervals rule (same service process, no sleep gap)
+        $ecpu = New-Object Collections.Generic.List[double]
+        for ($i = 1; $i -lt $inst.Count; $i++) {
+            $a = $inst[$i - 1]; $b = $inst[$i]
+            if ([string](Get-FTProp $a 'eventLogPid') -ne [string](Get-FTProp $b 'eventLogPid') -or -not (Get-FTProp $a 'eventLogPid')) { continue }
+            $dt = ((ConvertTo-FTUtc $b.utc) - (ConvertTo-FTUtc $a.utc)).TotalSeconds
+            if ($dt -le 0 -or $dt -gt $gapSec) { continue }
+            $ecpu.Add([math]::Max(0.0, ([double](Get-FTProp $b 'eventLogCpuSec' 0) - [double](Get-FTProp $a 'eventLogCpuSec' 0)) / $dt * 100))
+        }
+        if ($ecpu.Count) { $n.eventLogCpuPercentAvg = [math]::Round(($ecpu | Measure-Object -Average).Average, 2); $n.eventLogCpuPercentMax = [math]::Round(($ecpu | Measure-Object -Maximum).Maximum, 2) }
+        # The session's loss counters are cumulative since boot: what matters is growth during the test.
+        $lostGrowth = 0.0
+        for ($i = 1; $i -lt $alive.Count; $i++) {
+            $a = $alive[$i - 1]; $b = $alive[$i]
+            if ([string](Get-FTProp $a 'bootUtc') -ne [string](Get-FTProp $b 'bootUtc')) { continue }
+            $la = [double](Get-FTProp $a 'eventsLost' 0) + [double](Get-FTProp $a 'realTimeBuffersLost' 0)
+            $lb = [double](Get-FTProp $b 'eventsLost' 0) + [double](Get-FTProp $b 'realTimeBuffersLost' 0)
+            $lostGrowth += [math]::Max(0.0, $lb - $la)
+        }
+        $n.securityEventsLostDuringTest = $lostGrowth
+        if ($lostGrowth -gt 0) { $fail.Add("The Security log's ETW session lost $lostGrowth event(s) or buffer(s) during the test: SpyCut may have missed reads.") }
         if ($mins -gt 0) { $n.events4663PerMin = [math]::Round($e63 / $mins, 2); $n.events4688PerMin = [math]::Round($e88 / $mins, 2) }
         $n.queueOverflows = [int]$over; $n.pumpErrors = [int]$errs
         if ($over -gt 0) { $fail.Add("$([int]$over) event(s) were dropped because a queue was full.") }
@@ -412,7 +433,7 @@ function Format-FTReport {
         $o.Add('')
     }
     $readme = @()
-    foreach ($k in 'hours', 'privateMBFirst', 'privateMBLast', 'privateMBPerHour', 'cpuPercentAvg', 'events4663PerMin', 'events4688PerMin', 'probeReadToDetectMsMedian', 'probeReadToDetectMsP95', 'detectionsOtherThanProbes') {
+    foreach ($k in 'hours', 'privateMBFirst', 'privateMBLast', 'privateMBPerHour', 'cpuPercentAvg', 'eventLogCpuPercentAvg', 'events4663PerMin', 'events4688PerMin', 'probeReadToDetectMsMedian', 'probeReadToDetectMsP95', 'detectionsOtherThanProbes') {
         if ($n.PSObject.Properties[$k] -and $null -ne $n.$k -and [string]$n.$k -ne '') { $readme += "$k=$($n.$k)" }
     }
     $o.Add('For the README (numbers only): ' + ($readme -join ', '))
@@ -579,10 +600,16 @@ function Invoke-FTSample {
                 $s.watcherUpHours = [math]::Round(([datetime]::UtcNow - (ConvertTo-FTUtc $hb.startedUtc)).TotalHours, 2)
                 $fl = Get-FTProp $hb 'securityLogFlush'
                 $s.flushRunning = Get-FTProp $fl 'running'; $s.flushes = Get-FTProp $fl 'flushes'; $s.flushFailures = Get-FTProp $fl 'failures'; $s.flushStopped = Get-FTProp $fl 'stopped'
+                $s.eventsLost = Get-FTProp $fl 'eventsLost'; $s.realTimeBuffersLost = Get-FTProp $fl 'realTimeBuffersLost'
             }
             if ($proc) { try { $s.cpuSec = [math]::Round($proc.TotalProcessorTime.TotalSeconds, 2) } catch { } ; $proc.Dispose() }
         } catch { $prob.Add("heartbeat: $_") }
         try { $t = Get-STTask 'Watcher'; $s.watcherTaskState = if ($t) { [int]$t.State } else { $null } } catch { $prob.Add("task: $_") }
+        # The Event Log service does the work of the 100 ms flush: its CPU is part of SpyCut's cost.
+        try {
+            $svc = Get-CimInstance Win32_Service -Filter "Name='EventLog'"
+            if ($svc -and $svc.ProcessId) { $ep = [Diagnostics.Process]::GetProcessById([int]$svc.ProcessId); $s.eventLogPid = $ep.Id; $s.eventLogCpuSec = [math]::Round($ep.TotalProcessorTime.TotalSeconds, 2); $ep.Dispose() }
+        } catch { $prob.Add("eventlog cpu: $_") }
         try { Enable-STSecurityPrivilege; $a = Get-STAuditStatus; $s.auditFileSystem = [bool]$a.FileSystem; $s.auditProcessCreation = [bool]$a.ProcessCreation; $s.auditCommandLine = [bool]$a.CommandLine } catch { $prob.Add("audit: $_") }
         try {
             $state = Read-STJson (Join-Path $SC 'data\state.json')
@@ -792,7 +819,7 @@ switch ($PSCmdlet.ParameterSetName) {
         }
         if ($hit) {
             $j = Read-STText $hit.FullName | ConvertFrom-Json
-            $ticks = if (Test-Path -LiteralPath $mark) { @(ConvertFrom-FTProbeLog -Text (Read-FTSmallText -Path $mark -MaxBytes 64KB)) } else { @() }
+            $ticks = @(if (Test-Path -LiteralPath $mark) { ConvertFrom-FTProbeLog -Text (Read-FTSmallText -Path $mark -MaxBytes 64KB) })
             $readUtc = if ($ticks.Count) { New-Object DateTime([int64]$ticks[-1], [DateTimeKind]::Utc) } else { $null }
             $ms = if ($readUtc -and $j.response) { [math]::Round(((ConvertTo-FTUtc $j.response.startUtc) - $readUtc).TotalMilliseconds) } else { '?' }
             Write-Host "  PASS: the probe was detected ($ms ms from the read). Report: $($hit.Name)" -ForegroundColor Green

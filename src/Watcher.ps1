@@ -93,7 +93,7 @@ function Sync-LockdownState($Pump, [switch]$Startup) {
         } catch { Write-STLog WARN "could not check lockdown rules: $_" }
     } elseif (-not $active -and $Pump.Responder.LockdownActive) {
         $Pump.Responder.LockdownActive = $false
-        $n = $Pump.Hot.Count; $Pump.Hot.Clear()
+        $n = $Pump.Hot.Count; $Pump.Hot.Clear(); $Pump.ClearKeys()
         Write-Out INFO "lockdown ended (restored); relaunch hotlist cleared ($n entr$(if ($n -eq 1) { 'y' } else { 'ies' }))"
     }
 }
@@ -113,6 +113,17 @@ Enable-STIncidentOutputs -Desktop -EventLog -MessageBox
 $hbPath = Get-STHeartbeatPath
 $hb = Read-STJson $hbPath
 $after = if ($hb -and $hb.PSObject.Properties['lastRecordId']) { [int64]$hb.lastRecordId } else { 0 }
+# A cleared Security log starts again at record 1: a filter "after record N" would then hide every new event
+# until the log reached N again. Replay only if the remembered record can still exist.
+if ($after -gt 0) {
+    try {
+        $newest = [SpyCut.Core.Pump]::NewestRecordId('Security')
+        if ($newest -lt $after) {
+            Write-Out WARN "the Security log was cleared or reset (newest record $newest < remembered $after): no backlog replay"
+            $after = 0
+        }
+    } catch { Write-STLog WARN "could not read the newest Security record: $_"; $after = 0 }
+}
 $query = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs $(if ($after -gt 0) { 600000 } else { 0 })
 try { $pump.Start($query, ($after -gt 0)) }
 catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exit 5 }
@@ -162,6 +173,19 @@ try {
         if ($now -ge $nextCfgCheck) {
             $nextCfgCheck = $now.AddSeconds(10)
             try { Sync-LockdownState $pump } catch { Write-STLog ERROR "state check failed: $_" }
+            # Security log cleared while running? The subscription may filter "after record N": resubscribe for
+            # live events, and report it (clearing the Security log is a classic way to hide tracks).
+            try {
+                $seen = [int64]$pump.LastRecordId
+                if ($seen -gt 0) {
+                    $newest = [SpyCut.Core.Pump]::NewestRecordId('Security')
+                    if ($newest -ge 0 -and $newest -lt $seen) {
+                        $pump.Resubscribe((New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg)))
+                        Write-Out WARN "the Security log was cleared (newest record $newest < $seen seen): subscription renewed"
+                        Write-STSystemAlert 'The Windows Security log was cleared.' @('If you did not clear it yourself, something on this PC may be hiding its tracks.', 'SpyCut renewed its event subscription and keeps watching.') | Out-Null
+                    }
+                }
+            } catch { Write-STLog WARN "Security log check failed: $_" }
             $st = (New-Object IO.FileInfo $paths.Config).LastWriteTimeUtc
             if ($st -ne $cfgStamp) {
                 try {
@@ -176,6 +200,7 @@ try {
                     $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
                     $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($pump.Filter.Patterns))
                     Write-Out INFO "config changed: mode $mode; filter reloaded ($($pump.Filter.TargetCount) targets, $($pump.Filter.PrincipalCount) principals)"
+                    $nextBeat = [datetime]::MinValue          # heartbeat right away: emergency-restore waits for the new mode
                 } catch { Write-STLog ERROR "config reload failed (keeping the old filter): $_" }
             }
         }

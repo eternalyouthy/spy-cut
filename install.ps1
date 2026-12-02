@@ -258,13 +258,14 @@ Write-STLog INFO ("install: SACLs armed={0} already={1} failed={2}; firewall rul
 # ---------------------------------------------------------------- tasks
 Write-Step 'Registering scheduled tasks (Watcher, Watchdog, Rediscover) and starting the watcher'
 Register-STTasks -AppDir $paths.App
+$startRequested = [datetime]::UtcNow.AddSeconds(-2)       # only a watcher started from here on counts (not one from before a reinstall)
 Start-STTask 'Watcher'
 $hbPath = Get-STHeartbeatPath
 $ok = $false
 for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Milliseconds 500
     $hb = Read-STJson $hbPath
-    if ($hb -and ([datetime]::UtcNow - [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind')).TotalSeconds -lt 120 -and $hb.pid) { $ok = $true; break }
+    if ($hb -and $hb.pid -and [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind').ToUniversalTime() -ge $startRequested) { $ok = $true; break }
 }
 
 Write-Host (Format-STDiscoverySummary $cfg.discovery)

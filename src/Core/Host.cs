@@ -571,6 +571,7 @@ namespace SpyCut.Core
         public LockdownResult Apply()
         {
             var r = new LockdownResult { Method = "firewall" };
+            if (RuleNames == null || RuleNames.Length == 0) { r.Error = "no pre-created block rules (install could not create them)"; return r; }
             var sw = System.Diagnostics.Stopwatch.StartNew();
             object pol = null, rules = null;
             try
