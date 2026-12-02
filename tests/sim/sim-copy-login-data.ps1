@@ -7,7 +7,7 @@
     Run it as your normal user (not elevated) while SpyCut is installed. Nothing leaves the
     machine: the copies go to a fresh folder under %TEMP% and are deleted at the end (unless
     -Keep). The script prints the time of the read so you can compare it with the report.
-    Expected in Test mode: a report in 'SpyCut reports' on your Desktop naming powershell.exe, and a message box.
+    Expected in Test mode: a report (open the 'SpyCut reports' shortcut on your Desktop) naming powershell.exe, and a message box.
     Expected in ARMED mode: this PowerShell window is killed within a second and the network is
     LOCKED DOWN (restore it with emergency-restore.cmd). powershell.exe is signed, so it is never
     quarantined. Run it from a separate PowerShell window you do not mind losing.

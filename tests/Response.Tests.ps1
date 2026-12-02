@@ -543,17 +543,29 @@ Describe 'Incident pipeline (Test mode, no Desktop / event log)' {
                                   desktopCopies = @([pscustomobject]@{ ok = $true; path = 'X:\Users\alice\Desktop\SpyCut reports\SpyCut_ALERT_1.txt' })
                                   process = [pscustomobject]@{ image = 'X:\t\a.exe' }; response = $null }
         $m = Get-STAlertText -Incident $inc
-        $m.Text | Should Match ([regex]::Escape("folder '$(Get-STReportFolderName)' on your Desktop"))
+        $m.Text | Should Match ([regex]::Escape("'$(Get-STReportFolderName)' (the shortcut on your Desktop)"))
         $m.Text | Should Match 'SpyCut_ALERT_1\.txt'
         Get-STReportFolderName | Should Be 'SpyCut reports'
     }
-    It 'creates the report folder when writing a Desktop copy (as the user)' {
-        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $f = Join-Path $TestDrive 'Desktop\SpyCut reports\r.txt'
-        [SpyCut.Core.Sessions]::WriteFileAsUser(-1, $me, $f, [byte[]](65, 66), $false) | Should BeNullOrEmpty
-        [IO.File]::ReadAllText($f) | Should Be 'AB'
-        [SpyCut.Core.Sessions]::WriteFileAsUser(-1, $me, $f, [byte[]](67), $true) | Should BeNullOrEmpty
-        [IO.File]::ReadAllText($f) | Should Be 'C'
+    It 'keeps each user''s report folder in the install folder, read-only for that user' {
+        $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        $dir = Initialize-STUserReportDir -Sid $sid
+        try {
+            $dir | Should Be (Join-Path (Get-STPaths).Root "user-reports\$sid")
+            $acl = [IO.Directory]::GetAccessControl($dir, [Security.AccessControl.AccessControlSections]::Access)
+            $acl.AreAccessRulesProtected | Should Be $true
+            $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+            (@($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ',') | Should Be ((@('S-1-5-18', 'S-1-5-32-544', $sid) | Sort-Object) -join ',')
+            foreach ($r in @($rules | Where-Object { $_.IdentityReference.Value -eq $sid })) {
+                ($r.FileSystemRights -band ([Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::Delete)) | Should Be 0
+            }
+            { Initialize-STUserReportDir -Sid 'S-1-5-18' } | Should Throw
+            { Initialize-STUserReportDir -Sid '..\x' } | Should Throw
+        } finally {
+            # give it back to the test user (its owner) so TestDrive can be removed
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            & icacls.exe $dir /grant "*${me}:(OI)(CI)F" | Out-Null
+        }
     }
     Set-STInstallRootOverride $null
 }

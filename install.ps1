@@ -234,6 +234,18 @@ try {
     Write-STLog WARN "restore shortcut not created: $_"
 }
 
+Write-Step "Report folders ($($paths.UserReports)\<user>) and a '$(Get-STReportsShortcutName)' shortcut on every user's Desktop"
+$reportLinks = @()
+try {
+    $reportLinks = @(Install-STReportShortcuts)
+    foreach ($s in $reportLinks) {
+        if ($s.ok) { Write-Host "  $($s.user): created" } else { Write-Warn "$($s.user): no reports shortcut ($($s.error))" }
+    }
+} catch {
+    Write-Warn "could not create the report folders ($($_.Exception.Message)). Reports stay in $($paths.Reports) (administrators only)."
+    Write-STLog WARN "report folders not created: $_"
+}
+
 # ---------------------------------------------------------------- arming
 $armResult = Invoke-STLocked {
     Save-STJson -InputObject $cfg -Path $paths.Config
@@ -272,6 +284,7 @@ $armResult = Invoke-STLocked {
     $state.armed = $r.Armed
     $state | Add-Member -NotePropertyName installedUtc -NotePropertyValue $cfg.installedUtc -Force
     $state | Add-Member -NotePropertyName restoreShortcuts -NotePropertyValue @($shortcuts | Where-Object { $_.ok } | ForEach-Object { [pscustomobject]@{ userSid = $_.userSid; path = $_.path } }) -Force
+    $state | Add-Member -NotePropertyName reportShortcuts -NotePropertyValue @($reportLinks | Where-Object { $_.ok } | ForEach-Object { [pscustomobject]@{ userSid = $_.userSid; path = $_.path } }) -Force
     Save-STJson -InputObject $state -Path $paths.State
     $r.Stats
 }
@@ -305,7 +318,7 @@ if ($ok) {
 if ($Mode -eq 'Armed') {
     Write-Host "Mode: Armed. A detection KILLS the process, BLOCKS the network$(if ($resp.quarantine) { ' and QUARANTINES the unsigned file' })." -ForegroundColor Green
 } else {
-    Write-Host "Mode: Test. Detections are reported (report in 'SpyCut reports' on the Desktop + message box), nothing is killed or blocked. Arm with: install.ps1 -Mode Armed" -ForegroundColor Green
+    Write-Host "Mode: Test. Detections are reported (report behind the 'SpyCut reports' Desktop shortcut + message box), nothing is killed or blocked. Arm with: install.ps1 -Mode Armed" -ForegroundColor Green
 }
 Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
 Write-Host ''

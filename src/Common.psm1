@@ -54,6 +54,7 @@ function Get-STPaths {
         Data       = Join-Path $root 'data'
         Logs       = Join-Path $root 'logs'
         Reports    = Join-Path $root 'reports'
+        UserReports = Join-Path $root 'user-reports'            # <SID>\: that user's copies, read-only for them
         Quarantine = Join-Path $root 'quarantine'
         Config     = Join-Path $root 'data\config.json'
         State      = Join-Path $root 'data\state.json'
@@ -88,7 +89,7 @@ function Assert-STRuntimePath {
         throw "Refusing to write runtime data under the code folder: $Path"
     }
     $ok = $false
-    foreach ($allowed in @($paths.Data, $paths.Logs, $paths.Reports, $paths.Quarantine)) {
+    foreach ($allowed in @($paths.Data, $paths.Logs, $paths.Reports, $paths.UserReports, $paths.Quarantine)) {
         if (Test-STPathUnder $Path $allowed) { $ok = $true; break }
     }
     if (-not $ok) { throw "Refusing to write runtime data outside the install data folders: $Path" }
@@ -515,6 +516,38 @@ function Set-STPublicReadAcl {
         if (@($script:Sid.System, $script:Sid.Administrators, 'S-1-5-32-545') -notcontains $ace.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($ace); $dirty = $true }
     }
     if ($dirty) { [IO.File]::SetAccessControl($Path, $acl) }
+}
+
+function Get-STUserReportDir {
+    <# %ProgramData%\SpyCut\user-reports\<SID>: one user's report copies. Only real user SIDs. #>
+    param([Parameter(Mandatory)][string]$Sid)
+    if ($Sid -notmatch '^S-1-(5-21|12-1)(-\d+)+$') { throw "not a user account SID: $Sid" }
+    return (Join-Path (Get-STPaths).UserReports $Sid)
+}
+
+function Initialize-STUserReportDir {
+    <#
+        Creates (or resets) one user's report folder inside the protected install folder: SYSTEM and
+        Administrators full control, that user read only, inheritance removed. The user opens it through
+        the "SpyCut reports" Desktop shortcut (by its full path: the folders above stay closed). Only
+        SpyCut writes there, as SYSTEM, so no user-made link or junction can redirect those writes.
+    #>
+    param([Parameter(Mandatory)][string]$Sid)
+    $paths = Get-STPaths
+    $dir = Get-STUserReportDir $Sid
+    Assert-STRuntimePath (Join-Path $dir 'x')
+    foreach ($d in $paths.UserReports, $dir) {
+        if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
+        if (Test-STReparseChain $d) { throw "refusing a junction or symbolic link: $d" }
+    }
+    $s = New-Object Security.AccessControl.DirectorySecurity
+    $s.SetAccessRuleProtection($true, $false)
+    foreach ($r in @(@($script:Sid.System, 'FullControl'), @($script:Sid.Administrators, 'FullControl'), @($Sid, 'ReadAndExecute'))) {
+        $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $r[0]),
+            [Security.AccessControl.FileSystemRights]$r[1], [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit', [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+    }
+    [IO.Directory]::SetAccessControl($dir, $s)
+    return $dir
 }
 
 function Test-STProtectedAcl {

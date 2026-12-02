@@ -225,9 +225,6 @@ namespace SpyCut.Core
         {
             try
             {
-                // The folder (e.g. "SpyCut reports" on the Desktop) is created here too, still with the user's rights.
-                var dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 using (var fs = new FileStream(path, overwrite ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                     fs.Write(content, 0, content.Length);
                 return null;

@@ -70,6 +70,13 @@ try {
     if ($out.Count) { $out | ForEach-Object { Write-Host "  $_"; if ($_ -like 'could not*') { $problems.Add("shortcut: $_") } } } else { Write-Host '  none found' }
 } catch { $problems.Add("shortcut: $_") }
 
+Step "Removing the '$(Get-STReportsShortcutName)' shortcut from the Desktops"
+try {
+    $recs = if ($state -and $state.PSObject.Properties['reportShortcuts']) { @($state.reportShortcuts) } else { @() }
+    $out = @(Remove-STReportShortcuts -Records $recs)
+    if ($out.Count) { $out | ForEach-Object { Write-Host "  $_"; if ($_ -like 'could not*') { $problems.Add("reports shortcut: $_") } } } else { Write-Host '  none found' }
+} catch { $problems.Add("reports shortcut: $_") }
+
 if ($state -and $state.PSObject.Properties['quarantine'] -and @($state.quarantine).Count) {
     Write-Host "  note: $(@($state.quarantine).Count) quarantined file(s) are deleted with the install folder (use -KeepReports to keep only the reports)." -ForegroundColor Yellow
 }
@@ -106,7 +113,7 @@ if (Test-Path -LiteralPath $paths.Root) {
     for ($try = 0; $try -lt 5; $try++) {
         try {
             foreach ($child in Get-ChildItem -LiteralPath $paths.Root -Force) {
-                if ($KeepReports -and $child.Name -eq 'reports') { continue }
+                if ($KeepReports -and $child.Name -in 'reports', 'user-reports') { continue }
                 # Directory.Delete does not follow junctions inside the tree (it removes the link itself).
                 if ($child.PSIsContainer) { [IO.Directory]::Delete($child.FullName, $true) } else { [IO.File]::Delete($child.FullName) }
             }

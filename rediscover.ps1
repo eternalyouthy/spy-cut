@@ -82,3 +82,23 @@ try {
         }
     }
 } catch { Write-STLog WARN "restore shortcut sync failed: $_" }
+
+# Report folder + "SpyCut reports" shortcut for logged-on users who do not have it yet (new profile).
+try {
+    if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq (Get-STSid System)) {
+        foreach ($m in 'Response', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+        $made = @(Sync-STReportShortcutsForSessions -Sessions @(Get-STSessionDesktops))
+        foreach ($s in $made) { if ($s.ok) { Write-STLog INFO "reports shortcut created for $($s.user)" } else { Write-STLog WARN "reports shortcut for $($s.user) not created: $($s.error)" } }
+        $ok = @($made | Where-Object { $_.ok })
+        if ($ok.Count) {
+            Invoke-STLocked {
+                $st = Read-STJson $paths.State
+                if ($st) {
+                    $old = if ($st.PSObject.Properties['reportShortcuts']) { @($st.reportShortcuts) } else { @() }
+                    $st | Add-Member -NotePropertyName reportShortcuts -NotePropertyValue @($old + @($ok | ForEach-Object { [pscustomobject]@{ userSid = $_.userSid; path = $_.path } })) -Force
+                    Save-STJson -InputObject $st -Path $paths.State
+                }
+            }
+        }
+    }
+} catch { Write-STLog WARN "reports shortcut sync failed: $_" }

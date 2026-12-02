@@ -24,7 +24,7 @@ $script:DesktopEnabled = $false
 $script:EventLogEnabled = $false
 $script:MessageBoxEnabled = $false    # real WTSSendMessage boxes: only the watcher turns this on, never tests
 $script:DesktopCache = @{}
-$script:ReportFolderName = 'SpyCut reports'     # on each user's Desktop; the Desktop itself keeps only the Restore shortcut
+$script:ReportFolderName = 'SpyCut reports'     # name of the Desktop shortcut to the user's report folder (user-reports\<SID>)
 $script:EventSource = 'SpyCut'
 $script:RestoreShortcut = $null      # name of the Restore shortcut (from the pipeline options), for the report text
 # Low severity (a signed known app reading another app's data) is grouped per (image, app), not per process:
@@ -623,29 +623,32 @@ function Get-STSessionDesktops {
 
 function Publish-STIncidentToDesktops {
     <#
-        Copies the report into the "SpyCut reports" folder on the Desktop of every logged-on user
-        (the Desktop itself only holds the Restore shortcut), written with THAT USER's rights
-        (WTSQueryUserToken + impersonation): a redirected or junctioned Desktop or folder can never
-        turn this into a privileged write. One copy per user, rewritten as the incident grows.
+        Copies the report into the report folder of every logged-on user, inside the install folder
+        (%ProgramData%\SpyCut\user-reports\<SID>: written by SYSTEM, readable only by that user). The
+        "SpyCut reports" shortcut on the user's Desktop opens it; nothing is written to the Desktop
+        itself. One copy per user, rewritten as the incident grows. (The record keeps its old name,
+        desktopCopies.)
     #>
     param([Parameter(Mandatory)]$Incident, [string]$Text, [string]$Json)
     $leaf = Split-Path -Leaf $Incident.reportBase
-    $folder = Get-STReportFolderName
     $copies = @($Incident.desktopCopies)
-    $bytesTxt = (New-Object Text.UTF8Encoding($true)).GetPreamble() + [Text.Encoding]::UTF8.GetBytes($Text)
-    $bytesJson = [Text.Encoding]::UTF8.GetBytes($Json)
     $doneSids = @{}
-    foreach ($d in Get-STSessionDesktops) {
-        if (-not $d.Desktop -or $doneSids.ContainsKey($d.UserSid)) { continue }
-        $doneSids[$d.UserSid] = 1
-        $prev = $copies | Where-Object { $_.userSid -eq $d.UserSid } | Select-Object -First 1
-        $dir = Join-Path $d.Desktop $folder
-        $txt = Join-Path $dir "$leaf.txt"; $json = Join-Path $dir "$leaf.json"
-        $e1 = [SpyCut.Core.Sessions]::WriteFileAsUser($d.SessionId, $d.UserSid, $txt, [byte[]]$bytesTxt, [bool]$prev)
-        $e2 = [SpyCut.Core.Sessions]::WriteFileAsUser($d.SessionId, $d.UserSid, $json, [byte[]]$bytesJson, [bool]$prev)
+    foreach ($s in [SpyCut.Core.Sessions]::List()) {
+        $sid = [string]$s.UserSid
+        if (-not $sid -or $sid -notmatch '^S-1-(5-21|12-1)(-\d+)+$' -or $doneSids.ContainsKey($sid)) { continue }
+        $doneSids[$sid] = 1
+        $prev = $copies | Where-Object { $_.userSid -eq $sid } | Select-Object -First 1
+        $txt = $null; $err = $null
+        try {
+            $dir = Get-STUserReportDir $sid
+            if (-not [IO.Directory]::Exists($dir)) { $dir = Initialize-STUserReportDir -Sid $sid }      # a profile created after install
+            $txt = Join-Path $dir "$leaf.txt"
+            Write-STAtomicText -Path (Join-Path $dir "$leaf.json") -Text $Json -Encoding (New-Object Text.UTF8Encoding($false))
+            Write-STAtomicText -Path $txt -Text $Text -Encoding (New-Object Text.UTF8Encoding($true))
+        } catch { $err = $_.Exception.Message }
         if (-not $prev) {
-            $copies += [pscustomobject]@{ userSid = $d.UserSid; user = $d.User; path = $txt; ok = (-not $e1); error = $(if ($e1) { $e1 } elseif ($e2) { "json: $e2" } else { $null }) }
-            if ($e1) { Write-STLog WARN "desktop report for $($d.User) not written: $e1" }
+            $copies += [pscustomobject]@{ userSid = $sid; user = $s.User; path = $txt; ok = (-not $err); error = $err }
+            if ($err) { Write-STLog WARN "report copy for $($s.User) not written: $err" }
         }
     }
     $Incident.desktopCopies = $copies
@@ -663,7 +666,7 @@ function Get-STAlertText {
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
     $p = $Incident.process; $r = $Incident.response
     $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
-    $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in the folder '$(Get-STReportFolderName)' on your Desktop:`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
+    $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in '$(Get-STReportFolderName)' (the shortcut on your Desktop):`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
     if ($Incident.severity -eq 'low') {
         return @{ Title = 'SpyCut: one app read another app''s saved data'
                   Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }

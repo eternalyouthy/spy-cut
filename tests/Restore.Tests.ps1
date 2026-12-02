@@ -71,6 +71,29 @@ Describe 'Shortcut install never replaces a file of the user''s own' {
         Test-STOurShortcut $mine | Should Be $true
         (@(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg))[0].ok | Should Be $true    # its own link is replaced
     }
+    It 'creates the report folder and a "SpyCut reports" shortcut to it, and removes only its own' {
+        $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        $lnk = Join-Path $desk 'SpyCut reports.lnk'
+        $dir = Get-STUserReportDir $sid
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        try {
+        $r = @(Install-STReportShortcuts -Targets @([pscustomobject]@{ userSid = $sid; user = 'TESTPC\alice'; path = $lnk; skip = $null }))
+        $r[0].ok | Should Be $true
+        [IO.Directory]::Exists($dir) | Should Be $true
+        Test-STOurReportsShortcut $lnk | Should Be $true
+        Test-STOurShortcut $lnk | Should Be $false                                              # not mistaken for the Restore shortcut
+        $sh = New-Object -ComObject WScript.Shell
+        $sh.CreateShortcut($lnk).TargetPath | Should Be $dir
+        # a different file of that name stays
+        $other = Join-Path $desk 'x\SpyCut reports.lnk'; New-Item -ItemType Directory -Force (Split-Path $other) | Out-Null
+        $l = $sh.CreateShortcut($other); $l.TargetPath = "$env:SystemRoot\notepad.exe"; $l.Save()
+        $r = @(Install-STReportShortcuts -Targets @([pscustomobject]@{ userSid = $sid; user = 'TESTPC\alice'; path = $other; skip = $null }))
+        $r[0].ok | Should Be $false
+        @(Remove-STReportShortcuts -Records @([pscustomobject]@{ path = $lnk }, [pscustomobject]@{ path = $other })).Count | Should Be 1
+        Test-Path -LiteralPath $lnk | Should Be $false
+        Test-Path -LiteralPath $other | Should Be $true
+        } finally { if ([IO.Directory]::Exists($dir)) { & icacls.exe $dir /grant "*${me}:(OI)(CI)F" | Out-Null } }      # TestDrive cleanup
+    }
     Set-STInstallRootOverride $null
 }
 

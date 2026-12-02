@@ -704,3 +704,23 @@ The audit entry travels with a moved file, so Chrome's own later reads were audi
 every target and reported as a cross-app read. The filter now treats a file below the direct
 children of an app's own armed folder as that app's data, for that app only; every other
 process is judged as before (non-owner: alert; another signed app: cross-app).
+
+## D41 — Report copies live in the install folder; the Desktop gets a shortcut
+
+Replaces the location from D39. A folder on the Desktop appeared only with the first alert,
+so after install there was nothing to show where reports would go, and the folder was the
+user's to rename, move or replace.
+
+* Install creates, for every user profile, `%ProgramData%\SpyCut\user-reports\<SID>`:
+  SYSTEM and Administrators full control, that user read only, inheritance removed. The
+  watcher creates it for a profile that appears later; rediscover adds the shortcut for it.
+* The Desktop gets a plain (not elevated) shortcut `SpyCut reports` that opens that folder.
+  The folders above it stay closed: the user opens it by its full path (traversal is not
+  checked for anyone by default; tested with a non-admin account and the Explorer shell).
+  Like the Restore shortcut, a different file of that name is never replaced, and uninstall
+  removes only shortcuts that open a SpyCut report folder.
+* The watcher writes the copies as SYSTEM, directly into a folder only it and administrators
+  can change, so no link or junction a user (or a stealer running as the user) creates can
+  redirect the write. The impersonated Desktop write is no longer needed for reports.
+* The message box names the shortcut and the file. Users cannot delete reports there;
+  `uninstall.ps1` removes them (`-KeepReports` keeps them).

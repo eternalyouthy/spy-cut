@@ -184,7 +184,7 @@ Record it in a clean VM, 15 seconds:
 1. the simulator runs;
 2. its window dies;
 3. the alert box appears;
-4. the report is in the `SpyCut reports` folder on the Desktop;
+4. the `SpyCut reports` shortcut on the Desktop opens a folder with the report;
 5. the shortcut opens the Restore window;
 6. the network is back.
 

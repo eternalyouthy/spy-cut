@@ -208,6 +208,100 @@ function Test-STOurShortcut {
     } catch { return $false }
 }
 
+# ------------------------------------------------------------------ "SpyCut reports" shortcut
+$script:ReportsShortcutName = 'SpyCut reports'
+
+function Get-STReportsShortcutName { return $script:ReportsShortcutName }
+
+function New-STFolderLinkBytes {
+    <# A plain (not elevated) .lnk that opens $Folder in Explorer; built in the data folder, returns its bytes. #>
+    param([Parameter(Mandatory)][string]$Folder)
+    $tmp = Join-Path (Get-STPaths).Data ("reports-{0}.lnk" -f [guid]::NewGuid().ToString('N'))
+    Assert-STRuntimePath $tmp
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $l = $shell.CreateShortcut($tmp)
+        $l.TargetPath = $Folder
+        $l.Description = 'SpyCut alert reports'
+        $l.Save()
+        $bytes = [IO.File]::ReadAllBytes($tmp)
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+    return , $bytes
+}
+
+function Test-STOurReportsShortcut {
+    <# True if $Path is a .lnk (plain file) that opens a SpyCut user report folder. #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not [IO.File]::Exists($Path) -or [IO.Path]::GetExtension($Path) -ne '.lnk') { return $false }
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        try { $l = $shell.CreateShortcut($Path); return ([string]$l.TargetPath -match '(?i)\\SpyCut\\user-reports\\S-1-[\d-]+\\?$') }
+        finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    } catch { return $false }
+}
+
+function Install-STReportShortcuts {
+    <#
+        Install: creates every user's report folder (Initialize-STUserReportDir) and a "SpyCut reports"
+        shortcut to it on that user's Desktop. A different file of that name is never replaced.
+        Returns records for state.json ([{userSid, user, path, ok, error}]).
+    #>
+    param([object[]]$Targets)      # tests only (default: every user profile)
+    $name = $script:ReportsShortcutName
+    if (-not $PSBoundParameters.ContainsKey('Targets')) { $Targets = @(Get-STShortcutTargets -Name $name) }
+    $out = @()
+    foreach ($t in $Targets) {
+        $err = $null
+        if (-not $t.path) { $err = $t.skip }
+        elseif ([IO.File]::Exists($t.path) -and -not (Test-STOurReportsShortcut $t.path)) { $err = "a different file named $(Split-Path -Leaf $t.path) is already there" }
+        else {
+            try { $dir = Initialize-STUserReportDir -Sid $t.userSid; $err = Write-STShortcutFile -Path $t.path -Bytes (New-STFolderLinkBytes -Folder $dir) }
+            catch { $err = $_.Exception.Message }
+        }
+        $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $(if ($err) { $null } else { $t.path }); ok = (-not $err); error = $err }
+    }
+    return $out
+}
+
+function Sync-STReportShortcutsForSessions {
+    <# Rediscover (SYSTEM, at logon): the report folder and a missing shortcut for each logged-on user (written AS the user). #>
+    param([object[]]$Sessions = @())
+    $name = $script:ReportsShortcutName
+    $out = @(); $done = @{}
+    foreach ($s in @($Sessions)) {
+        if (-not $s -or -not $s.Desktop -or -not $s.UserSid -or $done.ContainsKey($s.UserSid)) { continue }
+        $done[$s.UserSid] = 1
+        if ([string]$s.UserSid -notmatch '^S-1-(5-21|12-1)(-\d+)+$') { continue }
+        $p = Join-Path $s.Desktop "$name.lnk"
+        $err = $null
+        try {
+            $dir = Get-STUserReportDir $s.UserSid
+            if (-not [IO.Directory]::Exists($dir)) { $dir = Initialize-STUserReportDir -Sid $s.UserSid }
+            if ([IO.File]::Exists($p)) { continue }
+            $err = [SpyCut.Core.Sessions]::WriteFileAsUser([int]$s.SessionId, [string]$s.UserSid, $p, [byte[]](New-STFolderLinkBytes -Folder $dir), $false)
+        } catch { $err = $_.Exception.Message }
+        $out += [pscustomobject]@{ userSid = $s.UserSid; user = $s.User; path = $p; ok = (-not $err); error = $err }
+    }
+    return $out
+}
+
+function Remove-STReportShortcuts {
+    <# Removes recorded "SpyCut reports" shortcuts plus any of that name on a user Desktop - only if it opens a SpyCut report folder. #>
+    param([object[]]$Records = @())
+    $paths = @($Records | Where-Object { $_ -and (Get-Prop $_ 'path') } | ForEach-Object { [string]$_.path })
+    $paths += @(Get-STShortcutTargets -Name $script:ReportsShortcutName | Where-Object { $_.path } | ForEach-Object { $_.path })
+    $out = @()
+    foreach ($p in ($paths | Select-Object -Unique)) {
+        if (-not (Test-STOurReportsShortcut $p)) { continue }
+        try { [IO.File]::Delete($p); $out += "removed $p" } catch { $out += "could not remove ${p}: $($_.Exception.Message)" }
+    }
+    return $out
+}
+
 function Remove-STRestoreShortcuts {
     <# Removes recorded shortcuts plus any "<Name>.lnk" on a user Desktop - only if it points at Restore.ps1. #>
     param([object[]]$Records = @(), [string]$Name)
@@ -679,7 +773,8 @@ function Add-STFalsePositiveWhitelist {
 }
 
 Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Set-STLinkRunAsFlag,
-    Test-STLinkRunAsFlag, Get-STDefaultShortcutName, New-STRestoreLinkBytes, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
+    Test-STLinkRunAsFlag, Get-STDefaultShortcutName, New-STRestoreLinkBytes,
+    Get-STReportsShortcutName, New-STFolderLinkBytes, Test-STOurReportsShortcut, Install-STReportShortcuts, Sync-STReportShortcutsForSessions, Remove-STReportShortcuts, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
     Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
     New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
     New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair, Get-STInheritedSddl,
