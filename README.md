@@ -12,10 +12,14 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 > Detection, response and restore work: discovery, audit SACLs, the event watcher, the
 > watchdog and, in `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop
 > report and the alert message box, plus the [Restore window](#after-an-alert-the-restore-window)
-> behind a randomly named Desktop shortcut. The default is still **Test mode** (report only).
-> CI runs the full Armed-mode cycle (install, kill, lockdown, report, quarantine, restore,
-> uninstall) elevated on a fresh runner on every push. Manual tests on a desktop VM with
-> real apps are still open (milestone 5). See [Roadmap](#roadmap).
+> behind a randomly named Desktop shortcut. The default is still **Test mode**: every
+> detection gets a report on the Desktop and a message box, but nothing is killed or blocked.
+> CI runs an Armed-mode cycle (install, kill, lockdown, report, quarantine, restore,
+> uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
+> are swapped for rules that block only a test network, and the parts that need a desktop
+> (message box, Desktop reports, UAC, the Restore window, Remote Desktop, the adapter
+> fallback) do not run. Manual tests on a desktop VM and a 48 h field test on a real PC are
+> still open (milestone 5). See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
@@ -31,8 +35,9 @@ not replace it.
 
 **Honest limits**
 
-* Windows logs a file read (*event 4663*) *after* the read. A native stealer can read
-  Chrome's `Local State` and `Login Data` in 50–200 ms. The realistic win is stopping the
+* Windows logs a file read (*event 4663*) when the file is opened, and SpyCut sees it only
+  after that; the read itself is never prevented. A native stealer can read Chrome's
+  `Local State` and `Login Data` in 50–200 ms. The realistic win is stopping the
   upload and the rest of the collection (Telegram, wallets, cookies), not the first read.
   SpyCut does **not** promise that nothing gets exfiltrated.
 * Out of scope:
@@ -84,8 +89,9 @@ only):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 ```
 
-Install from an elevated prompt, covering all user profiles. It runs in **Test mode**
-(report only) by default:
+Install from an elevated prompt, covering all user profiles. It runs in **Test mode** by
+default: detections are reported (Desktop report and a message box), nothing is killed or
+blocked:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -249,7 +255,8 @@ are always cut off. If the adapter fallback is used, no exemption works at all.
    Windows hands Security events to subscribers in batches, up to about a second late. The
    watcher asks Windows to hand them over every 100 ms (an ETW flush; no setting is changed,
    `response.securityLogFlushMs` in `config.json`, 0 turns it off). That cuts the time from
-   the read to the kill from about 0.9 s to well under 0.2 s.
+   the read to the kill from about 0.9 s to a median under 0.1 s on an idle CI runner (p95
+   up to about 0.25 s, see [Measurements](#measurements)); a busy desktop will be slower.
 2. The watcher subscribes to those events through a small C# shim. It filters every event
    inside the callback in microseconds:
    * the owning app (path **and** a valid signature from the expected publisher, checked
@@ -295,8 +302,8 @@ not measured yet.
 
 | What | Result | How |
 |---|---|---|
-| Read → process killed (median / p95) | 36–91 ms / 111–193 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
-| Read → block rules on (median / p95) | 84–120 ms / 154–246 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Read → process killed (median / p95) | 36–91 ms / 111–238 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
+| Read → block rules on (median / p95) | 84–121 ms / 154–296 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
 | Event written → event reaches the watcher (median) | 26–69 ms with the flush; 891–893 ms without ¹ | `tests/e2e/Invoke-E2E.ps1` (stage breakdown) |
 | Freeze → kill, tree of 5 processes | ~12 ms | Pester (`Response.Tests.ps1`) |
 | Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
@@ -309,8 +316,10 @@ not measured yet.
 | Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §9](docs/TESTING.md) |
 | Smart App Control | – | [TESTING.md §9](docs/TESTING.md) |
 
-¹ Range over five CI runs of 10 trials each on GitHub-hosted Windows runners (build 26100),
-measured from the moment the test program finished reading `Login Data`. Every CI run
+¹ Range over six CI runs of 10 trials each on idle GitHub-hosted Windows Server runners
+(build 26100), measured from the moment the test program finished reading 4 KB of
+`Login Data` (the audit event fires when the file is opened, a fraction of a millisecond
+earlier). Numbers on a busy desktop will be higher: the field test measures them there. Every CI run
 prints its own numbers as notices on the run page. Without the Security-log flush
 ([D31](docs/DECISIONS.md)) the same test gave 900–941 ms / 971–1101 ms to the kill. Almost
 all of the time left is Windows delivering the event; freezing and killing take a few
@@ -323,8 +332,8 @@ milliseconds, switching the block rules on a few dozen.
 | 0 | Repo skeleton, privacy leak guard, CI | done |
 | 1 | Discovery, signature cache, `config.json`, install summary | done |
 | 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
-| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | **done** (not yet run elevated end-to-end on a clean VM) |
-| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (not yet run elevated end-to-end on a clean VM) |
+| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | **done** (CI end-to-end; desktop-only parts not yet tested on a VM) |
+| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
 | 5 | Full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 

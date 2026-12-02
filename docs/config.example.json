@@ -2,7 +2,7 @@
   "_comment": "Illustrative shape of %ProgramData%\\SpyCut\\data\\config.json (fabricated placeholder values). The real file is generated on the target machine and never belongs in the repository.",
   "schemaVersion": 1,
   "product": "SpyCut",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "mode": "Test",
   "updatedUtc": "2026-01-01T12:00:00.0000000Z",
   "installedUtc": "2026-01-01T12:00:00.0000000Z",
@@ -11,6 +11,15 @@
     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "loadMode": "dll",
     "note": null
+  },
+  "response": {
+    "killAncestors": true,
+    "maxAncestorKill": 1,
+    "quarantine": true,
+    "keepRdpFromLan": false,
+    "firewallRules": [ "SpyCut block outbound", "SpyCut block inbound" ],
+    "restoreShortcut": "Amber Willow 42",
+    "securityLogFlushMs": 100
   },
   "whitelist": { "acceptedReaders": [ "veeam" ], "user": [] },
   "unknownAntivirus": [],

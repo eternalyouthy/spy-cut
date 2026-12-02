@@ -170,8 +170,10 @@ line goes into the README.
 * Defender: record any detection or block during install, the E2E test, the simulators and
   the Restore window. Check Protection history.
 * Smart App Control (Windows 11, clean install with SAC **on**). It may block the locally
-  compiled `SpyCut.Core.dll`. If it does, install falls back to compiling in memory at start
-  (`core.loadMode = inmemory` in `config.json`, `status.ps1` shows it). Record which case
+  compiled `SpyCut.Core.dll`. If it does, install falls back to compiling at start
+  (`core.loadMode = inmemory` in `config.json`, `status.ps1` shows it). That fallback
+  probably fails too: Windows PowerShell 5.1 compiles through `csc.exe` into a temporary,
+  unsigned DLL in `%TEMP%`. Record which case
   happened, and whether the in-memory fallback is allowed.
 
 ## 10. Demo GIF

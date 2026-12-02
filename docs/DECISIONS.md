@@ -125,12 +125,16 @@ the search added about 5 s.
 records the DLL's SHA-256 in `config.json`. Loading checks the hash and refuses a mismatch
 (tested). If the DLL cannot be loaded, the installer falls back to in-memory compilation
 and records the reason. This is a guess at what Smart App Control would do. **Not tested
-yet with Smart App Control on: open item for milestone 5.**
+yet with Smart App Control on: open item for milestone 5.** Probably not a way around it:
+in Windows PowerShell 5.1 `Add-Type` without `-OutputAssembly` still runs `csc.exe` and
+loads a temporary, unsigned DLL from `%TEMP%`, which Smart App Control is likely to block
+just the same. Only the test on a clean install with SAC on will tell.
 
 ## D10 — Default mode is `Test` until v1.0
 
-Response actions (kill, lockdown) arrive in milestone 3. Until v1.0 is stabilized, a plain
-`install.ps1` installs in report-only mode. `-Mode Armed` is explicit.
+Until v1.0 is stabilized, a plain `install.ps1` installs in Test mode: every detection gets a
+report (install folder and Desktop) and a message box, but nothing is killed, blocked or
+quarantined. `-Mode Armed` is explicit.
 
 ## D11 — No `.txt` restore token
 
@@ -191,8 +195,8 @@ watcher that crashed mid-verification therefore cannot leave an app frozen: the 
 watcher start and `uninstall.ps1` resume everything in the ledger whose creation time still
 matches.
 
-In milestone 2 the process is always resumed, even when verification fails, because there
-is no kill yet. `HoldOnVerifyFailure` keeps it suspended for the kill in milestone 3.
+In Test mode the process is always resumed, even when verification fails. In Armed mode
+`HoldOnVerifyFailure` keeps it suspended and hands it to the responder for the kill.
 
 Events replayed from the backlog (the watcher was down) are reported but never acted on.
 
@@ -240,33 +244,29 @@ runs its slow signature checks outside the lock and merges the cache inside it.
   after 24 h of uptime to contain slow leaks in long-running PowerShell 5.1 processes.
 * The heartbeat records working set, private bytes, handles and all counters, so the 48 h
   soak test (milestone 5) can be read straight from it.
-* Report-only mode writes incident reports to `%ProgramData%\SpyCut\reports`.
-  Desktop copies and the message box come with milestone 3.
+* Every mode writes incident reports to `%ProgramData%\SpyCut\reports`, a copy to each
+  logged-on user's Desktop and a message box.
 
 ## Open items
 
 * **License.** The repository was created with AGPL-3.0. The brief asked for MIT. The
   repository owner decides; nothing was changed.
-* **Edge "import browser data from Chrome on each launch".** Where this setting lives on
-  current builds is not verified yet. Detecting it moves to milestone 3, together with the
-  low-severity "signed browser reads another browser's store" path.
+* **Edge "import browser data from Chrome on each launch".** The low-severity "signed
+  browser reads another browser's store" path exists (no kill, no lockdown). Detecting the
+  setting at install, as planned, is not implemented: where it lives on current builds is
+  not verified yet.
 * **`verified: false` catalog entries.** Paths, save modes and signers for those apps still
   need checking on real installs. On the development machine, Chrome, Edge, Brave, Opera,
   Telegram, WhatsApp, Discord and Steam were found. Their executables verified with the
   catalog's signers, after the Steam fix in D2.
-* **Milestone 2 elevated verification.** The parts that need elevation are covered by a
-  test that runs only elevated with `SPYCUT_E2E=1`:
-  * SACL writes;
-  * audit policy;
-  * Security-log subscription;
-  * read → alert end-to-end.
-
-  CI runs it. Event rates, latency and the atomic-replacement behaviour per app still need
-  measuring on a real install (milestone 5).
-* **Elevated end-to-end run of the response (milestone 3).** Freeze → kill, quarantine and the
-  relaunch watch are unit-tested on harmless test processes. Lockdown through COM is
-  covered by the `SPYCUT_E2E=1` test on a TEST-NET rule. A full Armed-mode run (simulator →
-  kill → lockdown → report → message box) on a clean VM belongs to milestone 5.
+* **What CI covers, and what it does not.** On every push an elevated Windows Server runner
+  installs SpyCut in Armed mode and runs kill, lockdown (rules swapped for TEST-NET-only
+  rules), report, quarantine (also locked files and the watchdog's retry), relaunch via a
+  loader and via Task Scheduler, restore and uninstall, plus the field test's life cycle in
+  Test mode. Not covered there: real traffic being cut, the message box, Desktop reports,
+  UAC and the Restore window, Remote Desktop and `-KeepRdpFromLan`, the adapter fallback,
+  client Windows 10/11, Defender and Smart App Control, real apps. These are the manual
+  tests in `docs/TESTING.md` and the 48 h field test.
 * **WhatsApp.** It rotates numbered `nondb_settings*.dat` files, so its items are
   `replaced` (folder SACL + name filter). Which file actually holds the session key on
   current builds is still to be confirmed.
