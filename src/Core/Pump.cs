@@ -149,6 +149,7 @@ namespace SpyCut.Core
         {
             try { if (_watcher != null) { _watcher.Enabled = false; _watcher.Dispose(); } } catch { }
             Interlocked.Exchange(ref LastRecordId, 0);
+            Interlocked.Exchange(ref SkipLiveUpToRecordId, 0);
             bool structured = xpath != null && xpath.TrimStart().StartsWith("<", StringComparison.Ordinal);
             var q = new EventLogQuery(structured ? null : "Security", PathType.LogName, xpath);
             _watcher = new EventLogWatcher(q, null, false);
@@ -177,6 +178,47 @@ namespace SpyCut.Core
         public void Dispose() { Stop(); }
 
         // ---------------------------------------------------------------- event intake
+        /// <summary>Live events up to this record id are skipped: the backlog reader delivers them (no duplicates).</summary>
+        public long SkipLiveUpToRecordId;
+        public long BacklogReplayed;
+        public string BacklogError;
+
+        /// <summary>
+        /// Reads the events the watcher missed while it was down, with an ordinary reader (not the subscription:
+        /// a live subscription whose query combined a record/age bound with the ProcessName exclusions delivered
+        /// no 4663 at all on a real Windows 11). Runs on its own thread; events younger than 30 s are acted on as
+        /// live ones, older ones only reported (Process decides by age).
+        /// </summary>
+        public void ReplayBacklog(string xpath, long upToRecordId)
+        {
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    bool structured = xpath != null && xpath.TrimStart().StartsWith("<", StringComparison.Ordinal);
+                    var q = new EventLogQuery(structured ? null : "Security", PathType.LogName, xpath);
+                    using (var r = new EventLogReader(q))
+                    {
+                        EventRecord er;
+                        while ((er = r.ReadEvent()) != null)
+                        {
+                            var rec = er as EventLogRecord;
+                            if (rec == null) { er.Dispose(); continue; }
+                            RawEvent e;
+                            long id = rec.RecordId ?? 0;
+                            try { if (upToRecordId > 0 && id > upToRecordId) { continue; } e = Parse(rec); e.ReceivedUtc = DateTime.UtcNow; }
+                            catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = ex.Message; continue; }
+                            finally { rec.Dispose(); }
+                            Process(e);
+                            Interlocked.Increment(ref BacklogReplayed);
+                        }
+                    }
+                }
+                catch (Exception ex) { BacklogError = ex.Message; Interlocked.Increment(ref Errors); LastError = "backlog: " + ex.Message; }
+            }) { IsBackground = true, Name = "SpyCut.Backlog" };
+            t.Start();
+        }
+
         void OnRecord(object sender, EventRecordWrittenEventArgs a)
         {
             if (a.EventException != null)
@@ -187,6 +229,8 @@ namespace SpyCut.Core
             }
             var rec = a.EventRecord as EventLogRecord;
             if (rec == null) return;
+            long skip = Interlocked.Read(ref SkipLiveUpToRecordId);
+            if (skip > 0 && (rec.RecordId ?? long.MaxValue) <= skip) { rec.Dispose(); return; }      // the backlog reader has it
             DateTime got = DateTime.UtcNow;
             RawEvent e;
             try { e = Parse(rec); e.ReceivedUtc = got; }

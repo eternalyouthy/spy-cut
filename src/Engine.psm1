@@ -169,6 +169,7 @@ function New-STHeartbeat {
         received4663 = $Pump.Received4663; received4688 = $Pump.Received4688; procMap = $Pump.Map.Count
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
+        backlogReplayed = $Pump.BacklogReplayed; backlogError = $Pump.BacklogError
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
                                                                           failures = $Flusher.Failures; stopped = $Flusher.StoppedReason; eventsLost = $Flusher.EventsLost; realTimeBuffersLost = $Flusher.RealTimeBuffersLost } } else { $null })
     }

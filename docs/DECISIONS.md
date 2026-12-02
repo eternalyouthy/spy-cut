@@ -596,3 +596,21 @@ user controls. A folder above the file can be swapped for a junction at any mome
   struct is 8-byte aligned); `Wnode.Flags = WNODE_FLAG_TRACED_GUID`; normal thread priority;
   one buffer per thread; the session's `EventsLost` and `RealTimeBuffersLost` go into the
   heartbeat, and the field test fails if they grow.
+
+## D36 — The live subscription never carries the backlog bounds
+
+Found in the field test on a real Windows 11: after a watcher restart with a remembered
+record (the planned 24 h restart, a reboot, a reinstall), the subscription received process
+creations (4688) but **no file reads (4663) at all**. Its 4663 part combined the start-up
+backlog bounds (`EventRecordID > N`, `timediff(@SystemTime) <= 600000`) with the
+`ProcessName` exclusions. The same query works with an ordinary reader; only the live
+subscription went silent. CI never saw it: there the watcher always starts fresh.
+
+* The live subscription always uses the plain query (event IDs and exclusions), the one
+  that has worked since milestone 2.
+* The backlog since the last run is read with an ordinary reader on its own thread, up to
+  the newest record at start; live events up to that record are skipped, so nothing is lost
+  and nothing is reported twice. Backlog events younger than 30 s are acted on as live ones.
+* After a cleared Security log the live subscription is simply renewed.
+* The E2E run restarts the watcher with a remembered record and checks that a read is still
+  caught.

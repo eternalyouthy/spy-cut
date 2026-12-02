@@ -124,9 +124,18 @@ if ($after -gt 0) {
         }
     } catch { Write-STLog WARN "could not read the newest Security record: $_"; $after = 0 }
 }
-$query = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs $(if ($after -gt 0) { 600000 } else { 0 })
-try { $pump.Start($query, ($after -gt 0)) }
+# The live subscription always uses the plain query: combined with a record / age bound, the 4663 part
+# delivered nothing on a real Windows 11 (4688 still arrived), so every restart left SpyCut blind to reads.
+# The backlog since the last run is read separately with an ordinary reader; live events up to the newest
+# record at start are skipped (the reader has them).
+$query = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg)
+if ($after -gt 0) { try { $pump.SkipLiveUpToRecordId = [SpyCut.Core.Pump]::NewestRecordId('Security') } catch { $pump.SkipLiveUpToRecordId = 0 } }
+try { $pump.Start($query, $false) }
 catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exit 5 }
+if ($after -gt 0 -and $pump.SkipLiveUpToRecordId -gt 0) {
+    $backlogQuery = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs 600000
+    $pump.ReplayBacklog($backlogQuery, [int64]$pump.SkipLiveUpToRecordId)
+}
 
 $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
 $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($filter.Patterns))
