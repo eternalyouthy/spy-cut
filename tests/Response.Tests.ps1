@@ -538,6 +538,23 @@ Describe 'Incident pipeline (Test mode, no Desktop / event log)' {
         $m.Text | Should Match 'network is now OFF'
         $m.Text | Should Match 'double-click the X shortcut'
     }
+    It 'tells the user which Desktop folder holds the report' {
+        $inc = [pscustomobject]@{ severity = 'low'; mode = 'Test'; targets = @('Google Chrome: Local State'); reportBase = 'X:\r\SpyCut_ALERT_1'
+                                  desktopCopies = @([pscustomobject]@{ ok = $true; path = 'X:\Users\alice\Desktop\SpyCut reports\SpyCut_ALERT_1.txt' })
+                                  process = [pscustomobject]@{ image = 'X:\t\a.exe' }; response = $null }
+        $m = Get-STAlertText -Incident $inc
+        $m.Text | Should Match ([regex]::Escape("folder '$(Get-STReportFolderName)' on your Desktop"))
+        $m.Text | Should Match 'SpyCut_ALERT_1\.txt'
+        Get-STReportFolderName | Should Be 'SpyCut reports'
+    }
+    It 'creates the report folder when writing a Desktop copy (as the user)' {
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $f = Join-Path $TestDrive 'Desktop\SpyCut reports\r.txt'
+        [SpyCut.Core.Sessions]::WriteFileAsUser(-1, $me, $f, [byte[]](65, 66), $false) | Should BeNullOrEmpty
+        [IO.File]::ReadAllText($f) | Should Be 'AB'
+        [SpyCut.Core.Sessions]::WriteFileAsUser(-1, $me, $f, [byte[]](67), $true) | Should BeNullOrEmpty
+        [IO.File]::ReadAllText($f) | Should Be 'C'
+    }
     Set-STInstallRootOverride $null
 }
 

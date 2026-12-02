@@ -10,7 +10,7 @@
 A Windows tripwire against commodity infostealers (Lumma, RedLine, Vidar, StealC and
 similar). It watches the files where browsers, messengers and wallets keep passwords,
 cookies and session keys. When a process that isn't the owning app reads them, it kills
-that process, cuts the network and leaves a report on your Desktop.
+that process, cuts the network and leaves a report in a `SpyCut reports` folder on your Desktop.
 
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
@@ -20,7 +20,7 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 > watchdog and, in `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop
 > report and the alert message box, plus the [Restore window](#after-an-alert-the-restore-window)
 > behind a randomly named Desktop shortcut. The default is still **Test mode**: every
-> detection gets a report on the Desktop and a message box, but nothing is killed or blocked.
+> detection gets a report (in `SpyCut reports` on the Desktop) and a message box, but nothing is killed or blocked.
 > CI runs an Armed-mode cycle (install, kill, lockdown, report, quarantine, restore,
 > uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
 > are swapped for rules that block only a test network, and the parts that need a desktop
@@ -97,7 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 ```
 
 Install from an elevated prompt, covering all user profiles. It runs in **Test mode** by
-default: detections are reported (Desktop report and a message box), nothing is killed or
+default: detections are reported (a report in `SpyCut reports` on the Desktop and a message box), nothing is killed or
 blocked:
 
 ```powershell
@@ -246,7 +246,8 @@ report says what Armed mode *would* have done.
 5. **Quarantine** (`-NoQuarantine` turns it off): an unsigned image in a user-writable
    folder that is not whitelisted is moved to the quarantine folder, so nothing can start
    it again. Signed programs are never quarantined.
-6. **Report** on the Desktop of every logged-on user (and in `%ProgramData%\SpyCut\reports`),
+6. **Report** in the `SpyCut reports` folder on the Desktop of every logged-on user (the
+   Desktop itself only gets the Restore shortcut) and in `%ProgramData%\SpyCut\reports`,
    a **message box** in every session, and an entry in the Application log.
 
 Windows logs process creation slightly *after* the process starts, so a relaunched copy can

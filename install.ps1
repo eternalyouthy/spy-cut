@@ -298,7 +298,7 @@ if ($ok) {
 if ($Mode -eq 'Armed') {
     Write-Host "Mode: Armed. A detection KILLS the process, BLOCKS the network$(if ($resp.quarantine) { ' and QUARANTINES the unsigned file' })." -ForegroundColor Green
 } else {
-    Write-Host "Mode: Test. Detections are reported (Desktop report + message box), nothing is killed or blocked. Arm with: install.ps1 -Mode Armed" -ForegroundColor Green
+    Write-Host "Mode: Test. Detections are reported (report in 'SpyCut reports' on the Desktop + message box), nothing is killed or blocked. Arm with: install.ps1 -Mode Armed" -ForegroundColor Green
 }
 Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
 Write-Host ''

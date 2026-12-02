@@ -6,7 +6,7 @@
 
 .DESCRIPTION
     Test mode means SpyCut only REPORTS: nothing is killed, the network is never cut, nothing is
-    quarantined. What you will see: a report on the Desktop and a message box for every detection,
+    quarantined. What you will see: a report in 'SpyCut reports' on the Desktop and a message box for every detection,
     including the probes (they are named "spycut-probe.exe"). Everything else you notice is a
     finding: write it down.
 
@@ -864,7 +864,7 @@ switch ($PSCmdlet.ParameterSetName) {
             Write-Host 'Field-test tasks removed.'
         }
         if ($set -and $set.probeDir) { Remove-FTProbeDir ([string]$set.probeDir); if (-not [IO.Directory]::Exists([string]$set.probeDir)) { Write-Host 'Probe removed.' } }
-        # The probes' reports on the Desktop (the copies in the install folder go with uninstall.ps1).
+        # The probes' reports in 'SpyCut reports' on the Desktop (the copies in the install folder go with uninstall.ps1).
         $gone = 0
         foreach ($inc in @(Read-FTLines $FT.Incidents | Where-Object { Get-FTProp $_ 'isProbe' $false })) {
             foreach ($c in @(Get-FTProp $inc 'desktopCopies' @())) {

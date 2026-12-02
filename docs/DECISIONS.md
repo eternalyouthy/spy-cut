@@ -669,3 +669,20 @@ so every start got its own Desktop report and message box: several per minute.
   `.lnk` already sees that it starts SpyCut's `Restore.ps1`. What the icon changes is that a
   person under stress, after an alert, finds the shortcut at a glance. A neutral system icon
   would only hide it from that person.
+
+## D39 — Reports go into a "SpyCut reports" folder on the Desktop
+
+Every detection used to put a `.txt` and a `.json` straight on the Desktop. After a few alerts
+the Desktop was cluttered, and the one thing that must be found there after a lockdown, the
+Restore shortcut, got lost between them.
+
+* The Desktop copies now go into a folder named `SpyCut reports` on each logged-on user's
+  Desktop. The Desktop itself only holds the Restore shortcut.
+* The message box names the folder and the file. The full copy stays in
+  `%ProgramData%\SpyCut\reports`, as before.
+* The folder is created by the same write that creates the report, with the user's own rights
+  (`WriteFileAsUser`, impersonating the session's user), so a folder or junction planted under
+  that name can never redirect a SYSTEM write.
+* The name is plain on purpose: the user has to recognise it at a glance. It is not a secret;
+  a file grabber that reads Desktop text files could read the reports either way, and they hold
+  nothing a stealer does not already know about itself.

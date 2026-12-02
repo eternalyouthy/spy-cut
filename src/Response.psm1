@@ -24,6 +24,7 @@ $script:DesktopEnabled = $false
 $script:EventLogEnabled = $false
 $script:MessageBoxEnabled = $false    # real WTSSendMessage boxes: only the watcher turns this on, never tests
 $script:DesktopCache = @{}
+$script:ReportFolderName = 'SpyCut reports'     # on each user's Desktop; the Desktop itself keeps only the Restore shortcut
 $script:EventSource = 'SpyCut'
 $script:RestoreShortcut = $null      # name of the Restore shortcut (from the pipeline options), for the report text
 # Low severity (a signed known app reading another app's data) is grouped per (image, app), not per process:
@@ -36,6 +37,7 @@ function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot 
 function ConvertTo-STIso($dt) { if ($null -eq $dt) { return $null }; $d = [datetime]$dt; if ($d -eq [datetime]::MinValue) { return $null }; return $d.ToUniversalTime().ToString('o') }
 
 function Get-STIncidents { return @($script:Incidents.Values) }
+function Get-STReportFolderName { return $script:ReportFolderName }
 function Reset-STIncidents { $script:Incidents = @{}; $script:LowSeen = $null }
 
 function Get-STLowKey {
@@ -621,12 +623,14 @@ function Get-STSessionDesktops {
 
 function Publish-STIncidentToDesktops {
     <#
-        Copies the report to the Desktop of every logged-on user, written with THAT USER's rights
-        (WTSQueryUserToken + impersonation): a redirected or junctioned Desktop can never turn this into
-        a privileged write. One copy per user, rewritten as the incident grows.
+        Copies the report into the "SpyCut reports" folder on the Desktop of every logged-on user
+        (the Desktop itself only holds the Restore shortcut), written with THAT USER's rights
+        (WTSQueryUserToken + impersonation): a redirected or junctioned Desktop or folder can never
+        turn this into a privileged write. One copy per user, rewritten as the incident grows.
     #>
     param([Parameter(Mandatory)]$Incident, [string]$Text, [string]$Json)
     $leaf = Split-Path -Leaf $Incident.reportBase
+    $folder = Get-STReportFolderName
     $copies = @($Incident.desktopCopies)
     $bytesTxt = (New-Object Text.UTF8Encoding($true)).GetPreamble() + [Text.Encoding]::UTF8.GetBytes($Text)
     $bytesJson = [Text.Encoding]::UTF8.GetBytes($Json)
@@ -635,7 +639,8 @@ function Publish-STIncidentToDesktops {
         if (-not $d.Desktop -or $doneSids.ContainsKey($d.UserSid)) { continue }
         $doneSids[$d.UserSid] = 1
         $prev = $copies | Where-Object { $_.userSid -eq $d.UserSid } | Select-Object -First 1
-        $txt = Join-Path $d.Desktop "$leaf.txt"; $json = Join-Path $d.Desktop "$leaf.json"
+        $dir = Join-Path $d.Desktop $folder
+        $txt = Join-Path $dir "$leaf.txt"; $json = Join-Path $dir "$leaf.json"
         $e1 = [SpyCut.Core.Sessions]::WriteFileAsUser($d.SessionId, $d.UserSid, $txt, [byte[]]$bytesTxt, [bool]$prev)
         $e2 = [SpyCut.Core.Sessions]::WriteFileAsUser($d.SessionId, $d.UserSid, $json, [byte[]]$bytesJson, [bool]$prev)
         if (-not $prev) {
@@ -658,7 +663,7 @@ function Get-STAlertText {
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
     $p = $Incident.process; $r = $Incident.response
     $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
-    $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report on your Desktop: $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
+    $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in the folder '$(Get-STReportFolderName)' on your Desktop:`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
     if ($Incident.severity -eq 'low') {
         return @{ Title = 'SpyCut: one app read another app''s saved data'
                   Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }
@@ -835,4 +840,4 @@ Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-S
     Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine, Enable-STIncidentOutputs,
     ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
-    Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById
+    Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName
