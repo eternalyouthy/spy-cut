@@ -456,6 +456,11 @@ function Set-STProtectedAcl {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
     if (Test-STReparseChain $Path) { throw "Install folder or one of its parents is a reparse point: $Path" }
+    # The folder may have been created by a normal user before install (ProgramData lets users create
+    # folders). A junction planted inside would make the recursive reset below rewrite the ACLs of
+    # whatever it points to (System32...). Refuse instead.
+    $inside = Find-STReparseInside $Path
+    if ($inside) { throw "There is a junction or symbolic link inside $Path ($inside). Remove it (or the whole folder) and run again." }
     $sys = "*$($script:Sid.System)"; $adm = "*$($script:Sid.Administrators)"
     $out = & icacls.exe $Path /inheritance:r /grant:r "${sys}:(OI)(CI)F" "${adm}:(OI)(CI)F" 2>&1
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${Path}: $out" }
@@ -470,9 +475,25 @@ function Set-STProtectedAcl {
     Set-Acl -LiteralPath $Path -AclObject $acl
     # Children: inherit only from the root, owned by Administrators.
     if (Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue) {
-        $null = & icacls.exe "$Path\*" /reset /T /C /Q 2>&1
-        $null = & icacls.exe "$Path\*" /setowner $adm /T /C /Q 2>&1
+        $null = & icacls.exe "$Path\*" /reset /T /C /L /Q 2>&1
+        $null = & icacls.exe "$Path\*" /setowner $adm /T /C /L /Q 2>&1
     }
+}
+
+function Find-STReparseInside {
+    <# First junction / symbolic link found anywhere below $Path (never descending into one), or $null. #>
+    param([Parameter(Mandatory)][string]$Path, [int]$MaxEntries = 100000)
+    $stack = New-Object Collections.Generic.Stack[string]; $stack.Push($Path); $n = 0
+    while ($stack.Count) {
+        $d = $stack.Pop()
+        foreach ($e in [IO.Directory]::EnumerateFileSystemEntries($d)) {
+            if (++$n -gt $MaxEntries) { return "more than $MaxEntries entries" }
+            $a = [IO.File]::GetAttributes($e)
+            if ($a -band [IO.FileAttributes]::ReparsePoint) { return $e }
+            if ($a -band [IO.FileAttributes]::Directory) { $stack.Push($e) }
+        }
+    }
+    return $null
 }
 
 function Test-STProtectedAcl {

@@ -520,3 +520,52 @@ a buffer to the Event Log service only when it is full or when its flush timer (
   much larger amount of interop code. To be reconsidered if the flush is not enough.
 * The delay is reported honestly in the README: the read itself is never prevented; the
   delay decides how much of the rest of the collection and the upload can happen.
+
+## D32 — Hard links and unlisted audited files
+
+A hard link to a credential store shares its SACL and can have any name. Created inside an
+armed folder with a name that is not on the folder's list, its reads used to be dropped by
+the name filter before the process was even looked at.
+
+* A read of a non-sensitive name in an armed folder is still dropped for the folder's own
+  app and the global readers (they touch such files all the time). For anyone else SpyCut
+  looks at the file: more than one name, or already gone again, is an alert. The check opens
+  the file with `FILE_READ_ATTRIBUTES` only, which the `ReadData` SACLs do not audit.
+* An audited file outside every target (a hard link elsewhere, another tool's SACL) is no
+  longer silently allowed for every known app: global readers pass, a known app is reported
+  as cross-app (low severity), anyone else is an alert, as before.
+
+## D33 — Registry hints from a user's hive do not widen the whitelist
+
+`HKCU\...\App Paths` and per-user `Uninstall` entries are writable by that user. They used to
+add `<folder>\*.exe` for any folder, which could whitelist any Microsoft-signed tool as Edge,
+or any unsigned binary in an admin-only folder by path.
+
+* A user-hive hint counts only for apps the catalog knows to install per user (their
+  `executables` contain `{LocalAppData}`, `{AppData}` or `{UserProfile}`), and only for
+  folders inside that user's profile. Machine sources (HKLM, the catalog) are unchanged.
+* Kept, documented: trust by signer is per vendor. A vendor-signed binary dropped into a
+  per-user app's folder is trusted as that app. Path-only trust of unsigned binaries applies
+  only to admin-only folders that come from the catalog or HKLM.
+* A user whitelist entry with pins trusts only the pinned versions of an unsigned file,
+  also when it lives in an admin-only folder.
+
+## D34 — Quarantine through checked handles; no reboot-time moves
+
+Quarantine (as SYSTEM) and restore (elevated, with `SeRestorePrivilege`) work in folders the
+user controls. A folder above the file can be swapped for a junction at any moment, and
+`FILE_FLAG_OPEN_REPARSE_POINT` only protects the last path component.
+
+* Every open in the quarantine code checks where the handle really points
+  (`GetFinalPathNameByHandle`) and refuses a path that leads elsewhere or to a reparse point.
+* Deny Execute (locked file) and every ACL change go through the checked handle
+  (`SetSecurityInfo`); the original ACL is read from that handle before the change.
+* No `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` any more: the Session Manager would follow a
+  junction swapped in before the reboot. A locked file keeps Deny Execute in place and the
+  watchdog retries the move every 5 minutes with the same checks. Moves scheduled by older
+  versions are still cancelled on restore, by a parser that refuses lists it cannot read.
+* Restore applies the original ACL and Mark-of-the-Web while the file is still in the
+  admin-only quarantine folder, then renames it into a checked, held handle of the original
+  folder (held without delete sharing, so it cannot be swapped meanwhile).
+* The install folder is not secured if anything inside it is a junction or link (a normal
+  user can create `%ProgramData%\SpyCut` before install); `icacls` runs with `/L`.

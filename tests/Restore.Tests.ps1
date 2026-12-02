@@ -239,9 +239,10 @@ Describe 'Report decisions' {
 
 Describe 'Restore from quarantine' {
     $qd = Join-Path $TestDrive 'q'
+    $qroot = 'C:\ProgramData\SpyCut\quarantine'
     It 'cancels only the matching delayed move' {
         $e = [string[]]@('\??\C:\Users\<user>\a.exe', '!\??\C:\ProgramData\SpyCut\quarantine\AA.bin', '\??\C:\tmp\other', '')
-        $r = Remove-STPendingRenamePair -Entries $e -Source 'c:\users\<user>\A.exe'
+        $r = Remove-STPendingRenamePair -Entries $e -Source 'c:\users\<user>\A.exe' -DestUnder $qroot
         $r.Removed | Should Be 1
         @($r.Entries).Count | Should Be 2
         ($r.Entries -join '|') | Should Be '\??\C:\tmp\other|'
@@ -250,9 +251,24 @@ Describe 'Restore from quarantine' {
         $e = [string[]]@('*1\??\C:\Users\<user>\a.exe', '!\??\C:\ProgramData\SpyCut\quarantine\AA.bin',
                          '\??\C:\tmp\other', '',
                          '*1\??\C:\Users\<user>\a.exe', '!\??\C:\ProgramData\SpyCut\quarantine\AA.bin')
-        $r = Remove-STPendingRenamePair -Entries $e -Source 'C:\Users\<user>\a.exe'
+        $r = Remove-STPendingRenamePair -Entries $e -Source 'C:\Users\<user>\a.exe' -DestUnder $qroot
         $r.Removed | Should Be 2
         ($r.Entries -join '|') | Should Be '\??\C:\tmp\other|'
+    }
+    It "leaves another program's operation on the same file alone (destination not in the quarantine)" {
+        $e = [string[]]@('\??\C:\Users\<user>\a.exe', '', '\??\C:\Users\<user>\a.exe', '!\??\C:\Other\a.exe')
+        $r = Remove-STPendingRenamePair -Entries $e -Source 'C:\Users\<user>\a.exe' -DestUnder $qroot
+        $r.Removed | Should Be 0
+        @($r.Entries).Count | Should Be 4
+    }
+    It 'refuses a list it cannot parse instead of shifting the pairs' {
+        $odd = Remove-STPendingRenamePair -Entries ([string[]]@('\??\C:\a', '', '\??\C:\b')) -Source 'C:\a' -DestUnder $qroot
+        $odd.Error | Should Match 'odd'
+        $odd.Removed | Should Be 0
+        $bad = Remove-STPendingRenamePair -Entries ([string[]]@('?C:\weird', '', '\??\C:\Users\<user>\a.exe', '!\??\C:\ProgramData\SpyCut\quarantine\AA.bin')) -Source 'C:\Users\<user>\a.exe' -DestUnder $qroot
+        $bad.Error | Should Match 'unknown format'
+        $bad.Removed | Should Be 0
+        @($bad.Entries).Count | Should Be 4
     }
     It 'refuses unsafe or impossible plans' {
         (Get-STQuarantineRestorePlan -Record ([pscustomobject]@{ originalPath = 'relative\a.exe' }) -QuarantineDir $qd).Ok | Should Be $false

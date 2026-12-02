@@ -708,18 +708,31 @@ function Invoke-STDiscovery {
                     foreach ($x in @($app.executables)) { $e = Expand-STTokens $x $t2; if ($e -and -not ($pats -contains $e)) { $pats.Add($e) } }
                 }
                 $dirs = @()
+                # Hints from a user's hive (HKCU App Paths / Uninstall) are writable by that user, so they must not
+                # widen the whitelist: they count only for apps the catalog knows to install per user, and only
+                # for folders inside that user's profile (user-writable, so trust there is by signature only).
+                $perUserApp = @(@($app.executables) | Where-Object { $_ -match '\{(LocalAppData|AppData|UserProfile)\}' }).Count -gt 0
+                $profileDir = if ($u) { $u.Folders.UserProfile } else { $null }
                 foreach ($hs in $hintSets) {
                     if (-not $hs) { continue }
-                    foreach ($k in @($hs.AppPaths.Keys)) { if ($k.StartsWith("$($app.id)|")) { $dirs += Get-STDirFromCommand $hs.AppPaths[$k] } }
+                    $fromUser = -not [object]::ReferenceEquals($hs, $Hints.Machine)
+                    if ($fromUser -and (-not $perUserApp -or -not $profileDir)) { continue }
+                    $hd = @()
+                    foreach ($k in @($hs.AppPaths.Keys)) { if ($k.StartsWith("$($app.id)|")) { $hd += Get-STDirFromCommand $hs.AppPaths[$k] } }
                     $un = Get-P $app 'uninstall'
                     if ($un) {
                         foreach ($en in @($hs.Uninstall)) {
                             if ($en.DisplayName -notmatch $un) { continue }
                             if ($en.Scope -ne 'machine' -and $sid -and $en.Scope -ne $sid) { continue }
-                            $dirs += Get-STDirFromCommand $en.InstallLocation
-                            $dirs += Get-STDirFromCommand $en.DisplayIcon
+                            $hd += Get-STDirFromCommand $en.InstallLocation
+                            $hd += Get-STDirFromCommand $en.DisplayIcon
                         }
                     }
+                    if ($fromUser) {
+                        foreach ($x in @($hd | Where-Object { $_ -and -not (Test-STPathUnder $_ $profileDir) })) { $aw.Add("ignored an install folder from the user's registry outside the profile: $x") }
+                        $hd = @($hd | Where-Object { $_ -and (Test-STPathUnder $_ $profileDir) })
+                    }
+                    $dirs += $hd
                 }
                 $pn = Get-P $app 'package'
                 if ($pn -and $Hints.Packages.ContainsKey($pn)) { $dirs += @($Hints.Packages[$pn]) }

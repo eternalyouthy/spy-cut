@@ -455,37 +455,77 @@ function Invoke-STNetworkRestore {
 # ------------------------------------------------------------------ restore from quarantine
 function Remove-STPendingRenamePair {
     <#
-        PendingFileRenameOperations is a list of (source, destination) pairs in NT form ("\??\C:\...",
-        destination optionally prefixed with "!"). Newer builds (seen on 26100) prefix the source with
-        "*<n>" ("*1\??\C:\..."). Removes the pairs whose source is $Source.
+        PendingFileRenameOperations(2) is a list of (source, destination) pairs in NT form ("\??\C:\...";
+        destination empty for a delete, optionally prefixed with "!"; newer builds prefix the source with
+        "*<n>", e.g. "*1\??\C:\..."). Removes only the pairs whose source is $Source AND whose destination
+        lies in SpyCut's quarantine folder ($DestUnder). If the list does not parse cleanly (odd length,
+        an entry in an unknown format) nothing is removed and Error says why: other programs' pending
+        operations (Windows Update's among them) must never be shifted or lost.
     #>
-    param([string[]]$Entries = @(), [Parameter(Mandatory)][string]$Source)
+    param([string[]]$Entries = @(), [Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$DestUnder)
+    $keep = [pscustomobject]@{ Entries = [string[]]@($Entries); Removed = 0; Error = $null }
+    if ($Entries.Count % 2) { $keep.Error = 'odd number of entries'; return $keep }
+    $srcRx = '^(\*\d+)?\\\?\?\\(?<p>[A-Za-z]:\\.+)$'
+    $dstRx = '^(!)?(\\\?\?\\(?<p>[A-Za-z]:\\.+))?$'
     $out = New-Object Collections.Generic.List[string]
     $removed = 0
     for ($i = 0; $i -lt $Entries.Count; $i += 2) {
-        $src = ($Entries[$i] -replace '^\*\d+', '') -replace '^\\\?\?\\', ''
-        $dst = if ($i + 1 -lt $Entries.Count) { $Entries[$i + 1] } else { $null }
-        if ([string]::Equals($src, $Source, [StringComparison]::OrdinalIgnoreCase)) { $removed++; continue }
-        $out.Add($Entries[$i]); if ($null -ne $dst) { $out.Add($dst) }
+        $ms = [regex]::Match([string]$Entries[$i], $srcRx); $md = [regex]::Match([string]$Entries[$i + 1], $dstRx)
+        if (-not $ms.Success -or -not $md.Success) { $keep.Error = "entry $i is in an unknown format"; return $keep }
+        $dst = $md.Groups['p'].Value
+        if ([string]::Equals($ms.Groups['p'].Value, $Source, [StringComparison]::OrdinalIgnoreCase) -and $dst -and (Test-STPathUnder $dst $DestUnder)) { $removed++; continue }
+        $out.Add($Entries[$i]); $out.Add($Entries[$i + 1])
     }
-    return [pscustomobject]@{ Entries = [string[]]$out.ToArray(); Removed = $removed }
+    return [pscustomobject]@{ Entries = [string[]]$out.ToArray(); Removed = $removed; Error = $null }
 }
 
 function Remove-STPendingMove {
-    <# Cancels a MoveFileEx(DELAY_UNTIL_REBOOT) of $Source (a "locked" quarantine). #>
-    param([Parameter(Mandatory)][string]$Source)
+    <#
+        Cancels a MoveFileEx(DELAY_UNTIL_REBOOT) of $Source into the quarantine folder (scheduled by SpyCut
+        versions before 0.5 for a "locked" quarantine). Reads and writes the list under the data lock; refuses
+        to write a list it cannot parse. There is no API for this; the window between read and write is a few
+        milliseconds and only another MoveFileEx(DELAY_UNTIL_REBOOT) landing in it could be lost.
+    #>
+    param([Parameter(Mandatory)][string]$Source, [string]$QuarantineDir = (Get-STPaths).Quarantine)
+    $total = 0
     $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager', $true)
     if (-not $k) { return 0 }
     try {
-        $v = $k.GetValue('PendingFileRenameOperations', $null)
-        if (-not $v) { return 0 }
-        $r = Remove-STPendingRenamePair -Entries ([string[]]$v) -Source $Source
-        if ($r.Removed) {
-            if ($r.Entries.Count) { $k.SetValue('PendingFileRenameOperations', $r.Entries, [Microsoft.Win32.RegistryValueKind]::MultiString) }
-            else { $k.DeleteValue('PendingFileRenameOperations', $false) }
+        foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+            $v = $k.GetValue($name, $null)
+            if (-not $v) { continue }
+            $r = Remove-STPendingRenamePair -Entries ([string[]]$v) -Source $Source -DestUnder $QuarantineDir
+            if ($r.Error) { throw "$name not changed: $($r.Error)" }
+            if ($r.Removed) {
+                if ($r.Entries.Count) { $k.SetValue($name, $r.Entries, [Microsoft.Win32.RegistryValueKind]::MultiString) }
+                else { $k.DeleteValue($name, $false) }
+                $total += $r.Removed
+            }
         }
-        return $r.Removed
+        return $total
     } finally { $k.Close() }
+}
+
+function Get-STInheritedSddl {
+    <#
+        For a file without recorded permissions: the ACEs its folder passes on to files, as an explicit DACL in
+        SDDL (inheritance is not recomputed when a file is renamed into a folder). Reading the folder's ACL is
+        harmless; the result is applied through a checked handle.
+    #>
+    param([Parameter(Mandatory)][string]$Folder)
+    try {
+        $ds = [IO.Directory]::GetAccessControl($Folder, [Security.AccessControl.AccessControlSections]::Access)
+        $fs = New-Object Security.AccessControl.FileSecurity
+        $fs.SetAccessRuleProtection($true, $false)
+        foreach ($a in @($ds.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
+            if (-not ($a.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit)) { continue }
+            if ($a.IdentityReference.Value -in 'S-1-3-0', 'S-1-3-1') { continue }            # CREATOR OWNER / GROUP
+            $rights = [Security.AccessControl.FileSystemRights]([int]$a.FileSystemRights -band 0x1F01FF)
+            if ([int]$rights -eq 0) { continue }
+            $fs.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($a.IdentityReference, $rights, $a.AccessControlType)))
+        }
+        return $fs.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+    } catch { return $null }
 }
 
 function Get-STQuarantineRestorePlan {
@@ -536,42 +576,43 @@ function Restore-STQuarantinedFile {
             $steps.Add('SHA-256 verified')
         }
         try { [void][SpyCut.Core.Privileges]::Enable('SeRestorePrivilege'); [void][SpyCut.Core.Privileges]::Enable('SeTakeOwnershipPrivilege') } catch { }
+        # Elevated, with SeRestorePrivilege, in a folder the user controls: nothing here may act on the
+        # destination by path after a check (a folder above it can be swapped for a junction at any time).
+        $sddl = [string](Get-Prop $Record 'originalSddl')
+        if (-not $sddl) { $sddl = Get-STInheritedSddl -Folder ([IO.Path]::GetDirectoryName($plan.Destination)); if ($sddl) { $steps.Add('no original permissions recorded: the file gets the permissions its folder passes on') } }
+        $zone = Get-Prop $Record 'zoneIdentifier'
+        $raw = [string](Get-Prop $zone 'raw')
         if ($plan.Mode -eq 'move-back') {
-            [IO.File]::Move($plan.Source, $plan.Destination)          # same volume: rename; else copy + delete
+            # 1. While the file is still in the admin-only quarantine folder: Mark-of-the-Web and permissions.
+            if ($raw) {
+                try { Set-Content -LiteralPath $plan.Source -Stream 'Zone.Identifier' -Value $raw -NoNewline -Encoding Ascii -ErrorAction Stop; $steps.Add('Mark-of-the-Web restored') }
+                catch { $problems.Add("Mark-of-the-Web not restored: $($_.Exception.Message)") }
+            }
+            if ($sddl) {
+                $e = [SpyCut.Core.QuarantineOps]::ApplySddlByPath($plan.Source, $sddl, $true)
+                if ($e) { $e2 = [SpyCut.Core.QuarantineOps]::ApplySddlByPath($plan.Source, $sddl, $false); if ($e2) { $problems.Add("permissions not restored: $e2") } else { $steps.Add("original permissions restored (owner left as is: $e)") } }
+                else { $steps.Add('original permissions restored') }
+            }
+            # 2. Move out through a checked, held handle of the original folder.
+            $mv = [SpyCut.Core.QuarantineOps]::MoveOutByHandle($plan.Source, $plan.Destination)
+            if ($mv) {
+                [void][SpyCut.Core.QuarantineOps]::ApplySddlByPath($plan.Source, [SpyCut.Core.QuarantineOps]::QuarantineSddl(), $true)   # back to quarantine permissions
+                $problems.Add("not moved back: $mv")
+                return [pscustomobject]@{ Ok = $false; Steps = @($steps); Problems = @($problems); Plan = $plan }
+            }
             $steps.Add("moved back to $($plan.Destination)")
             $meta = Join-Path $QuarantineDir "$sha.json"
             if ($sha -and (Test-Path -LiteralPath $meta)) { Remove-Item -LiteralPath $meta -Force -ErrorAction SilentlyContinue }
         } else {
-            $n = 0; try { $n = Remove-STPendingMove -Source $plan.Source } catch { $problems.Add("could not cancel the move scheduled for the next restart: $($_.Exception.Message)") }
+            # A "locked" quarantine still in place: undo the Deny ACE through a checked handle. A reboot-time
+            # move from an older version is cancelled too.
+            $n = 0; try { $n = Remove-STPendingMove -Source $plan.Source -QuarantineDir $QuarantineDir } catch { $problems.Add("could not cancel the move scheduled for the next restart: $($_.Exception.Message)") }
             if ($n) { $steps.Add('cancelled the move scheduled for the next restart') }
-        }
-        $sddl = [string](Get-Prop $Record 'originalSddl')
-        if ($sddl) {
-            try {
-                $fs = New-Object Security.AccessControl.FileSecurity
-                $fs.SetSecurityDescriptorSddlForm($sddl)
-                try { [IO.File]::SetAccessControl($plan.Destination, $fs); $steps.Add('original permissions restored') }
-                catch {
-                    $fs2 = New-Object Security.AccessControl.FileSecurity
-                    $fs2.SetSecurityDescriptorSddlForm($sddl, [Security.AccessControl.AccessControlSections]::Access)
-                    [IO.File]::SetAccessControl($plan.Destination, $fs2)
-                    $steps.Add("original permissions restored (owner left as is: $($_.Exception.Message))")
-                }
-            } catch { $problems.Add("permissions not restored: $($_.Exception.Message)") }
-        } else {
-            try {
-                $fs = [IO.File]::GetAccessControl($plan.Destination)
-                $fs.SetAccessRuleProtection($false, $false)
-                foreach ($ace in @($fs.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { [void]$fs.RemoveAccessRuleSpecific($ace) }
-                [IO.File]::SetAccessControl($plan.Destination, $fs)
-                $steps.Add('no original permissions recorded: the file now inherits from its folder')
-            } catch { $problems.Add("permissions not reset: $($_.Exception.Message)") }
-        }
-        $zone = Get-Prop $Record 'zoneIdentifier'
-        $raw = [string](Get-Prop $zone 'raw')
-        if ($raw) {
-            try { Set-Content -LiteralPath $plan.Destination -Stream 'Zone.Identifier' -Value $raw -NoNewline -Encoding Ascii -ErrorAction Stop; $steps.Add('Mark-of-the-Web restored') }
-            catch { $problems.Add("Mark-of-the-Web not restored: $($_.Exception.Message)") }
+            if ($sddl) {
+                $e = [SpyCut.Core.QuarantineOps]::ApplySddlByPath($plan.Destination, $sddl, $true)
+                if ($e) { $e2 = [SpyCut.Core.QuarantineOps]::ApplySddlByPath($plan.Destination, $sddl, $false); if ($e2) { $problems.Add("permissions not restored: $e2") } else { $steps.Add("original permissions restored (owner left as is: $e)") } }
+                else { $steps.Add('original permissions restored') }
+            } else { $problems.Add('no permissions to restore: the Deny Execute entry is still on the file') }
         }
     } catch {
         $problems.Add("restore failed: $($_.Exception.Message)")
@@ -628,5 +669,5 @@ Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-
     Test-STLinkRunAsFlag, New-STRestoreLinkBytes, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
     Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
     New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
-    New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair,
+    New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair, Get-STInheritedSddl,
     Remove-STPendingMove, Get-STQuarantineRestorePlan, Restore-STQuarantinedFile, Add-STFalsePositiveWhitelist

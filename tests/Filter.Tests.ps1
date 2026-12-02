@@ -115,8 +115,26 @@ Describe 'TargetFilter.Evaluate' {
         [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
     }
     It 'drops non-sensitive files in an armed folder (name filter)' {
+        New-File "$ud\Last Version" '1'
         [string]$f.Evaluate((New-Ev "$ud\Last Version" "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Drop'
         [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Alert'
+    }
+    It 'alerts on a hard link to a protected file hidden under another name in an armed folder' {
+        New-File "$TestDrive\store.db" 'secret'
+        New-Item -ItemType HardLink -Path "$ud\x.tmp" -Target "$TestDrive\store.db" | Out-Null
+        try {
+            $d = $f.Evaluate((New-Ev "$ud\x.tmp" "$TestDrive\other\stealer.exe"))
+            [string]$d.Verdict | Should Be 'Alert'
+            $d.Reason | Should Match '2 names'
+            $d.Target | Should Not BeNullOrEmpty
+            # the folder's own app and the global readers are not checked (they touch such files all the time)
+            [string]$f.Evaluate((New-Ev "$ud\x.tmp" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Drop'
+            [string]$f.Evaluate((New-Ev "$ud\x.tmp" "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Drop'
+        } finally { Remove-Item -LiteralPath "$ud\x.tmp" -Force }
+        # deleted again before the event was processed
+        $d = $f.Evaluate((New-Ev "$ud\x.tmp" "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Reason | Should Match 'gone'
     }
     It 'matches files at any depth under an inherit=all folder' {
         $d = $f.Evaluate((New-Ev "$ud\Default\Local Extension Settings\wallet\sub\000003.log" "$TestDrive\other\stealer.exe"))
@@ -130,7 +148,9 @@ Describe 'TargetFilter.Evaluate' {
         $d = $f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\other\stealer.exe"))
         [string]$d.Verdict | Should Be 'Alert'
         $d.Target | Should BeNullOrEmpty
-        [string]$f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
+        # a known app is no longer trusted silently outside its own targets: reported, low severity
+        [string]$f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'CrossApp'
+        [string]$f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
     }
     It 'is case-insensitive on paths' {
         [string]$f.Evaluate((New-Ev $login.ToUpperInvariant() "$TestDrive\APP\CHROME.EXE")).Verdict | Should Be 'Allowed'

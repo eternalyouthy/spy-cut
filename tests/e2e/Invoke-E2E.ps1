@@ -21,7 +21,8 @@
       5b. relaunch and quarantine scenarios: a loader + worker pair (both stopped together); a
          per-user scheduled task (named in the report, Task Scheduler left alone, a renamed copy
          caught as a relaunch, the next run cannot start the quarantined file); a file held open
-         by another process (Deny Execute in place + move at reboot, undone by the restore);
+         by another process (Deny Execute in place, restored in place; once released, moved by the
+         watchdog's retry and restored through a held folder handle);
       6. uninstalls and verifies that nothing is left (folder, tasks, rules, our SACLs, audit
          policy, Security log size, event source, Restore shortcut);
       7. prints median / p95 latencies and writes them as JSON (default: %TEMP%, never the repo).
@@ -53,7 +54,7 @@ $pd = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicatio
 if (Test-Path -LiteralPath (Join-Path $pd 'SpyCut')) { throw 'SpyCut is installed on this machine; the E2E test refuses to touch a real install.' }
 $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
 
-foreach ($m in 'Common', 'Discovery', 'Arming', 'Lockdown', 'Restore') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Discovery', 'Arming', 'Lockdown', 'Quarantine', 'Restore') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
 $failures = New-Object Collections.Generic.List[string]
 function Check([bool]$Ok, [string]$What) {
     if ($Ok) { Write-Host "  ok   $What" -ForegroundColor Green } else { Write-Host "  FAIL $What" -ForegroundColor Red; $failures.Add($What) }
@@ -318,7 +319,7 @@ try {
     Check (@(Get-SimProcs $dir).Count -eq 0 -and -not (Test-Path -LiteralPath $exe)) 'task: the next scheduled run cannot start the quarantined image'
     Restore-Network
 
-    Step 'Locked file: Deny Execute in place + move at reboot, then undone by the false-positive restore'
+    Step 'Locked file: Deny Execute in place (no reboot-time move), false-positive restore while still locked'
     $dir = New-SimDir
     $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
     $hold = [IO.File]::Open($exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)    # no FileShare.Delete: the move fails
@@ -328,28 +329,44 @@ try {
         $q = Wait-Quarantine $exe
         Check ($null -ne $q -and $q.status -eq 'locked') "locked: status locked ($(if ($q) { $q.status } else { 'no record' }))"
         Check (Test-Path -LiteralPath $exe) 'locked: file still in place'
-        Check (Test-PendingMove $exe) 'locked: move scheduled for the next restart'
+        Check (-not (Test-PendingMove $exe)) 'locked: no reboot-time move scheduled (it would follow a swapped junction at boot)'
+        Check ($null -ne $q -and [string]$q.record.originalSddl -and [string]$q.record.originalSddl -notmatch '\(D;') 'locked: original permissions recorded before the Deny entry'
         $denied = $false
         try { $p = Start-Sim $exe 'sleep 1'; [void]$p.WaitForExit(3000); $p.Dispose() } catch { $denied = $true }
         Check $denied 'locked: the file can no longer be started (Deny Execute)'
         Restore-Network
         if ($q) {
             $qr = Restore-STQuarantinedFile -Record $q.record
-            Check ($qr.Ok) "locked: restore $(if (-not $qr.Ok) { '(' + ($qr.Problems -join '; ') + ')' })"
-            Check (-not (Test-PendingMove $exe)) 'locked: scheduled move cancelled'
-            if ((Test-PendingMove $exe) -and $ci) {
-                # Diagnostics (runner paths only): where our pair sits in the list and what the restore did.
-                $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
-                try { $all = @($k.GetValue('PendingFileRenameOperations', $null)) } finally { $k.Close() }
-                $leaf = Split-Path -Leaf $dir
-                $hits = @(for ($i = 0; $i -lt $all.Count; $i++) { if ([string]$all[$i] -like "*$leaf*") { "[$i] $($all[$i])" } })
-                Write-Host ("::notice::locked diag: {0} entries; ours: {1} | record path: {2} | exe: {3} | restore: {4}" -f $all.Count, ($hits -join ' ; '), $q.record.originalPath, $exe, (@($qr.Steps) -join '; '))
-            }
+            Check ($qr.Ok) "locked: restore in place $(if (-not $qr.Ok) { '(' + ($qr.Problems -join '; ') + ')' })"
             $started = $false
             try { $p = Start-Sim $exe 'sleep 1'; $started = $true; [void]$p.WaitForExit(5000); $p.Dispose() } catch { }
             Check $started 'locked: the file can be started again'
         }
     } finally { $hold.Dispose() }
+
+    Step 'Locked file released later: the watchdog retry moves it into quarantine; restore moves it back through a held folder handle'
+    $dir = New-SimDir
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+    $hold = [IO.File]::Open($exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $t = Invoke-Trial -N 98 -Exe $exe
+        Check $t.killed 'retry: process killed'
+        $q = Wait-Quarantine $exe
+        Check ($null -ne $q -and $q.status -eq 'locked') 'retry: status locked first'
+    } finally { $hold.Dispose() }
+    $moved = Invoke-STLocked { $st = Read-STJson $paths.State; $n = Invoke-STQuarantineRetry -State $st; if ($n) { Save-STJson -InputObject $st -Path $paths.State -Depth 12 }; $n }
+    Check ([int]$moved -ge 1) "retry: the watchdog's retry moved it ($moved)"
+    Check (-not (Test-Path -LiteralPath $exe)) 'retry: image gone from its folder'
+    $q = Wait-Quarantine $exe
+    Check ($null -ne $q -and $q.status -eq 'quarantined' -and $q.inQuarantine) "retry: record now quarantined ($(if ($q) { $q.status } else { 'no record' }))"
+    Restore-Network
+    if ($q -and $q.inQuarantine) {
+        $qr = Restore-STQuarantinedFile -Record $q.record
+        Check ($qr.Ok) "retry: restored from quarantine $(if (-not $qr.Ok) { '(' + ($qr.Problems -join '; ') + ')' })"
+        Check (Test-Path -LiteralPath $exe) 'retry: file back at its original path'
+        $sd = [SpyCut.Core.QuarantineOps]::GetSddlByPath($exe)
+        Check ([string]$sd -and [string]$sd -notmatch '\(D;') 'retry: original permissions back, no Deny entry'
+    }
 
     # The heartbeat is written every 60 s; this run is longer, so it shows whether the flush ran.
     try { $hbNow = Read-STJson $hbPath; if ($hbNow -and $hbNow.PSObject.Properties['securityLogFlush']) { $flushInfo = $hbNow.securityLogFlush } } catch { }

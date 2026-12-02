@@ -413,6 +413,39 @@ namespace SpyCut.Core
         }
     }
 
+    public static class FileLinks
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]      // FILETIME is two DWORDs: no 8-byte alignment
+        struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint Attributes; public long Created, Accessed, Written;
+            public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        /// <summary>
+        /// Hard-link count of a file; -1 if it does not exist (any more). Opens with FILE_READ_ATTRIBUTES only,
+        /// which the ReadData SACLs do not audit, and does not follow a final reparse point.
+        /// </summary>
+        public static int Count(string path)
+        {
+            const uint FILE_READ_ATTRIBUTES = 0x80, SHARE_ALL = 7, OPEN_EXISTING = 3, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+            if (string.IsNullOrEmpty(path)) return -1;
+            IntPtr h = CreateFileW(path, FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+            if (h == new IntPtr(-1))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return (err == 2 || err == 3) ? -1 : 1;      // not found = gone; access denied etc.: cannot tell, treat as one name
+            }
+            try { BY_HANDLE_FILE_INFORMATION i; return GetFileInformationByHandle(h, out i) ? (int)i.Links : 1; }
+            finally { CloseHandle(h); }
+        }
+    }
+
     public static class Acl
     {
         static readonly string[] Privileged = {

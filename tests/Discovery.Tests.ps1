@@ -239,6 +239,24 @@ Describe 'Invoke-STDiscovery on a synthetic machine' {
         $tdEsc = [regex]::Escape(($TestDrive -replace '\\', '\\'))
         foreach ($m2 in [regex]::Matches($json, '"[A-Za-z]:\\\\[^"]*"')) { $m2.Value | Should Match $tdEsc }
     }
+    It 'lets a user-hive hint widen the whitelist only inside the profile and only for per-user apps' {
+        # A user writes HKCU App Paths: chrome.exe -> a folder outside the profile with a Google-signed tool,
+        # and msedge.exe -> a folder with a Microsoft-signed shell (Edge installs per machine only).
+        New-File "$TestDrive\m\outside\tool.exe" 'SIGNED:Google LLC'
+        New-File "$TestDrive\m\shell\pwsh.exe" 'SIGNED:Microsoft Corporation'
+        New-File "$($f.LocalAppData)\Chromium2\chrome.exe" 'SIGNED:Google LLC'
+        New-File "$($f.LocalAppData)\Microsoft\Edge\User Data\Default\Preferences"; New-File "$($f.LocalAppData)\Microsoft\Edge\User Data\Default\Login Data"
+        $uh = @{ Uninstall = @(); RegRoots = @{}; AppPaths = @{
+            'chrome|a' = "$TestDrive\m\outside\tool.exe"; 'chrome|b' = "$($f.LocalAppData)\Chromium2\chrome.exe"; 'edge|a' = "$TestDrive\m\shell\pwsh.exe" } }
+        $h = @{ Machine = $noHints.Machine; Users = @{ $u.User.Sid = $uh }; Packages = @{} }
+        $r3 = Invoke-STDiscovery -Catalog $cat -Machine $m -Users @($u) -Hints $h -SigCache @{} -Verifier $stubVerifier -WritableTest { param($p) $true } -NoSearch
+        $c3 = $r3.apps | Where-Object { $_.id -eq 'chrome' }
+        @($c3.executables.patterns | Where-Object { $_ -like '*outside*' }).Count | Should Be 0
+        @($c3.executables.patterns | Where-Object { $_ -like '*Chromium2*' }).Count | Should BeGreaterThan 0
+        @($c3.warnings | Where-Object { $_ -match 'outside the profile' }).Count | Should Be 1
+        $e3 = $r3.apps | Where-Object { $_.id -eq 'edge' }
+        @($e3.executables.patterns | Where-Object { $_ -like '*shell*' }).Count | Should Be 0
+    }
     It 'skips a profile folder that is a junction' {
         $real = "$TestDrive\m\realprofile"
         New-File "$real\Preferences"; New-File "$real\Login Data"

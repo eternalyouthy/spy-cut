@@ -140,9 +140,13 @@ namespace SpyCut.Core
             // or (user whitelist) in exactly the version the user confirmed. A changed file is
             // re-verified, is still unsigned, and no longer matches the pin.
             if (s.Status != "NotSigned") return false;
-            if (!s.UserWritable) return true;
-            if (p.Kind == "user" && p.Pins != null)
+            // A user entry with pins means "only these versions", wherever the file lives.
+            if (p.Kind == "user" && p.Pins != null && p.Pins.Count > 0)
+            {
                 foreach (var pin in p.Pins) if (pin.Key == s.Ticks && pin.Value == s.Length) return true;
+                return false;
+            }
+            if (!s.UserWritable) return true;
             return false;
         }
     }
@@ -168,6 +172,9 @@ namespace SpyCut.Core
         public int TargetCount { get { return _files.Count + _filesDirs.Count + _allDirs.Count; } }
         public int PrincipalCount { get { return _principals.Count; } }
         public string[] Patterns { get { return _rawPatterns.ToArray(); } }
+
+        /// <summary>Number of names (hard links) of a file; -1 if it no longer exists. Replaceable for tests.</summary>
+        public Func<string, int> LinkCounter = FileLinks.Count;
 
         public TargetFilter() : this(new SigCache()) { }
         public TargetFilter(SigCache cache) { Cache = cache ?? new SigCache(); }
@@ -251,7 +258,14 @@ namespace SpyCut.Core
         /// <summary>Finds the target an object belongs to. filteredOut = inside an armed folder but not a sensitive name.</summary>
         public TargetHit MatchObject(string obj, out bool filteredOut)
         {
-            filteredOut = false;
+            TargetHit folder;
+            return MatchObject(obj, out filteredOut, out folder);
+        }
+
+        /// <param name="folder">when filteredOut: the armed folder the object lies in</param>
+        public TargetHit MatchObject(string obj, out bool filteredOut, out TargetHit folder)
+        {
+            filteredOut = false; folder = null;
             if (string.IsNullOrEmpty(obj)) return null;
             TargetHit hit;
             if (_files.TryGetValue(obj, out hit)) return hit;
@@ -263,6 +277,7 @@ namespace SpyCut.Core
             {
                 inArmedDir = true;
                 foreach (var r in rules) if (RuleAccepts(r, leaf)) return r.Hit;
+                if (folder == null && rules.Count > 0) folder = rules[0].Hit;
             }
             for (string d = dir; d != null; d = Path.GetDirectoryName(d))
             {
@@ -270,6 +285,7 @@ namespace SpyCut.Core
                 {
                     inArmedDir = true;
                     foreach (var r in rules) if (RuleAccepts(r, leaf)) return r.Hit;
+                    if (folder == null && rules.Count > 0) folder = rules[0].Hit;
                 }
             }
             filteredOut = inArmedDir;
@@ -301,18 +317,34 @@ namespace SpyCut.Core
             if ((e.AccessMask & 0x1) == 0) { d.Verdict = Verdict.Drop; d.Reason = "not a ReadData access"; return d; }
             d.ObjectName = PathNorm.Normalize(e.ObjectName);
             d.Image = PathNorm.Normalize(e.ProcessName);
-            bool filteredOut;
-            d.Target = MatchObject(d.ObjectName, out filteredOut);
-            if (filteredOut) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
-
+            bool filteredOut; TargetHit folder;
+            d.Target = MatchObject(d.ObjectName, out filteredOut, out folder);
             int[] procs = MatchProcess(d.Image);
+            if (filteredOut)
+            {
+                // A file in an armed folder whose name is not sensitive. The folder's own app and the global
+                // readers touch such files all the time: drop. Anyone else: a hard link to a credential store
+                // created inside the folder (it shares the store's SACL and can have any name) is exactly
+                // this case, so look at the file: more than one name, or already gone again, is an alert.
+                foreach (int id in procs) if (_global.Contains(id) || (folder != null && folder.Owner == id)) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+                int links = LinkCounter != null ? LinkCounter(d.ObjectName) : 1;
+                if (links == 1) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+                d.Target = folder;
+                d.Verdict = Verdict.Alert;
+                d.Reason = links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
+                                     : "read a file in an armed folder that was gone right after (a hard link deleted after use?)";
+                return d;
+            }
+
             SigInfo sig = procs.Length > 0 ? Cache.GetFresh(d.Image) : null;
 
             // 1) the owning app, a system/accepted reader or a user-whitelisted image
             bool anyAllowedPath = false;
             foreach (int id in procs)
             {
-                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id) || d.Target == null;
+                // Outside every target (hard link elsewhere, another tool's SACL) only the global readers are
+                // trusted silently; a known app reading it is reported as cross-app below.
+                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id);
                 if (!allowed) continue;
                 anyAllowedPath = true;
                 if (sig != null && SigCache.IsTrusted(sig, _principals[id]))

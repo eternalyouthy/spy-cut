@@ -39,9 +39,21 @@ if (-not $me.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
     exit 0
 }
 
-$single = New-Object Threading.Mutex($false, 'Global\SpyCut.RestoreUI')
-$owned = $false
-try { $owned = $single.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+# One window at a time. The mutex is for SYSTEM and Administrators only: a normal process (a surviving
+# stealer) holding a mutex of that name must not be able to keep the Restore window from opening. If the
+# name is taken by someone else's object, the window opens anyway.
+$single = $null; $owned = $false
+try {
+    $sec = New-Object Security.AccessControl.MutexSecurity
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $sec.AddAccessRule((New-Object Security.AccessControl.MutexAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), [Security.AccessControl.MutexRights]::FullControl, 'Allow')))
+    }
+    $created = $false
+    $single = New-Object Threading.Mutex($false, 'Global\SpyCut.RestoreUI', [ref]$created, $sec)
+    $owner = $single.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin 'S-1-5-18', 'S-1-5-32-544' -and -not $created) { $single.Dispose(); $single = $null; $owned = $true }     # not ours: ignore it
+} catch { $single = $null; $owned = $true }
+if ($single) { try { $owned = $single.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true } }
 if (-not $owned) { [void](Show-Box 'The SpyCut Restore window is already open.'); exit 0 }
 
 try {
@@ -332,5 +344,5 @@ try { [Windows.Forms.Application]::EnableVisualStyles(); [void]$form.ShowDialog(
 finally {
     Write-STLog INFO 'restore window closed'
     $form.Dispose()
-    if ($owned) { $single.ReleaseMutex() }; $single.Dispose()
+    if ($single) { if ($owned) { try { $single.ReleaseMutex() } catch { } }; $single.Dispose() }
 }

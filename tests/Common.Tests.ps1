@@ -145,3 +145,23 @@ Describe 'Core signature verifier' {
         [string]$r.Status | Should Not Be 'Valid'
     }
 }
+
+Describe 'Find-STReparseInside' {
+    It 'finds a junction anywhere below a folder without following it' {
+        $root = Join-Path $TestDrive 'pre'; New-Item -ItemType Directory "$root\a\b" -Force | Out-Null
+        Find-STReparseInside $root | Should BeNullOrEmpty
+        $null = & cmd.exe /c mklink /J "$root\a\b\logs" "$env:SystemRoot"
+        try { Find-STReparseInside $root | Should Match 'logs$' }
+        finally { [IO.Directory]::Delete("$root\a\b\logs", $false) }
+    }
+}
+
+Describe 'Find-STReparseInside' {
+    It 'finds a junction anywhere below a folder without following it' {
+        $root = Join-Path $TestDrive 'pre'; New-Item -ItemType Directory "$root\a\b" -Force | Out-Null
+        Find-STReparseInside $root | Should BeNullOrEmpty
+        $null = & cmd.exe /c mklink /J "$root\a\b\logs" "$env:SystemRoot"
+        try { Find-STReparseInside $root | Should Match 'logs$' }
+        finally { [IO.Directory]::Delete("$root\a\b\logs", $false) }
+    }
+}

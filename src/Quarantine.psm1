@@ -21,7 +21,15 @@ function Get-STImageFacts {
     $r = [SpyCut.Core.Authenticode]::Verify($Image)
     $f.SigStatus = [string]$r.Status; $f.Signer = $r.SignerName
     $f.UserWritable = [SpyCut.Core.Acl]::IsUserWritable($Image)
-    $f.Whitelisted = [bool]($Filter -and @($Filter.MatchProcess($Image)).Count -gt 0)
+    # Whitelisted only if a matching principal actually trusts this file (path AND signer / pin), the same
+    # rule the watcher applies. A path match alone (an unsigned file dropped into Telegram's folder) is not.
+    $f.Whitelisted = $false
+    if ($Filter) {
+        $fi = New-Object IO.FileInfo $Image
+        $si = New-Object SpyCut.Core.SigInfo
+        $si.Ticks = $fi.LastWriteTimeUtc.Ticks; $si.Length = $fi.Length; $si.Status = [string]$r.Status; $si.Signer = $r.SignerName; $si.UserWritable = $f.UserWritable
+        foreach ($id in @($Filter.MatchProcess($Image))) { if ([SpyCut.Core.SigCache]::IsTrusted($si, $Filter.GetPrincipal($id))) { $f.Whitelisted = $true; break } }
+    }
     return $f
 }
 
@@ -69,7 +77,8 @@ function Invoke-STQuarantine {
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 
     # Re-check the signature while the handle is held: the file cannot change between this check and the move.
-    $verify = [Func[string, string]] { param($p) $s = [SpyCut.Core.Authenticode]::Verify($p); if ([string]$s.Status -eq 'Valid') { 'the file is validly signed at move time; not quarantined' } else { $null } }
+    # Fails closed: only a file that is still unsigned or invalidly signed is moved.
+    $verify = [Func[string, string]] { param($p) $s = [SpyCut.Core.Authenticode]::Verify($p); switch ([string]$s.Status) { 'NotSigned' { $null } 'Invalid' { $null } 'Valid' { 'the file is validly signed at move time; not quarantined' } default { "the signature could not be checked at move time ($($s.Status)); not quarantined" } } }
     # A killed process may need a moment until its image is unmapped: retry the move a few times
     # before falling back to Deny Execute in place (which must happen only once: see below).
     $r = $null
@@ -87,20 +96,15 @@ function Invoke-STQuarantine {
         $rec.status = 'gone'; $rec.reason = $r.Error
     } elseif ($r.Locked) {
         $rec.status = 'locked'; $rec.reason = $r.Error
-        # The move never opened the file, so the original ACL was not read yet: read it now, before
-        # the Deny ACE goes on, so a false-positive restore can put back exactly what was there.
-        if (-not $rec.originalSddl) {
-            try { $rec.originalSddl = [IO.File]::GetAccessControl($Image).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Access, Owner, Group') }
-            catch { $rec.steps += "original permissions not readable: $($_.Exception.Message)" }
-        }
-        $deny = [SpyCut.Core.QuarantineOps]::DenyExecuteInPlace($Image)
-        $rec.steps += $(if ($deny) { $deny } else { 'Deny Execute (Everyone) set on the file in place' })
+        # Deny Execute through a checked handle (never by path: a folder above the file could have been swapped
+        # for a junction). The original ACL is read from the same handle before the change. No reboot-time move:
+        # MoveFileEx(DELAY_UNTIL_REBOOT) would follow such a junction at boot. The watchdog retries the move.
+        $orig = $null
+        $deny = [SpyCut.Core.QuarantineOps]::DenyExecuteByHandle($Image, [ref]$orig)
+        if ($orig -and -not $rec.originalSddl) { $rec.originalSddl = $orig }
+        $rec.steps += $(if ($deny) { $deny } else { 'Deny Execute (Everyone) set on the file in place; the watchdog retries the move every 5 minutes' })
         if (-not $rec.sha256) { try { $rec.sha256 = (Get-FileHash -LiteralPath $Image -Algorithm SHA256 -ErrorAction Stop).Hash } catch { } }
-        $name = if ($rec.sha256) { "$($rec.sha256).bin" } else { "pending-$([guid]::NewGuid().ToString('N')).bin" }
-        $dest = Join-Path $dir $name
-        $mv = [SpyCut.Core.QuarantineOps]::MoveAtReboot($Image, $dest)
-        $rec.steps += $(if ($mv) { $mv } else { "move to $dest scheduled for the next restart" })
-        $rec.quarantinePath = $dest; $rec.method = 'deny-execute + move at reboot'
+        $rec.quarantinePath = $null; $rec.method = 'deny-execute in place, move retried'
     } else {
         $rec.status = 'failed'; $rec.reason = $r.Error
     }
@@ -110,4 +114,35 @@ function Invoke-STQuarantine {
     return [pscustomobject]$rec
 }
 
-Export-ModuleMember -Function Get-STImageFacts, Get-STZoneIdentifier, Invoke-STQuarantine
+function Invoke-STQuarantineRetry {
+    <#
+        Watchdog: tries again to move files that were quarantined "locked" (Deny Execute in place). Same checks
+        as the first try (handle-checked path, still the same SHA-256, still unsigned). Updates the records in
+        $State (status quarantined, quarantinePath, steps) and returns the number moved. The original ACL
+        recorded before the Deny ACE is kept for a later restore.
+    #>
+    param([Parameter(Mandatory)]$State, $Filter)
+    $moved = 0
+    if (-not $State.PSObject.Properties['quarantine']) { return 0 }
+    $dir = (Get-STPaths).Quarantine
+    foreach ($q in @($State.quarantine)) {
+        if (-not $q -or [string]$q.status -ne 'locked') { continue }
+        $img = [string]$q.originalPath
+        if (-not $img -or -not [IO.File]::Exists($img) -or (Test-STReparseChain $img)) { continue }
+        $verify = [Func[string, string]] { param($p) $s = [SpyCut.Core.Authenticode]::Verify($p); switch ([string]$s.Status) { 'NotSigned' { $null } 'Invalid' { $null } default { "signature status $($s.Status) at move time; not quarantined" } } }
+        $r = [SpyCut.Core.QuarantineOps]::MoveByHandle($img, $dir, $verify)
+        if (-not $r.Moved) { continue }
+        if ($q.sha256 -and $r.Sha256 -ne [string]$q.sha256) {
+            $q | Add-Member -NotePropertyName steps -NotePropertyValue (@($q.steps) + "moved by the watchdog, but the file had changed since detection (SHA-256 $($r.Sha256))") -Force
+        }
+        $q.status = 'quarantined'
+        $q | Add-Member -NotePropertyName quarantinePath -NotePropertyValue $r.Destination -Force
+        $q | Add-Member -NotePropertyName method -NotePropertyValue "watchdog retry ($($r.Method))" -Force
+        $q | Add-Member -NotePropertyName steps -NotePropertyValue (@($q.steps) + "moved to $($r.Destination) by the watchdog $([datetime]::UtcNow.ToString('o'))") -Force
+        try { Save-STJson -InputObject $q -Path (Join-Path $dir "$($r.Sha256).json") } catch { }
+        $moved++
+    }
+    return $moved
+}
+
+Export-ModuleMember -Function Get-STImageFacts, Get-STZoneIdentifier, Invoke-STQuarantine, Invoke-STQuarantineRetry

@@ -17,7 +17,7 @@ param([switch]$Console)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Engine', 'Arming', 'Lockdown', 'Response') {
+foreach ($m in 'Common', 'Engine', 'Arming', 'Lockdown', 'Quarantine', 'Response') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -126,6 +126,17 @@ try {
         Write-STSystemAlert "SpyCut scheduled task(s) were deleted: $($missing -join ', '). They have been recreated." @() | Out-Null
     }
 } catch { Note "task check failed: $_" }
+
+# 5b. quarantine: files that were locked at detection (Deny Execute in place) are moved once they can be
+try {
+    Invoke-STLocked {
+        $st = Read-STJson $paths.State
+        if ($st) {
+            $n = Invoke-STQuarantineRetry -State $st
+            if ($n -gt 0) { Save-STJson -InputObject $st -Path $paths.State -Depth 12; Write-STLog INFO "watchdog: moved $n file(s) into quarantine that were locked at detection" }
+        }
+    }
+} catch { Note "quarantine retry failed: $_" }
 
 # 6. watcher liveness
 try {

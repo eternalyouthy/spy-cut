@@ -383,6 +383,24 @@ Describe 'Quarantine' {
             [IO.File]::SetAccessControl($src, $acl)
         }
     }
+    It 'refuses to act through a folder that was replaced by a junction (move, ACL change, move back)' {
+        $real = Join-Path $TestDrive 'realdir'; New-Item -ItemType Directory $real | Out-Null
+        Copy-Item $exe (Join-Path $real 'x.exe')
+        $j = Join-Path $TestDrive 'swapped'
+        $null = & cmd.exe /c mklink /J "$j" "$real"
+        try {
+            $r = [SpyCut.Core.QuarantineOps]::MoveByHandle((Join-Path $j 'x.exe'), $qdir, $null)
+            $r.Moved | Should Be $false
+            $r.Error | Should Match 'leads to'
+            Test-Path (Join-Path $real 'x.exe') | Should Be $true
+            $o = $null
+            [SpyCut.Core.QuarantineOps]::DenyExecuteByHandle((Join-Path $j 'x.exe'), [ref]$o) | Should Match 'leads to'
+            [SpyCut.Core.QuarantineOps]::ApplySddlByPath((Join-Path $j 'x.exe'), 'D:(A;;FA;;;WD)', $false) | Should Match 'leads to'
+            $q = Join-Path $qdir 'back.bin'; Copy-Item $exe $q
+            [SpyCut.Core.QuarantineOps]::MoveOutByHandle($q, (Join-Path $j 'y.exe')) | Should Match 'leads to|reparse point'
+            Test-Path (Join-Path $real 'y.exe') | Should Be $false
+        } finally { [IO.Directory]::Delete($j, $false) }
+    }
     It 'reports a file that is already gone' {
         ([SpyCut.Core.QuarantineOps]::MoveByHandle((Join-Path $TestDrive 'nope.exe'), $qdir, $null)).Gone | Should Be $true
     }

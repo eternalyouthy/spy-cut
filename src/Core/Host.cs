@@ -257,8 +257,18 @@ namespace SpyCut.Core
         [DllImport("ntdll.dll")] static extern int NtSetInformationFile(SafeFileHandle h, IntPtr iosb, IntPtr info, int len, int cls);
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveFileExW(string from, string to, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder buf, uint len, uint flags);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetKernelObjectSecurity(SafeFileHandle h, uint info, byte[] sd, uint len, out uint needed);
+        [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(SafeFileHandle h, int type, uint info, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr sd, out bool present, out IntPtr dacl, out bool defaulted);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorOwner(IntPtr sd, out IntPtr owner, out bool defaulted);
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorGroup(IntPtr sd, out IntPtr group, out bool defaulted);
 
-        [StructLayout(LayoutKind.Sequential)]
+        const uint FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000, SYNCHRONIZE = 0x00100000, FILE_ADD_FILE = 0x2, FILE_TRAVERSE = 0x20;
+        const uint OWNER_SECURITY_INFORMATION = 1, GROUP_SECURITY_INFORMATION = 2, DACL_SECURITY_INFORMATION = 4;
+        const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000, UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]      // FILETIME is two DWORDs: no 8-byte alignment
         struct BY_HANDLE_FILE_INFORMATION
         {
             public uint Attributes; public long Created; public long Accessed; public long Written; public uint Volume;
@@ -281,6 +291,165 @@ namespace SpyCut.Core
         }
 
         static string NtPath(string dos) { return dos.StartsWith(@"\\?\") ? @"\??\" + dos.Substring(4) : @"\??\" + dos; }
+
+        /// <summary>Where an open handle really points (DOS form), or null.</summary>
+        public static string FinalPath(SafeFileHandle h)
+        {
+            var sb = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);       // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+            if (n == 0 || n >= sb.Capacity) return null;
+            string p = sb.ToString();
+            if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + p.Substring(8);
+            if (p.StartsWith(@"\\?\")) return p.Substring(4);
+            return p;
+        }
+
+        public static bool SamePath(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            return string.Equals(PathNorm.Normalize(a).TrimEnd('\\'), PathNorm.Normalize(b).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Opens a path and checks that the handle really is that path. A folder above it that was swapped for a
+        /// junction (after any earlier check) makes the open land elsewhere: then the handle is closed and null
+        /// returned. The final component is never followed if it is a reparse point.
+        /// </summary>
+        public static SafeFileHandle OpenChecked(string path, uint access, uint share, bool directory, out string error)
+        {
+            uint flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;     // backup semantics: directories, and SeRestore/SeBackup apply
+            var h = CreateFileW(path, access, share, IntPtr.Zero, OPEN_EXISTING, flags, IntPtr.Zero);
+            if (h.IsInvalid) { error = "open failed (error " + Marshal.GetLastWin32Error() + ")"; h.Dispose(); return null; }
+            string fp = FinalPath(h);
+            if (!SamePath(fp, path)) { h.Dispose(); error = "the path now leads to " + (fp ?? "an unknown place") + " (a folder above it was replaced by a link?); refused"; return null; }
+            BY_HANDLE_FILE_INFORMATION bh;
+            if (GetFileInformationByHandle(h, out bh) && (bh.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { h.Dispose(); error = "the path leads to a reparse point (junction or link); refused"; return null; }
+            error = null; return h;
+        }
+
+        /// <summary>Owner, group and DACL of an open object as SDDL.</summary>
+        public static string GetSddl(SafeFileHandle h)
+        {
+            uint info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, need;
+            GetKernelObjectSecurity(h, info, null, 0, out need);
+            if (need == 0) return null;
+            var buf = new byte[need];
+            if (!GetKernelObjectSecurity(h, info, buf, need, out need)) return null;
+            return new RawSecurityDescriptor(buf, 0).GetSddlForm(AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group);
+        }
+
+        /// <summary>Applies owner/group (if present and wanted) and the DACL of an SDDL through an open handle. null or an error.</summary>
+        public static string ApplySddl(SafeFileHandle h, string sddl, bool ownerAndGroup)
+        {
+            var rsd = new RawSecurityDescriptor(sddl);
+            var bin = new byte[rsd.BinaryLength]; rsd.GetBinaryForm(bin, 0);
+            var pin = GCHandle.Alloc(bin, GCHandleType.Pinned);
+            try
+            {
+                IntPtr sd = pin.AddrOfPinnedObject(), dacl, owner, group; bool present, def;
+                GetSecurityDescriptorDacl(sd, out present, out dacl, out def);
+                GetSecurityDescriptorOwner(sd, out owner, out def);
+                GetSecurityDescriptorGroup(sd, out group, out def);
+                uint info = 0;
+                if (present) info |= DACL_SECURITY_INFORMATION | ((rsd.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0 ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+                if (ownerAndGroup && owner != IntPtr.Zero) info |= OWNER_SECURITY_INFORMATION;
+                if (ownerAndGroup && group != IntPtr.Zero) info |= GROUP_SECURITY_INFORMATION;
+                if (info == 0) return null;
+                uint rc = SetSecurityInfo(h, 1, info, owner, group, dacl, IntPtr.Zero);       // SE_FILE_OBJECT
+                return rc == 0 ? null : "SetSecurityInfo failed (error " + rc + ")";
+            }
+            finally { pin.Free(); }
+        }
+
+        static FileSystemAccessRule DenyExecute() { return new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.ExecuteFile, AccessControlType.Deny); }
+
+        /// <summary>
+        /// Deny Everyone ExecuteFile on a file that cannot be moved, through checked handles only (taking ownership
+        /// first if needed). originalSddl = owner, group and DACL before any change, for a later restore.
+        /// </summary>
+        public static string DenyExecuteByHandle(string path, out string originalSddl)
+        {
+            originalSddl = null;
+            Privileges.Enable("SeRestorePrivilege"); Privileges.Enable("SeTakeOwnershipPrivilege");
+            string err;
+            const uint ALL_SHARE = 7;
+            var h = OpenChecked(path, READ_CONTROL | WRITE_DAC | SYNCHRONIZE, ALL_SHARE, false, out err);
+            if (h == null)
+            {
+                using (var ho = OpenChecked(path, READ_CONTROL | WRITE_OWNER | SYNCHRONIZE, ALL_SHARE, false, out err))
+                {
+                    if (ho == null) return "deny-execute: " + err;
+                    originalSddl = GetSddl(ho);
+                    string e2 = ApplySddl(ho, "O:BA", true);
+                    if (e2 != null) return "deny-execute: taking ownership failed: " + e2;
+                }
+                h = OpenChecked(path, READ_CONTROL | WRITE_DAC | SYNCHRONIZE, ALL_SHARE, false, out err);
+                if (h == null) return "deny-execute (after taking ownership): " + err;
+            }
+            using (h)
+            {
+                string cur = GetSddl(h);
+                if (originalSddl == null) originalSddl = cur;
+                var fs = new FileSecurity();
+                fs.SetSecurityDescriptorSddlForm(cur, AccessControlSections.Access);
+                fs.AddAccessRule(DenyExecute());
+                return ApplySddl(h, fs.GetSecurityDescriptorSddlForm(AccessControlSections.Access), false);
+            }
+        }
+
+        /// <summary>Owner, group and DACL of a file as SDDL, read through a checked handle; null if it cannot be opened.</summary>
+        public static string GetSddlByPath(string path)
+        {
+            string err;
+            using (var h = OpenChecked(path, READ_CONTROL | SYNCHRONIZE, 7, false, out err)) { return h == null ? null : GetSddl(h); }
+        }
+
+        public static string QuarantineSddl() { return QuarantineSecurity().GetSecurityDescriptorSddlForm(AccessControlSections.Access | AccessControlSections.Owner); }
+
+        /// <summary>Puts back an ACL (SDDL) on a file in place, through a checked handle.</summary>
+        public static string ApplySddlByPath(string path, string sddl, bool ownerAndGroup)
+        {
+            Privileges.Enable("SeRestorePrivilege"); Privileges.Enable("SeTakeOwnershipPrivilege");
+            string err;
+            using (var h = OpenChecked(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER | SYNCHRONIZE, 7, false, out err))
+            {
+                if (h == null) return err;
+                return ApplySddl(h, sddl, ownerAndGroup);
+            }
+        }
+
+        /// <summary>
+        /// Moves a file from the (admin-only) quarantine folder to dest. The destination folder is opened and
+        /// checked first and held without delete sharing (it cannot be renamed or replaced meanwhile); the file
+        /// is renamed relative to that folder handle, so a junction swapped in later cannot redirect it.
+        /// </summary>
+        public static string MoveOutByHandle(string source, string dest)
+        {
+            Privileges.Enable("SeRestorePrivilege"); Privileges.Enable("SeTakeOwnershipPrivilege");
+            string err;
+            string dir = Path.GetDirectoryName(dest), leaf = Path.GetFileName(dest);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(leaf)) return "bad destination";
+            using (var hd = OpenChecked(dir, READ_CONTROL | FILE_ADD_FILE | FILE_TRAVERSE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, true, out err))
+            {
+                if (hd == null) return "destination folder: " + err;
+                using (var hf = OpenChecked(source, DELETE | READ_CONTROL | SYNCHRONIZE, FILE_SHARE_READ, false, out err))
+                {
+                    if (hf == null) return "quarantined file: " + err;
+                    // FILE_RENAME_INFORMATION { BOOLEAN ReplaceIfExists; HANDLE RootDirectory; ULONG FileNameLength; WCHAR FileName[] }
+                    byte[] name = Encoding.Unicode.GetBytes(leaf);
+                    int offRoot = IntPtr.Size, offLen = 2 * IntPtr.Size, offName = offLen + 4;
+                    var data = new byte[offName + name.Length + 2];
+                    data[0] = 0;                                                          // never replace
+                    long root = hd.DangerousGetHandle().ToInt64();
+                    if (IntPtr.Size == 8) BitConverter.GetBytes(root).CopyTo(data, offRoot); else BitConverter.GetBytes((int)root).CopyTo(data, offRoot);
+                    BitConverter.GetBytes(name.Length).CopyTo(data, offLen);
+                    name.CopyTo(data, offName);
+                    int st = SetInfo(hf, data, 10);
+                    if (st == unchecked((int)0xC00000D4)) return "the quarantine and the original folder are on different volumes; move it back by hand";
+                    return st == 0 ? null : "rename failed (NTSTATUS 0x" + st.ToString("X8") + ")";
+                }
+            }
+        }
 
         static int SetInfo(SafeFileHandle h, byte[] data, int cls)
         {
@@ -326,6 +495,8 @@ namespace SpyCut.Core
                     r.Error = "open failed (error " + err + ")";
                     return r;
                 }
+                string fp = FinalPath(h);
+                if (!SamePath(fp, source)) { r.Error = "the path now leads to " + (fp ?? "an unknown place") + " (a folder above it was replaced by a link?); not moved"; return r; }
                 BY_HANDLE_FILE_INFORMATION bh;
                 if (GetFileInformationByHandle(h, out bh) && (bh.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { r.Error = "file is a reparse point; not moved"; return r; }
                 using (var fs = new FileStream(h, FileAccess.Read))
@@ -366,41 +537,6 @@ namespace SpyCut.Core
             }
             if (r.Moved && r.Method == "copy+delete") { try { File.SetAccessControl(dest, QuarantineSecurity()); } catch { } }
             return r;
-        }
-
-        /// <summary>Adds Deny Everyone ExecuteFile to the file in place, taking ownership first if needed.</summary>
-        public static string DenyExecuteInPlace(string path)
-        {
-            Privileges.Enable("SeRestorePrivilege"); Privileges.Enable("SeTakeOwnershipPrivilege");
-            var deny = new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.ExecuteFile, AccessControlType.Deny);
-            try
-            {
-                var sec = File.GetAccessControl(path, AccessControlSections.Access);
-                sec.AddAccessRule(deny);
-                File.SetAccessControl(path, sec);
-                return null;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                try
-                {
-                    var own = new FileSecurity();
-                    own.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
-                    File.SetAccessControl(path, own);
-                    var sec = File.GetAccessControl(path, AccessControlSections.Access);
-                    sec.AddAccessRule(deny);
-                    File.SetAccessControl(path, sec);
-                    return null;
-                }
-                catch (Exception ex) { return "deny-execute failed after taking ownership: " + ex.Message; }
-            }
-            catch (Exception ex) { return "deny-execute failed: " + ex.Message; }
-        }
-
-        /// <summary>MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT): needs administrator rights.</summary>
-        public static string MoveAtReboot(string source, string dest)
-        {
-            return MoveFileExW(source, dest, 0x4) ? null : "MoveFileEx failed (error " + Marshal.GetLastWin32Error() + ")";
         }
     }
 
