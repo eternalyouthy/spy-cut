@@ -27,6 +27,13 @@ if (-not (Test-STAdmin)) { throw 'Watchdog needs elevation.' }
 $paths = Get-STPaths
 Enable-STFileLog
 Enable-STIncidentOutputs -EventLog
+# install.ps1 is replacing files right now (new DLL, old hash in config.json for a moment): skip this run.
+# A marker older than 30 minutes is from an install that died half-way and no longer counts.
+$marker = Join-Path $paths.Data 'installing.json'
+if (Test-Path -LiteralPath $marker) {
+    $age = ([datetime]::UtcNow - (Get-Item -LiteralPath $marker).LastWriteTimeUtc).TotalMinutes
+    if ($age -lt 30) { Write-STLog INFO ("watchdog: install in progress ({0:N0} min); this run skipped" -f $age); exit 0 }
+}
 $cfg = Read-STJson $paths.Config
 if (-not $cfg) { Write-STLog ERROR 'watchdog: config.json missing'; exit 3 }
 $notes = New-Object System.Collections.Generic.List[string]

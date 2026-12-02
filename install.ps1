@@ -92,6 +92,11 @@ if ($DryRun) {
 }
 
 $paths = Get-STPaths
+# While files, the core DLL and config.json are being replaced, the watchdog would see half of it (a new DLL
+# with the old hash) and raise a false tamper alert: it skips its run while this marker is fresh (30 min).
+$installMarker = Join-Path $paths.Data 'installing.json'
+function Set-InstallMarker { if (Test-Path -LiteralPath $paths.Data) { try { Save-STJson -InputObject ([pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); pid = $PID }) -Path $installMarker } catch { } } }
+Set-InstallMarker
 
 # ---------------------------------------------------------------- stop a running copy before replacing files
 if (Get-STTask 'Watcher') {
@@ -106,6 +111,7 @@ Set-STProtectedAcl -Path $paths.Root
 foreach ($d in $paths.App, $paths.Data, $paths.Logs, $paths.Reports, $paths.Quarantine) {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
+Set-InstallMarker
 if (-not (Test-STProtectedAcl -Path $paths.Root)) { throw "Could not lock down $($paths.Root)." }
 Enable-STFileLog
 $previous = Read-STJson $paths.Config
@@ -267,6 +273,7 @@ for ($i = 0; $i -lt 60; $i++) {
     $hb = Read-STJson $hbPath
     if ($hb -and $hb.pid -and [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind').ToUniversalTime() -ge $startRequested) { $ok = $true; break }
 }
+Remove-Item -LiteralPath $installMarker -Force -ErrorAction SilentlyContinue      # everything is in place: the watchdog may check again
 
 Write-Host (Format-STDiscoverySummary $cfg.discovery)
 foreach ($av in $cfg.unknownAntivirus) { Write-Host "Warning: antivirus '$av' is not in the catalog; its scans may raise alerts." -ForegroundColor Yellow }
