@@ -98,7 +98,9 @@ function New-STRestoreLinkBytes {
         $l.Arguments = $cmd.Arguments
         $l.WorkingDirectory = Split-Path -Parent $cmd.Target
         $l.Description = $Description
-        $l.IconLocation = "$(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'shell32.dll'),47"
+        # The SpyCut icon (D37); a Windows icon if it could not be drawn at install.
+        $ico = (Get-STPaths).Icon
+        $l.IconLocation = if ([IO.File]::Exists($ico)) { "$ico,0" } else { "$(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'shell32.dll'),47" }
         $l.WindowStyle = 7                                   # minimized
         $l.Save()
         $bytes = [IO.File]::ReadAllBytes($tmp)

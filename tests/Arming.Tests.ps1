@@ -165,6 +165,41 @@ Describe 'Incidents and reports' {
         $c.severity | Should Be 'low'
         (@($c.actions)[0].result) | Should Match 'no kill'
     }
+    It 'groups low-severity reads of one (image, app) pair across processes and watcher restarts' {
+        Remove-Item -LiteralPath (Join-Path (Get-STPaths).Data 'lowseen.json') -ErrorAction SilentlyContinue
+        Reset-STIncidents
+        $a = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Local State' 6001) -Mode Test
+        $a.isNew | Should Be $true
+        $b = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Local State' 6002) -Mode Test
+        $b.isNew | Should Be $false
+        $b.id | Should Be $a.id
+        $b.quiet | Should Be $true
+        Sync-STIncidentReports
+        Reset-STIncidents                                  # watcher restart / idle incident forgotten
+        $c = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Local State' 6003) -Mode Test
+        $c.isNew | Should Be $false
+        $c.id | Should Be $a.id
+        $c.eventCount | Should Be 3
+        @($c.events | ForEach-Object { $_.pid }) -join ',' | Should Be '6001,6002,6003'
+        # another app's data is its own incident
+        $d = New-Item2 'crossapp' 'X:\tg\tdata\key_datas' 6004; $d.Decision.Target.AppName = 'Telegram (TESTPC\alice)'
+        (Add-STIncidentItem -Item $d -Mode Test).isNew | Should Be $true
+        # a high-severity read by the same image is never folded into the low incident
+        (Add-STIncidentItem -Item (New-Item2 'alert' 'X:\ud\Local State' 6002) -Mode Test).isNew | Should Be $true
+    }
+    It 'opens a new low-severity incident once the quiet window is over' {
+        Reset-STIncidents
+        $a = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Web Data' 7001) -Mode Test
+        Sync-STIncidentReports
+        $p = Join-Path (Get-STPaths).Data 'lowseen.json'
+        $j = Get-Content -Raw $p | ConvertFrom-Json
+        foreach ($n in $j.PSObject.Properties) { $n.Value.notifiedUtc = [datetime]::UtcNow.AddHours(-25).ToString('o') }
+        [IO.File]::WriteAllText($p, ($j | ConvertTo-Json -Depth 4))
+        Reset-STIncidents
+        $b = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Web Data' 7002) -Mode Test
+        $b.isNew | Should Be $true
+        $b.id | Should Not Be $a.id
+    }
     Set-STInstallRootOverride $null
 }
 

@@ -67,6 +67,9 @@ try {
     $cfg = Read-STJson $paths.Config
     if ($cfg -and $cfg.PSObject.Properties['core'] -and $cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 }
     else { Import-STCore }
+    # Branding is optional: the window works without it.
+    $script:LogoOk = $false
+    try { Import-Module (Join-Path $PSScriptRoot 'Logo.psm1') -Force -DisableNameChecking; $script:LogoOk = $true } catch { Write-STLog WARN "restore window: logo not available: $_" }
 } catch {
     [void](Show-Box "SpyCut Restore could not start:`n$($_.Exception.Message)`n`nUse emergency-restore.cmd in the folder you installed SpyCut from to get the network back." 'SpyCut' 'Error')
     exit 1
@@ -157,10 +160,28 @@ function Update-Buttons {
     $read = $chkRead.Checked
     $active = Test-STLockdownActive $script:State
     $btnRestore.Enabled = $read -and $active
+    Set-PrimaryLook $btnRestore
     $btnFalse.Enabled = $read -and $a -and $a.image -and -not $a.error
     $btnOpen.Enabled = [bool]($a -and $a.txt)
     $btnKeep.Enabled = $true
 }
+
+function Set-PrimaryLook($Button) {
+    <#
+        The main action in the brand blue. White text needs the darker #0B6BCB (5.3:1); on the logo blue
+        #0090FF it would be 3.3:1, below the 4.5:1 minimum. Disabled: the plain system look, so the
+        greyed-out text stays readable.
+    #>
+    if ($Button.Enabled) {
+        $Button.FlatStyle = 'Flat'; $Button.UseVisualStyleBackColor = $false
+        $Button.BackColor = [Drawing.ColorTranslator]::FromHtml('#0B6BCB'); $Button.ForeColor = [Drawing.Color]::White
+        $Button.FlatAppearance.BorderColor = [Drawing.ColorTranslator]::FromHtml('#0B6BCB')
+    } else {
+        $Button.FlatStyle = 'Standard'; $Button.ResetBackColor(); $Button.ResetForeColor(); $Button.UseVisualStyleBackColor = $true
+    }
+}
+
+function Get-Dpi($Control) { if ($Control.PSObject.Properties['DeviceDpi']) { return [double]$Control.DeviceDpi }; return 96.0 }
 
 function Add-Decision([string]$Action, [string]$IncidentId, [string[]]$Details) {
     $d = New-STRestoreDecision -Action $Action -IncidentId $IncidentId -Details $Details
@@ -181,6 +202,7 @@ function Show-ConfirmWord([string]$Warning, [string]$Image) {
     $f = New-Object Windows.Forms.Form
     $f.Text = 'SpyCut: confirm false positive'; $f.StartPosition = 'CenterParent'; $f.FormBorderStyle = 'FixedDialog'
     $f.MinimizeBox = $false; $f.MaximizeBox = $false; $f.ClientSize = New-Object Drawing.Size(560, 250); $f.Font = $form.Font
+    if ($form.Icon) { $f.Icon = $form.Icon; $f.ShowIcon = $true }
     $l = New-Object Windows.Forms.Label
     $l.UseMnemonic = $false; $l.Location = New-Object Drawing.Point(12, 12); $l.Size = New-Object Drawing.Size(536, 150)
     $l.Text = "$(ConvertTo-STDisplayText $Image 300)`r`n`r`n$Warning`r`n`r`nType $(Get-STConfirmWord) (capital letters) to whitelist it."
@@ -285,18 +307,32 @@ function On-KeepOffline {
 
 # ------------------------------------------------------------------ window
 $form = New-Object Windows.Forms.Form
+$form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96); $form.AutoScaleMode = 'Dpi'     # sizes below are for 96 DPI
 $form.Text = 'SpyCut - Restore'
 $form.StartPosition = 'CenterScreen'
 $form.ClientSize = New-Object Drawing.Size(980, 680)
 $form.MinimumSize = New-Object Drawing.Size(760, 560)
 $form.Font = New-Object Drawing.Font('Segoe UI', 9)
 $form.TopMost = $true
+if ([IO.File]::Exists($paths.Icon)) { try { $form.Icon = New-Object Drawing.Icon($paths.Icon) } catch { Write-STLog WARN "restore window: icon not loaded: $_" } }
 
 $layout = New-Object Windows.Forms.TableLayoutPanel
-$layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(10); $layout.ColumnCount = 1; $layout.RowCount = 8
-foreach ($h in @(@('AutoSize', 0), @('Percent', 40), @('AutoSize', 0), @('Percent', 25), @('AutoSize', 0), @('Percent', 20), @('AutoSize', 0), @('AutoSize', 0))) {
+$layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(10); $layout.ColumnCount = 1; $layout.RowCount = 9
+foreach ($h in @(@('AutoSize', 0), @('AutoSize', 0), @('Percent', 40), @('AutoSize', 0), @('Percent', 25), @('AutoSize', 0), @('Percent', 20), @('AutoSize', 0), @('AutoSize', 0))) {
     [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]$h[0], [single]$h[1])))
 }
+
+# Header: the SpyCut lockup (mark + name), drawn with the same geometry as the icon, sized from the DPI.
+$header = New-Object Windows.Forms.Panel
+$header.Dock = 'Fill'; $header.Height = 40; $header.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 6)
+$header.add_Paint({ param($s, $e)
+    if (-not $script:LogoOk) { return }
+    try {
+        $k = (Get-Dpi $s) / 96.0
+        $mark = 28 * $k
+        [void](Write-STLogoLockup -Graphics $e.Graphics -MarkPx $mark -X 0 -Y (($s.ClientSize.Height - $mark) / 2))
+    } catch { }
+})
 
 $lblStatus = New-Object Windows.Forms.Label
 $lblStatus.UseMnemonic = $false; $lblStatus.AutoSize = $true; $lblStatus.MaximumSize = New-Object Drawing.Size(950, 0)
@@ -331,9 +367,10 @@ $btnFalse = New-Object Windows.Forms.Button; $btnFalse.Text = 'False positive: r
 $btnKeep = New-Object Windows.Forms.Button; $btnKeep.Text = 'Keep offline'; $btnKeep.AutoSize = $true
 $buttons.Controls.AddRange(@($btnRestore, $btnFalse, $btnKeep))
 
-$layout.Controls.Add($lblStatus, 0, 0); $layout.Controls.Add($lvAlerts, 0, 1); $layout.Controls.Add($row, 0, 2)
-$layout.Controls.Add($txtDetails, 0, 3); $layout.Controls.Add($lblQ, 0, 4); $layout.Controls.Add($lvQ, 0, 5)
-$layout.Controls.Add($chkRead, 0, 6); $layout.Controls.Add($buttons, 0, 7)
+$layout.Controls.Add($header, 0, 0)
+$layout.Controls.Add($lblStatus, 0, 1); $layout.Controls.Add($lvAlerts, 0, 2); $layout.Controls.Add($row, 0, 3)
+$layout.Controls.Add($txtDetails, 0, 4); $layout.Controls.Add($lblQ, 0, 5); $layout.Controls.Add($lvQ, 0, 6)
+$layout.Controls.Add($chkRead, 0, 7); $layout.Controls.Add($buttons, 0, 8)
 $form.Controls.Add($layout)
 
 function Invoke-Safely([scriptblock]$Action) {

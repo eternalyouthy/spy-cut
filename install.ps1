@@ -6,6 +6,7 @@
     Run from an elevated Windows PowerShell 5.1 prompt in the repository folder. It:
       * creates %ProgramData%\SpyCut (SYSTEM + Administrators only) and copies the code there
       * compiles the C# core once (SpyCut.Core.dll) and records its SHA-256
+      * draws the application icon (spycut.ico) from src\LogoGeometry.psd1
       * discovers apps for every user profile and verifies their executables' signatures
       * turns on File System and Process Creation success auditing and command-line logging,
         and adds audit SACLs to the discovered files
@@ -136,6 +137,16 @@ try {
     $core.loadMode = 'inmemory'; $core.note = $_.Exception.Message
 }
 Import-STCore      # in-memory copy for this installer session
+
+Write-Step 'Drawing the application icon (spycut.ico)'
+try {
+    Import-Module (Join-Path $repo 'src\Logo.psm1') -Force -DisableNameChecking
+    [void](Save-STLogoIcon -Path $paths.Icon)
+    Write-Host "  $($paths.Icon)"
+} catch {
+    Write-Warn "could not draw the icon ($($_.Exception.Message)); the Restore window and shortcut use a Windows icon."
+    Write-STLog WARN "icon not drawn: $_"
+}
 
 # ---------------------------------------------------------------- discovery
 Write-Step 'Discovering apps for every user profile (this verifies signatures, may take a minute)'

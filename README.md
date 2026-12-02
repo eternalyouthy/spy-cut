@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/spycut-lockup-dark.svg">
+    <img src="assets/logo/spycut-lockup.svg" alt="SpyCut" width="240">
+  </picture>
+</p>
+
 # SpyCut
 
 A Windows tripwire against commodity infostealers (Lumma, RedLine, Vidar, StealC and
@@ -188,8 +195,8 @@ Nothing is hidden, and `uninstall.ps1` undoes all of it:
 
 * **Install folder.** `%ProgramData%\SpyCut`, accessible only to SYSTEM and
   Administrators. It holds a copy of the scripts, `app\bin\SpyCut.Core.dll` (compiled
-  locally from `src\Core\*.cs`), `data\` (config, state, signature cache, heartbeat), `logs\`
-  and `reports\`.
+  locally from `src\Core\*.cs`), `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`),
+  `data\` (config, state, signature cache, heartbeat), `logs\` and `reports\`.
 * **Audit policy.** The *File System* subcategory gets *Success* auditing (by GUID, so it
   works on any language). `SCENoApplyLegacyAuditPolicy` is set to 1, so legacy category
   policy cannot override it. The previous values are restored on uninstall.
@@ -269,7 +276,10 @@ are always cut off. If the adapter fallback is used, no exemption works at all.
    signature is wrong or the check times out, it reports. A file-system watcher also
    pre-verifies new versions as soon as an updater writes them.
 4. A validly signed *other* known app reading the data (for example Edge importing from
-   Chrome) is reported with low severity, never as a full alert.
+   Chrome) is reported with low severity, never as a full alert. Repeated reads by the same
+   program of the same app's data (a browser started again and again with fresh profiles by
+   automation) are grouped: one report and one message box per pair and 24 hours; later reads
+   only add to that report in `%ProgramData%\SpyCut\reports`.
 5. The watchdog re-applies:
    * SACLs that apps drop when they rewrite a file;
    * the audit policy and the tasks.
@@ -347,6 +357,9 @@ Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md)
   only elevated **and** with `SPYCUT_E2E=1`. CI sets this on its throw-away runner.
 * Foreground watcher for debugging (elevated, with the `Watcher` task stopped):
   `Watcher.ps1 -Console` in `%ProgramData%\SpyCut\app\src`.
+* Logo: the sources are in `assets/logo` (SVG) and `src/LogoGeometry.psd1`; how they are built
+  and the font licence: [docs/LOGO.md](docs/LOGO.md). `tools/render-logo-preview.ps1` renders
+  the icon at every size to `%TEMP%` for a visual check.
 * Privacy: this repository must never contain data from a developer's machine. Read
   [CONTRIBUTING.md](CONTRIBUTING.md) before your first commit.
 

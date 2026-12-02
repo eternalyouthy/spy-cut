@@ -26,12 +26,62 @@ $script:MessageBoxEnabled = $false    # real WTSSendMessage boxes: only the watc
 $script:DesktopCache = @{}
 $script:EventSource = 'SpyCut'
 $script:RestoreShortcut = $null      # name of the Restore shortcut (from the pipeline options), for the report text
+# Low severity (a signed known app reading another app's data) is grouped per (image, app), not per process:
+# a browser started over and over with fresh profiles (automation, headless screenshots) reads the other
+# browser's files at every start. One report + one message box per pair and window; later reads only grow it.
+$script:LowQuietHours = 24
+$script:LowSeen = $null              # key -> @{ id; notifiedUtc } (data\lowseen.json, survives watcher restarts)
 
 function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
 function ConvertTo-STIso($dt) { if ($null -eq $dt) { return $null }; $d = [datetime]$dt; if ($d -eq [datetime]::MinValue) { return $null }; return $d.ToUniversalTime().ToString('o') }
 
 function Get-STIncidents { return @($script:Incidents.Values) }
-function Reset-STIncidents { $script:Incidents = @{} }
+function Reset-STIncidents { $script:Incidents = @{}; $script:LowSeen = $null }
+
+function Get-STLowKey {
+    param($Item)
+    $d = $Item.Decision
+    $img = if ($d -and $d.Image) { $d.Image } else { $Item.Event.ProcessName }
+    $app = if ($d -and $d.Target) { $d.Target.AppName } else { '' }
+    return "low|$(([string]$img).ToLowerInvariant())|$app"
+}
+
+function Get-STLowSeenPath { return (Join-Path (Get-STPaths).Data 'lowseen.json') }
+
+function Get-STLowSeen {
+    if ($null -eq $script:LowSeen) {
+        $script:LowSeen = @{}
+        try {
+            $j = Read-STJson (Get-STLowSeenPath)
+            if ($j) { foreach ($p in $j.PSObject.Properties) { $script:LowSeen[$p.Name] = $p.Value } }
+        } catch { Write-STLog WARN "lowseen.json unreadable, starting empty: $($_.Exception.Message)" }
+    }
+    return $script:LowSeen
+}
+
+function Set-STLowSeen {
+    param([string]$Key, [string]$Id)
+    $m = Get-STLowSeen
+    $m[$Key] = [pscustomobject]@{ id = $Id; notifiedUtc = [datetime]::UtcNow.ToString('o') }
+    $out = [ordered]@{}
+    foreach ($k in @($m.Keys)) {
+        $age = try { ([datetime]::UtcNow - [datetime]::Parse([string]$m[$k].notifiedUtc, $null, 'RoundtripKind').ToUniversalTime()).TotalHours } catch { 1e9 }
+        if ($age -lt $script:LowQuietHours) { $out[$k] = $m[$k] } else { $m.Remove($k) }
+    }
+    try { Save-STJson -InputObject ([pscustomobject]$out) -Path (Get-STLowSeenPath) -Depth 4 } catch { Write-STLog WARN "lowseen.json not saved: $($_.Exception.Message)" }
+}
+
+function Find-STQuietLowIncident {
+    <# The low-severity incident of this (image, app) pair still inside its quiet window, or $null. #>
+    param([string]$Key)
+    $s = (Get-STLowSeen)[$Key]
+    if (-not $s) { return $null }
+    try { $age = ([datetime]::UtcNow - [datetime]::Parse([string]$s.notifiedUtc, $null, 'RoundtripKind').ToUniversalTime()).TotalHours } catch { return $null }
+    if ($age -ge $script:LowQuietHours) { return $null }
+    $inc = Find-STIncidentById ([string]$s.id)
+    if ($inc -and [string]$inc.key -ne $Key) { $script:Incidents.Remove([string]$inc.key); $inc.key = $Key; $script:Incidents[$Key] = $inc }
+    return $inc
+}
 function Enable-STIncidentOutputs {
     <# Side effects outside the install folder are off by default (tests, tools); the watcher enables them. #>
     param([switch]$Desktop, [switch]$EventLog, [switch]$MessageBox)
@@ -172,26 +222,30 @@ function New-STIncident {
 function Add-STIncidentItem {
     <# Adds a pump item (alert / crossapp / verify-failed / relaunch) to its incident. Returns the incident; .isNew on first event. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, [switch]$NoReportFile)
-    $key = Get-STIncidentKey $Item
     $sev = Get-STSeverity $Item.Type
+    $key = if ($sev -eq 'low') { Get-STLowKey $Item } else { Get-STIncidentKey $Item }
     $e = $Item.Event; $d = $Item.Decision
     $t = if ($d) { $d.Target } else { $null }
     $isRelaunch = $Item.Type -eq 'relaunch'
     $obj = if ($isRelaunch) { $e.NewProcessName } elseif ($d -and $d.ObjectName) { $d.ObjectName } else { $e.ObjectName }
     $evt = [pscustomobject][ordered]@{
         timeUtc = ConvertTo-STIso $e.TimeUtc; recordId = $e.RecordId; type = $Item.Type
-        object = $obj; app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
+        pid = $(if ($isRelaunch) { $e.NewProcessId } else { $e.ProcessId }); object = $obj; app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
         reason = $Item.Message; live = $e.Live
     }
 
     $inc = $script:Incidents[$key]
     if (-not $inc -and $isRelaunch -and $Item.Hot) { $inc = Find-STIncidentById ([string]$Item.Hot.IncidentId) }
+    if (-not $inc -and $sev -eq 'low') { $inc = Find-STQuietLowIncident $key }
     $isNew = $false
     if (-not $inc) {
         $isNew = $true
         $inc = New-STIncident -Item $Item -Mode $Mode -Key $key -Severity $sev -NoReportFile:$NoReportFile
         $script:Incidents[$key] = $inc
+        if ($sev -eq 'low' -and $inc.reportBase) { Set-STLowSeen -Key $key -Id $inc.id }
     }
+    # A grouped low-severity incident only grows in the install folder: no new Desktop copy, no message box.
+    if ($sev -eq 'low' -and -not $isNew) { $inc | Add-Member -NotePropertyName quiet -NotePropertyValue $true -Force }
     if ($isRelaunch) {
         $rr = ConvertFrom-STResponse $Item.Response
         $inc.relaunches = @($inc.relaunches) + [pscustomobject][ordered]@{
@@ -450,7 +504,7 @@ function Format-STIncidentText {
     }
     & $L ''
     & $L "4. TIMELINE ($($i.eventCount) event(s); first $(@($i.events).Count) listed)"
-    foreach ($e in @($i.events)) { & $L "   $(& $loc $e.timeUtc)  $($e.type)  $($e.object)" ; if ($e.reason) { & $L "        reason: $($e.reason)" } }
+    foreach ($e in @($i.events)) { $ep = Get-Prop $e 'pid'; & $L "   $(& $loc $e.timeUtc)  $($e.type)  $(if ($ep) { "PID $ep  " })$($e.object)" ; if ($e.reason) { & $L "        reason: $($e.reason)" } }
     foreach ($x in @(Get-Prop $i 'relaunches' @())) {
         & $L "   $(& $loc $x.timeUtc)  RELAUNCH  PID $($x.pid) $($x.image)"
         & $L "        started by: $($x.creatorImage) (PID $($x.creatorPid)) - $($x.mechanism)"
@@ -498,7 +552,7 @@ function Format-STIncidentText {
 
 function Get-STIncidentJson {
     param([Parameter(Mandatory)]$Incident)
-    $copy = $Incident | Select-Object -Property * -ExcludeProperty dirty, written, isNew, reportBase, notified
+    $copy = $Incident | Select-Object -Property * -ExcludeProperty dirty, written, isNew, reportBase, notified, quiet
     return ($copy | ConvertTo-Json -Depth 8)
 }
 
@@ -531,7 +585,7 @@ function Write-STIncidentReport {
     try { [void](Invoke-STLocked -Script $write -TimeoutMs 10000); $done = $true } catch [UnauthorizedAccessException] { }
     if (-not $done) { & $write }
     $text = $out.text; $jsonText = $out.json
-    if ($script:DesktopEnabled) { try { Publish-STIncidentToDesktops -Incident $Incident -Text $text -Json $jsonText } catch { Write-STLog ERROR "desktop copy failed: $_" } }
+    if ($script:DesktopEnabled -and -not (Get-Prop $Incident 'quiet' $false)) { try { Publish-STIncidentToDesktops -Incident $Incident -Text $text -Json $jsonText } catch { Write-STLog ERROR "desktop copy failed: $_" } }
     $Incident.dirty = $false; $Incident.written = $true
 }
 
@@ -755,6 +809,8 @@ function Invoke-STIncidentPipeline {
     }
     $inc.verdict = Get-STVerdictLine $inc
     Write-STIncidentReport $inc
+    # Low severity: the Desktop copy above is final; later reads of the same pair only update the install folder.
+    if ($inc.severity -eq 'low') { $inc | Add-Member -NotePropertyName quiet -NotePropertyValue $true -Force }
     return $inc
 }
 

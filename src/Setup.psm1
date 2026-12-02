@@ -19,6 +19,7 @@ function Copy-STAppFiles {
         @{ From = 'src';      Filter = '*.psm1'; To = 'src' },
         @{ From = 'src';      Filter = '*.ps1';  To = 'src' },
         @{ From = 'src';      Filter = '*.json'; To = 'src' },
+        @{ From = 'src';      Filter = '*.psd1'; To = 'src' },      # LogoGeometry.psd1
         @{ From = 'src\Core'; Filter = '*.cs';   To = 'src\Core' },
         @{ From = '.';        Filter = '*.ps1';  To = '.' },
         @{ From = '.';        Filter = '*.cmd';  To = '.' }      # emergency-restore.cmd

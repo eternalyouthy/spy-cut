@@ -59,6 +59,7 @@ function Get-STPaths {
         State      = Join-Path $root 'data\state.json'
         SigCache   = Join-Path $root 'data\sigcache.json'
         CoreDll    = Join-Path $root 'app\bin\SpyCut.Core.dll'
+        Icon       = Join-Path $root 'spycut.ico'                # drawn at install (src\Logo.psm1), never shipped
     }
 }
 
