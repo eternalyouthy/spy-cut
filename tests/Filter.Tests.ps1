@@ -152,6 +152,16 @@ Describe 'TargetFilter.Evaluate' {
         [string]$f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'CrossApp'
         [string]$f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
     }
+    It 'treats a file moved below the app''s own armed folder (audit entry travelled with it) as the app''s data' {
+        $moved = "$ud\BrowserMetrics\BrowserMetrics-1A2B.pma"
+        $d = $f.Evaluate((New-Ev $moved "$TestDrive\app\chrome.exe"))
+        [string]$d.Verdict | Should Be 'Allowed'
+        # nobody else gains anything from it
+        [string]$f.Evaluate((New-Ev $moved "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Alert'
+        [string]$f.Evaluate((New-Ev $moved "$TestDrive\edge\msedge.exe")).Verdict | Should Be 'CrossApp'
+        # the direct children of the folder still go through the name filter as before
+        [string]$f.Evaluate((New-Ev "$ud\Last Version" "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Drop'
+    }
     It 'is case-insensitive on paths' {
         [string]$f.Evaluate((New-Ev $login.ToUpperInvariant() "$TestDrive\APP\CHROME.EXE")).Verdict | Should Be 'Allowed'
     }

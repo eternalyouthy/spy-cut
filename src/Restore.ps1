@@ -4,7 +4,7 @@
     or stay offline.
 
 .DESCRIPTION
-    Started from the randomly named Desktop shortcut that install.ps1 creates. It runs elevated:
+    Started from the "SpyCut" Desktop shortcut that install.ps1 creates. It runs elevated:
     the Windows (UAC) prompt on the secure desktop is the gate a stealer cannot click through.
 
       * "Restore network" reverts exactly what the lockdown changed (firewall rules, network

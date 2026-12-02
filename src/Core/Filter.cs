@@ -292,6 +292,22 @@ namespace SpyCut.Core
             return null;
         }
 
+        /// <summary>
+        /// The "this folder and files" target whose subtree holds obj below its direct children, or null.
+        /// Apps create a file next to the armed files and then move it into a subfolder (Chrome's
+        /// User Data\BrowserMetrics): the audit entry travels with the file, so it is audited outside
+        /// every target. For the folder's own app that is still its own data.
+        /// </summary>
+        public TargetHit OwnerTreeOf(string obj)
+        {
+            if (string.IsNullOrEmpty(obj)) return null;
+            string dir = Path.GetDirectoryName(obj);
+            List<DirRule> rules;
+            for (string d = dir != null ? Path.GetDirectoryName(dir) : null; d != null; d = Path.GetDirectoryName(d))
+                if (_filesDirs.TryGetValue(d, out rules) && rules.Count > 0) return rules[0].Hit;
+            return null;
+        }
+
         /// <summary>Principals whose executable patterns match the image path (cached per path).</summary>
         public int[] MatchProcess(string image)
         {
@@ -337,14 +353,16 @@ namespace SpyCut.Core
             }
 
             SigInfo sig = procs.Length > 0 ? Cache.GetFresh(d.Image) : null;
+            TargetHit tree = d.Target == null ? OwnerTreeOf(d.ObjectName) : null;
 
             // 1) the owning app, a system/accepted reader or a user-whitelisted image
             bool anyAllowedPath = false;
             foreach (int id in procs)
             {
                 // Outside every target (hard link elsewhere, another tool's SACL) only the global readers are
-                // trusted silently; a known app reading it is reported as cross-app below.
-                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id);
+                // trusted silently; a known app reading it is reported as cross-app below. Exception: a file
+                // below the app's own armed folder (moved there with its audit entry) is the app's own data.
+                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id) || (tree != null && tree.Owner == id);
                 if (!allowed) continue;
                 anyAllowedPath = true;
                 if (sig != null && SigCache.IsTrusted(sig, _principals[id]))

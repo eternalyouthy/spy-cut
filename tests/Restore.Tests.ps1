@@ -45,6 +45,33 @@ Describe 'Shortcut name' {
         Test-STShortcutName 'Maple Harbor 4' | Should Be $false
         Test-STShortcutName '' | Should Be $false
     }
+    It 'accepts the plain default name "SpyCut" and nothing like it' {
+        Get-STDefaultShortcutName | Should Be 'SpyCut'
+        Test-STShortcutName 'SpyCut' | Should Be $true
+        Test-STShortcutName 'SpyCut2' | Should Be $false
+        Test-STShortcutName 'SpyCut\..\x' | Should Be $false
+    }
+}
+
+Describe 'Shortcut install never replaces a file of the user''s own' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\SpyCut')
+    New-Item -ItemType Directory -Path (Join-Path $TestDrive 'pd\SpyCut\data') -Force | Out-Null
+    $desk = Join-Path $TestDrive 'DeskOwn'; New-Item -ItemType Directory -Path $desk -Force | Out-Null
+    $mine = Join-Path $desk 'SpyCut.lnk'
+    $tg = @([pscustomobject]@{ userSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; user = 'TESTPC\alice'; path = $mine; skip = $null })
+    It 'skips the Desktop that already has a different SpyCut.lnk, and writes where there is none' {
+        $sh = New-Object -ComObject WScript.Shell; $l = $sh.CreateShortcut($mine); $l.TargetPath = "$env:SystemRoot\notepad.exe"; $l.Save()
+        $r = @(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg)
+        $r[0].ok | Should Be $false
+        $r[0].error | Should Match 'already there'
+        Test-STOurShortcut $mine | Should Be $false
+        Remove-Item -LiteralPath $mine
+        $r = @(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg)
+        $r[0].ok | Should Be $true
+        Test-STOurShortcut $mine | Should Be $true
+        (@(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg))[0].ok | Should Be $true    # its own link is replaced
+    }
+    Set-STInstallRootOverride $null
 }
 
 Describe 'Shortcut file' {

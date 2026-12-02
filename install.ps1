@@ -13,8 +13,8 @@
       * offers to enlarge the Security log (only with your consent; restored on uninstall)
       * pre-creates the network lockdown firewall rules (DISABLED until a detection in Armed mode)
       * registers the event source "SpyCut" in the Application log
-      * puts a randomly named Restore shortcut on every user's Desktop (it opens the elevated
-        Restore window after a lockdown; the name is shown once at the end)
+      * puts a "SpyCut" Restore shortcut on every user's Desktop (it opens the elevated Restore
+        window after a lockdown; -RandomRestoreShortcut gives it a random innocuous name instead)
       * registers three SYSTEM tasks (Watcher, Watchdog, Rediscover) and starts the watcher
     Everything is undone by uninstall.ps1.
 
@@ -42,8 +42,11 @@
     Never prompt: third-party readers only via -AcceptReaders, Security log only via -SecurityLogSizeMB.
 .PARAMETER SearchBudgetSec
     Time budget for the bounded search for portable apps (default 20 s).
+.PARAMETER RandomRestoreShortcut
+    Give the Restore shortcut a random, innocuous name (e.g. "Maple Harbor 47") instead of "SpyCut".
+    An existing random name is kept.
 .PARAMETER NewRestoreShortcut
-    Give the Restore shortcut a new random name (the old shortcuts are removed).
+    Like -RandomRestoreShortcut, but always a new random name (the old shortcuts are removed).
 #>
 [CmdletBinding()]
 param(
@@ -56,6 +59,7 @@ param(
     [ValidateRange(-1, 4096)][int]$SecurityLogSizeMB = 0,
     [switch]$NonInteractive,
     [ValidateRange(0, 300)][int]$SearchBudgetSec = 20,
+    [switch]$RandomRestoreShortcut,
     [switch]$NewRestoreShortcut
 )
 Set-StrictMode -Version 2.0
@@ -212,7 +216,10 @@ try {
 
 Write-Step "Restore shortcut on every user's Desktop"
 $oldName = if ($resp.PSObject.Properties['restoreShortcut']) { [string]$resp.restoreShortcut } else { '' }
-$newName = if ($NewRestoreShortcut -or -not (Test-STShortcutName $oldName)) { New-STShortcutName } else { $oldName }
+$default = Get-STDefaultShortcutName
+$newName = if ($NewRestoreShortcut) { New-STShortcutName }
+           elseif ($RandomRestoreShortcut) { if ((Test-STShortcutName $oldName) -and $oldName -ne $default) { $oldName } else { New-STShortcutName } }
+           else { $default }
 $resp | Add-Member -NotePropertyName restoreShortcut -NotePropertyValue $newName -Force
 $oldLinks = if ($state0 -and $state0.PSObject.Properties['restoreShortcuts']) { @($state0.restoreShortcuts) } else { @() }
 if ($oldName -and $oldName -ne $newName) { foreach ($l in @(Remove-STRestoreShortcuts -Records $oldLinks -Name $oldName)) { Write-Host "  $l" } }
@@ -304,7 +311,7 @@ Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   
 Write-Host ''
 if (@($shortcuts | Where-Object { $_.ok }).Count) {
     Write-Host "RESTORE SHORTCUT: after a lockdown, double-click  '$newName'  on your Desktop (it asks for administrator rights)." -ForegroundColor Cyan
-    Write-Host '  Its name is random on purpose and is shown only now. A new name: install.ps1 -NewRestoreShortcut' -ForegroundColor Cyan
+    if ($newName -ne $default) { Write-Host '  Its name is random on purpose and is shown only now. A new name: install.ps1 -NewRestoreShortcut' -ForegroundColor Cyan }
 }
 Write-Host 'EMERGENCY (false positive, no Restore shortcut): double-click emergency-restore.cmd in this folder,' -ForegroundColor Yellow
 Write-Host "or from an elevated prompt: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $paths.App 'emergency-restore.ps1')`"" -ForegroundColor Yellow

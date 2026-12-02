@@ -8,7 +8,8 @@
     * False positive: whitelist the image (path + signer; unsigned images only in the exact
       version the user confirmed, see the "pin") and, if it was quarantined, put it back with its
       original ACL and Mark-of-the-Web.
-    * The Desktop shortcut: random innocuous name, launches Restore.ps1 elevated.
+    * The Desktop shortcut: named "SpyCut" (or a random innocuous name on request), launches
+      Restore.ps1 elevated.
 
     Everything read from reports and state.json is untrusted data: it is only displayed (as
     plain text) or compared, never executed.
@@ -55,9 +56,14 @@ function New-STShortcutName {
     return '{0} {1} {2:D2}' -f $w1, $w2, (10 + (& $pick 90))
 }
 
+$script:DefaultShortcutName = 'SpyCut'
+
+function Get-STDefaultShortcutName { return $script:DefaultShortcutName }
+
 function Test-STShortcutName {
+    <# The plain default name, or a random one ("Maple Harbor 47"). Nothing else: the name becomes a file name. #>
     param([string]$Name)
-    return [bool]($Name -and $Name -match '^[A-Za-z]+ [A-Za-z]+ \d{2}$')
+    return [bool]($Name -and ($Name -ceq $script:DefaultShortcutName -or $Name -match '^[A-Za-z]+ [A-Za-z]+ \d{2}$'))
 }
 
 # ------------------------------------------------------------------ the .lnk file
@@ -152,12 +158,17 @@ function Install-STRestoreShortcuts {
         Creates the shortcut on every user's Desktop. Returns records for state.json
         ([{userSid, user, path, ok, error}]); the caller stores them so uninstall removes exactly these.
     #>
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)][string]$Name, [object[]]$Targets)      # $Targets: tests only (default: every user profile)
     if (-not (Test-STShortcutName $Name)) { throw "invalid shortcut name: $Name" }
     $bytes = New-STRestoreLinkBytes
     $out = @()
-    foreach ($t in Get-STShortcutTargets -Name $Name) {
+    if (-not $PSBoundParameters.ContainsKey('Targets')) { $Targets = @(Get-STShortcutTargets -Name $Name) }
+    foreach ($t in $Targets) {
         if (-not $t.path) { $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $null; ok = $false; error = $t.skip }; continue }
+        # A shortcut of the user's own with that name (e.g. "SpyCut.lnk" to the repository) is never replaced.
+        if ([IO.File]::Exists($t.path) -and -not (Test-STOurShortcut $t.path)) {
+            $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $null; ok = $false; error = "a different file named $(Split-Path -Leaf $t.path) is already there" }; continue
+        }
         $err = Write-STShortcutFile -Path $t.path -Bytes $bytes
         $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $t.path; ok = (-not $err); error = $err }
     }
@@ -668,7 +679,7 @@ function Add-STFalsePositiveWhitelist {
 }
 
 Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Set-STLinkRunAsFlag,
-    Test-STLinkRunAsFlag, New-STRestoreLinkBytes, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
+    Test-STLinkRunAsFlag, Get-STDefaultShortcutName, New-STRestoreLinkBytes, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
     Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
     New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
     New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair, Get-STInheritedSddl,

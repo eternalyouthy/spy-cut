@@ -75,7 +75,8 @@ That is what test 4 measures.
    * Deny Execute in place, plus a move scheduled for the next restart;
    * the Restore window shows "blocked in place";
    * False positive undoes both, and after a reboot the file is still there.
-6. `install.ps1 -NewRestoreShortcut`: the old shortcuts disappear, new ones appear.
+6. `install.ps1 -NewRestoreShortcut`: the `SpyCut` shortcuts disappear, randomly named ones
+   appear; `install.ps1` without it brings `SpyCut` back.
    `uninstall.ps1`: all shortcuts are gone.
 
 ## 4. Exfiltration race

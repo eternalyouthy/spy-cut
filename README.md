@@ -19,7 +19,7 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 > Detection, response and restore work: discovery, audit SACLs, the event watcher, the
 > watchdog and, in `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop
 > report and the alert message box, plus the [Restore window](#after-an-alert-the-restore-window)
-> behind a randomly named Desktop shortcut. The default is still **Test mode**: every
+> behind the "SpyCut" Desktop shortcut. The default is still **Test mode**: every
 > detection gets a report (in `SpyCut reports` on the Desktop) and a message box, but nothing is killed or blocked.
 > CI runs an Armed-mode cycle (install, kill, lockdown, report, quarantine, restore,
 > uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
@@ -133,12 +133,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 ### After an alert: the Restore window
 
-At the end of install SpyCut shows the name of a shortcut it put on every user's Desktop,
-for example `Maple Harbor 47`. The name is random on purpose, so a stealer looking for
-"SpyCut" or "Restore" on the Desktop finds nothing obvious. Obscurity is not security,
-though: the real gate is the Windows (UAC) prompt, which a program cannot click for you.
-`install.ps1 -NewRestoreShortcut` picks a new name. At logon, a missing shortcut is put back
-for logged-on users.
+Install puts a shortcut named **SpyCut** on every user's Desktop. The gate is the Windows
+(UAC) prompt it asks for, which a program cannot click for you. If you prefer a name that
+does not stand out, `install.ps1 -RandomRestoreShortcut` gives it a random innocuous one
+(for example `Maple Harbor 47`, shown once at the end of install; `-NewRestoreShortcut`
+picks another). That is obscurity, not security. An existing file of yours with the same
+name is never replaced. At logon, a missing shortcut is put back for logged-on users.
 
 Double-click it and confirm the UAC prompt. The window lists the alerts (newest first) and
 the quarantined files (original path, SHA-256, signature). **Open report**, read it, then
@@ -221,7 +221,8 @@ Nothing is hidden, and `uninstall.ps1` undoes all of it:
 * **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
   used only in Armed mode.
 
-* **Restore shortcut** (`<random words> NN.lnk`) on the Desktop of every user profile.
+* **Restore shortcut** (`SpyCut.lnk`, or `<random words> NN.lnk` with `-RandomRestoreShortcut`)
+  on the Desktop of every user profile.
   It starts `%ProgramData%\SpyCut\app\src\Restore.ps1` elevated. Uninstall removes it, but
   only links that really point at that script.
 

@@ -18,7 +18,7 @@
     "quarantine": true,
     "keepRdpFromLan": false,
     "firewallRules": [ "SpyCut block outbound", "SpyCut block inbound" ],
-    "restoreShortcut": "Amber Willow 42",
+    "restoreShortcut": "SpyCut",
     "securityLogFlushMs": 100
   },
   "whitelist": { "acceptedReaders": [ "veeam" ], "user": [] },

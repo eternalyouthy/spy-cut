@@ -686,3 +686,21 @@ Restore shortcut, got lost between them.
 * The name is plain on purpose: the user has to recognise it at a glance. It is not a secret;
   a file grabber that reads Desktop text files could read the reports either way, and they hold
   nothing a stealer does not already know about itself.
+
+## D40 — The Restore shortcut is called "SpyCut"; Chrome's moved metrics files
+
+**Shortcut name.** The shortcut used to get a random innocuous name ("Maple Harbor 47") so a
+stealer scanning the Desktop would not spot it. In use, the owner did not recognise it as
+SpyCut's, which defeats its purpose: it is the one thing a person must find after a lockdown.
+The name never protected anything (the UAC prompt is the gate; any program reading the `.lnk`
+sees what it starts), so the default is now plainly `SpyCut`. The random name stays available
+with `install.ps1 -RandomRestoreShortcut` (`-NewRestoreShortcut` picks another one). Install
+never replaces a different file of that name on a Desktop: a shortcut of the user's own called
+`SpyCut.lnk` is left alone and that Desktop is reported as skipped.
+
+**Chrome's BrowserMetrics.** Field test on Windows 11: Chrome creates `BrowserMetrics-*.pma` in
+`User Data` (armed "this folder and files") and then moves it into `User Data\BrowserMetrics`.
+The audit entry travels with a moved file, so Chrome's own later reads were audited outside
+every target and reported as a cross-app read. The filter now treats a file below the direct
+children of an app's own armed folder as that app's data, for that app only; every other
+process is judged as before (non-owner: alert; another signed app: cross-app).
