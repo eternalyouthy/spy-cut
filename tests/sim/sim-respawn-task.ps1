@@ -18,9 +18,10 @@
 .PARAMETER Target
     File to read. Default: the current user's Chrome "Login Data".
 #>
-param([string]$Target = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Login Data'), [int]$WaitSeconds = 8)
+param([string]$Target, [int]$WaitSeconds = 8)
 $ErrorActionPreference = 'Stop'
-if (-not (Test-Path -LiteralPath $Target)) { throw "Target not found: $Target (use -Target with a monitored file)" }
+if (-not $Target) { $Target = & (Join-Path $PSScriptRoot 'Find-LoginData.ps1') }
+if (-not $Target -or -not (Test-Path -LiteralPath $Target)) { throw "Target not found: $Target (use -Target with a monitored file)" }
 $exe = & (Join-Path $PSScriptRoot 'New-SuspectExe.ps1')
 $dir = Split-Path -Parent $exe
 $name = 'SpyCut-sim-' + [guid]::NewGuid().ToString('N').Substring(0, 8)

@@ -159,9 +159,8 @@ if ($Mode -eq 'Child') {
     Start-Sleep -Seconds 2
 }
 
-$rel = @{ chrome = 'Google\Chrome\User Data'; edge = 'Microsoft\Edge\User Data'; brave = 'BraveSoftware\Brave-Browser\User Data' }[$Browser]
-$src = Join-Path $env:LOCALAPPDATA "$rel\Default\Login Data"
-if (-not (Test-Path -LiteralPath $src)) { throw "No $Browser Login Data for this user." }
+$src = & (Join-Path $PSScriptRoot 'Find-LoginData.ps1') -Browser $Browser          # Default, then Profile 1, 2, ...
+if (-not $src) { throw "No $Browser Login Data for this user." }
 $fs = New-Object IO.FileStream($src, 'Open', 'Read', 'ReadWrite, Delete')
 try { $b = New-Object byte[] 4096; [void]$fs.Read($b, 0, $b.Length) } finally { $fs.Dispose() }     # read, keep nothing
 $t = [datetime]::UtcNow

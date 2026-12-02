@@ -20,9 +20,10 @@
 .PARAMETER Seconds
     How long the pair lives without SpyCut (default 60).
 #>
-param([string]$Target = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Login Data'), [int]$Seconds = 60, [switch]$Keep)
+param([string]$Target, [int]$Seconds = 60, [switch]$Keep)
 $ErrorActionPreference = 'Stop'
-if (-not (Test-Path -LiteralPath $Target)) { throw "Target not found: $Target (use -Target with a monitored file)" }
+if (-not $Target) { $Target = & (Join-Path $PSScriptRoot 'Find-LoginData.ps1') }
+if (-not $Target -or -not (Test-Path -LiteralPath $Target)) { throw "Target not found: $Target (use -Target with a monitored file)" }
 $exe = & (Join-Path $PSScriptRoot 'New-SuspectExe.ps1')
 $dir = Split-Path -Parent $exe
 Write-Host "Test program: $exe (unsigned)"

@@ -21,8 +21,9 @@ param([ValidateSet('chrome', 'edge', 'brave')][string]$Browser = 'chrome', [int]
 $ErrorActionPreference = 'Stop'
 $rel = @{ chrome = 'Google\Chrome\User Data'; edge = 'Microsoft\Edge\User Data'; brave = 'BraveSoftware\Brave-Browser\User Data' }[$Browser]
 $ud = Join-Path $env:LOCALAPPDATA $rel
-$src = Join-Path $ud 'Default\Login Data'
-if (-not (Test-Path -LiteralPath $src)) { throw "No $Browser profile with Login Data for this user." }
+$src = & (Join-Path $PSScriptRoot 'Find-LoginData.ps1') -Browser $Browser          # Default, then Profile 1, 2, ...
+if (-not $src) { throw "No $Browser profile with Login Data for this user." }
+Write-Host "Using $src"
 
 $dst = Join-Path ([IO.Path]::GetTempPath()) ('st-sim-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $dst | Out-Null
