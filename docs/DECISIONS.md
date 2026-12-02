@@ -644,6 +644,11 @@ so every start got its own Desktop report and message box: several per minute.
   `%ProgramData%\SpyCut\spycut.ico` with System.Drawing (16, 20, 24, 32, 40, 48, 64 and 256 px,
   each a PNG; the ICO container is written by hand). Uninstall deletes it with the install
   folder. If drawing fails, the window and the shortcut use a Windows icon.
+* **The icon file is readable by Users** (SYSTEM and Administrators full control, Users read,
+  not inherited); the install folder itself stays closed. Explorer draws the shortcut's icon as
+  the logged-on user: with the folder's SYSTEM + Administrators ACL it could not read the file
+  and showed a blank icon. Users open it by its full path (traverse checking is bypassed for
+  everyone by default). An icon reveals nothing and cannot be changed by them.
 * **Icon shape:** a rounded ink tile (radius 22 %) with the shield on it, paper on top and blue
   below, about 12 % margin. A bare shield on a transparent background disappears on one of the
   taskbar themes; the tile reads on both.

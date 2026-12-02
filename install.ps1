@@ -142,7 +142,8 @@ Write-Step 'Drawing the application icon (spycut.ico)'
 try {
     Import-Module (Join-Path $repo 'src\Logo.psm1') -Force -DisableNameChecking
     [void](Save-STLogoIcon -Path $paths.Icon)
-    Write-Host "  $($paths.Icon)"
+    Set-STPublicReadAcl -Path $paths.Icon          # Explorer reads it as the user to draw the Restore shortcut's icon
+    Write-Host "  $($paths.Icon) (readable by users; the folder stays closed)"
 } catch {
     Write-Warn "could not draw the icon ($($_.Exception.Message)); the Restore window and shortcut use a Windows icon."
     Write-STLog WARN "icon not drawn: $_"

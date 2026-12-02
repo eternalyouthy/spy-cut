@@ -165,3 +165,29 @@ Describe 'Find-STReparseInside' {
         finally { [IO.Directory]::Delete("$root\a\b\logs", $false) }
     }
 }
+
+Describe 'Set-STPublicReadAcl (the icon users must be able to read)' {
+    It 'leaves exactly SYSTEM and Administrators with full control and Users with read only, not inherited' {
+        $f = Join-Path $TestDrive 'pub.ico'; [IO.File]::WriteAllBytes($f, [byte[]](0, 0, 1, 0))
+        Set-STPublicReadAcl -Path $f
+        $acl = Get-Acl -LiteralPath $f
+        $acl.AreAccessRulesProtected | Should Be $true
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        (@($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ',') | Should Be 'S-1-5-18,S-1-5-32-544,S-1-5-32-545'
+        $users = @($rules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })
+        foreach ($r in $users) {
+            $r.AccessControlType | Should Be 'Allow'
+            ($r.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadData) | Should Not Be 0
+            ($r.FileSystemRights -band ([Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions)) | Should Be 0
+        }
+        [IO.File]::ReadAllBytes($f).Length | Should Be 4
+    }
+    AfterEach {
+        # give the test file back to the caller (as its owner), so TestDrive can be cleaned up
+        $f = Join-Path $TestDrive 'pub.ico'
+        if ([IO.File]::Exists($f)) { $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; & icacls.exe $f /grant "*${me}:F" | Out-Null }
+    }
+    It 'refuses something that is not a file' {
+        { Set-STPublicReadAcl -Path (Join-Path $TestDrive 'missing.ico') } | Should Throw
+    }
+}

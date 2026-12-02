@@ -497,6 +497,26 @@ function Find-STReparseInside {
     return $null
 }
 
+function Set-STPublicReadAcl {
+    <#
+        One file in the protected install folder that every user may READ (the icon: Explorer draws the
+        Restore shortcut's icon as the logged-on user). SYSTEM and Administrators keep full control,
+        Users get read only; inheritance is removed so nothing else applies. The folder stays closed:
+        users open the file by its full path (traverse checking is bypassed for everyone by default).
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not [IO.File]::Exists($Path)) { throw "not a file: $Path" }
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { throw "refusing a link: $Path" }
+    $out = & icacls.exe $Path /inheritance:r /grant:r "*$($script:Sid.System):F" "*$($script:Sid.Administrators):F" '*S-1-5-32-545:RX' 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${Path}: $out" }
+    # Drop any other explicit entry; DACL only (Get-Acl / Set-Acl would also rewrite the SACL and need SeSecurityPrivilege).
+    $acl = [IO.File]::GetAccessControl($Path, [Security.AccessControl.AccessControlSections]::Access); $dirty = $false
+    foreach ($ace in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+        if (@($script:Sid.System, $script:Sid.Administrators, 'S-1-5-32-545') -notcontains $ace.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($ace); $dirty = $true }
+    }
+    if ($dirty) { [IO.File]::SetAccessControl($Path, $acl) }
+}
+
 function Test-STProtectedAcl {
     <# True if only SYSTEM and Administrators hold any access to the folder and it is not inheriting. #>
     param([Parameter(Mandatory)][string]$Path)
