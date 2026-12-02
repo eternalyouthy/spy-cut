@@ -66,6 +66,14 @@ try {
         Set-STCmdLineLogging 1
         Write-STSystemAlert 'Command-line logging for process creation was turned off. It has been turned back on.' @() | Out-Null
     }
+    # Without "force subcategory settings", a legacy category policy (GPO, secpol) silently overrides the
+    # subcategories: 4663/4688 stop although the subcategory settings above still read as on.
+    $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+    $sce = Get-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -ErrorAction SilentlyContinue
+    if (-not $sce -or [int]$sce.SCENoApplyLegacyAuditPolicy -ne 1) {
+        Set-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -Value 1 -Type DWord
+        Write-STSystemAlert 'The "force audit policy subcategory settings" option was turned off. It has been turned back on.' @('Without it a legacy audit policy can silently stop the events SpyCut relies on.') | Out-Null
+    }
 } catch { Note "audit policy check failed: $_" }
 
 # 3b. lockdown firewall rules
@@ -126,6 +134,15 @@ try {
     $running = $task -and $task.State -eq 4
     $age = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.utc, $null, 'RoundtripKind')).TotalSeconds } else { [double]::MaxValue }
     $uptimeH = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind')).TotalHours } else { 0 }
+    if ($running -and $age -gt 180) {
+        # Right after a resume from sleep the heartbeat is old although the watcher is fine (this task has
+        # StartWhenAvailable and runs at once). The watcher writes one every 60 s: look again before killing it.
+        Start-Sleep -Seconds 75
+        $hb = Read-STJson (Get-STHeartbeatPath)
+        $age = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.utc, $null, 'RoundtripKind')).TotalSeconds } else { [double]::MaxValue }
+        $task = Get-STTask 'Watcher'; $running = $task -and $task.State -eq 4
+        $uptimeH = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind')).TotalHours } else { 0 }
+    }
     if (-not $running -or $age -gt 180) {
         Write-STLog WARN ("watchdog: watcher {0} (heartbeat age {1:N0} s); restarting" -f $(if ($running) { 'hung' } else { 'not running' }), $age)
         Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'

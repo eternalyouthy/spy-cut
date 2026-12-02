@@ -136,6 +136,36 @@ Describe 'Field test summary' {
         $s.logGroups[0].count | Should Be 2
     }
 
+    It 'counts a probe reported only from the backlog (no live response) as missed' {
+        $rd = $T0.AddHours(3)
+        $late = [pscustomobject]@{ id = 'L1'; isProbe = $true; image = $Probe; severity = 'high'; kind = 'alert'; live = $false
+                                   firstUtc = $rd.ToString('o'); eventUtc = ''; startUtc = ''; eventToReceiveMs = $null; targets = @() }
+        $s = Get-FTSummary -Samples (New-Healthy) -Probes @([pscustomobject]@{ readUtc = $rd.ToString('o') }) -Incidents @($late) -NowUtc $now
+        $s.numbers.probesMissed | Should Be 1
+        $s.probes[0].note | Should Match 'backlog'
+        $s.numbers.detectionsOtherThanProbes | Should Be 0
+    }
+
+    It 'does not count sleep as active time, nor a restart right after it as unexpected' {
+        $smp = @((New-Sample -Min 0 -ProcId 1 -Extra @{ watcherUpHours = 1 }), (New-Sample -Min 10 -ProcId 1 -Extra @{ watcherUpHours = 1.2 }),
+                 (New-Sample -Min 490 -ProcId 2 -Extra @{ watcherUpHours = 0.1; received4663 = 0; cpuSec = 0 }),
+                 (New-Sample -Min 500 -ProcId 2 -Extra @{ watcherUpHours = 0.3; received4663 = 300; cpuSec = 1.2 }))
+        $s = Get-FTSummary -Samples $smp -NowUtc $T0.AddHours(9)
+        $s.numbers.watcherRestartsUnexpected | Should Be 0
+        $s.numbers.watcherRestartsAfterSleep | Should Be 1
+        $s.numbers.events4663PerMin | Should Be 30
+        $s.numbers.cpuPercentAvg | Should Be 0.2
+    }
+
+    It 'judges the Security log history only on samples taken while the log was full' {
+        $smp = @(New-Healthy -Hours 4)
+        $smp[0].secLogHistoryHours = 2          # just cleared, not full: no verdict from this one
+        foreach ($x in $smp[10..($smp.Count - 1)]) { $x.secLogFileMB = 255; $x.secLogHistoryHours = 80 }
+        $s = Get-FTSummary -Samples $smp -NowUtc $T0.AddHours(4)
+        $s.numbers.securityLogHistoryHoursMin | Should Be 80
+        ($s.look -join "`n") | Should Not Match 'Security log keeps only'
+    }
+
     It 'reports no samples as a failure instead of throwing' {
         $s = Get-FTSummary -Samples @()
         ($s.fail -join '') | Should Match 'No samples'
@@ -148,6 +178,31 @@ Describe 'Field test summary' {
         $txt | Should Match 'Result: PASS'
         $txt | Should Match 'For the README \(numbers only\): hours=48'
         $txt | Should Match 'detected after 70 ms'
+    }
+}
+
+Describe 'Field test probe log' {
+    It 'reads plausible tick values only, sorted and unique' {
+        $a = [datetime]::new(2026, 12, 1, 8, 0, 0, [DateTimeKind]::Utc).Ticks; $b = $a + 10000000
+        $t = "$b`r`n$a`r`n$a`r`ngarbage`r`n-5`r`n99`r`n"
+        $r = @(ConvertFrom-FTProbeLog -Text $t)
+        $r.Count | Should Be 2
+        $r[0] | Should Be $a
+        @(ConvertFrom-FTProbeLog -Text $null).Count | Should Be 0
+    }
+    It 'refuses to delete a probe folder with another name' {
+        $d = Join-Path $TestDrive 'not-the-probe'; New-Item -ItemType Directory $d | Out-Null
+        Remove-FTProbeDir $d
+        Test-Path $d | Should Be $true
+    }
+    It 'deletes only the probe files and keeps a folder that holds anything else' {
+        $d = Join-Path $TestDrive 'x\spycut-probe'; New-Item -ItemType Directory $d -Force | Out-Null
+        Set-Content (Join-Path $d 'reads.log') '1'; Set-Content (Join-Path $d 'keep.txt') 'k'
+        Remove-FTProbeDir $d
+        Test-Path (Join-Path $d 'reads.log') | Should Be $false
+        Test-Path (Join-Path $d 'keep.txt') | Should Be $true
+        Remove-Item (Join-Path $d 'keep.txt'); Remove-FTProbeDir $d
+        Test-Path $d | Should Be $false
     }
 }
 

@@ -13,6 +13,7 @@
       suspect.exe read <file> <sec>           read the file once (locally), then sleep
       suspect.exe readmark <file> <mark> <sec> read the file once, write the UTC time of the read
                                               (ticks) to <mark>, then sleep (latency tests)
+      suspect.exe readlog <file> <log> <sec>  like readmark, but APPENDS the time as a line (field test)
       suspect.exe respawn <sec> [child args]  keep a copy of itself running (default child: sleep <sec>);
                                               start a new one whenever the previous copy dies
 
@@ -21,7 +22,9 @@
     Full path of the compiled exe.
 #>
 param([string]$Directory = (Join-Path ([IO.Path]::GetTempPath()) ('st-suspect-' + [guid]::NewGuid().ToString('N').Substring(0, 8))),
-      [string]$Name = 'suspect.exe')
+      [string]$Name = 'suspect.exe',
+      # A Windows program instead of a console one: no window when a task starts it in a user session.
+      [switch]$NoConsole)
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $Directory)) { New-Item -ItemType Directory -Path $Directory -Force | Out-Null }
 $exe = Join-Path $Directory $Name
@@ -56,6 +59,12 @@ public static class Suspect
                 if (a.Length > 2) sec = int.Parse(a[2]);
                 try { using (var f = new FileStream(a[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { var b = new byte[4096]; f.Read(b, 0, b.Length); } }
                 catch (Exception ex) { Console.Error.WriteLine(ex.Message); }
+            }
+            else if (mode == "readlog")
+            {
+                if (a.Length > 3) sec = int.Parse(a[3]);
+                using (var f = new FileStream(a[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { var b = new byte[4096]; f.Read(b, 0, b.Length); }
+                File.AppendAllText(a[2], DateTime.UtcNow.Ticks.ToString() + "\r\n");
             }
             else if (mode == "readmark")
             {
@@ -92,5 +101,5 @@ public static class Suspect
 }
 '@
 if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
-Add-Type -TypeDefinition $src -OutputAssembly $exe -OutputType ConsoleApplication
+Add-Type -TypeDefinition $src -OutputAssembly $exe -OutputType $(if ($NoConsole) { 'WindowsApplication' } else { 'ConsoleApplication' })
 return $exe

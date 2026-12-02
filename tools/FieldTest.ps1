@@ -112,7 +112,49 @@ function ConvertTo-FTIncident {
         isProbe = [bool]($ProbeExe -and [string]::Equals($img, $ProbeExe, [StringComparison]::OrdinalIgnoreCase))
         eventUtc = [string](Get-FTProp $r 'eventUtc'); startUtc = [string](Get-FTProp $r 'startUtc')
         eventToReceiveMs = Get-FTProp $r 'eventToReceiveMs'; receiveToStartMs = Get-FTProp $r 'receiveToStartMs'
+        live = [bool](Get-FTProp $ReportJson 'liveDetection' $true)
+        desktopCopies = @(@(Get-FTProp $ReportJson 'desktopCopies' @()) | ForEach-Object { [string](Get-FTProp $_ 'path') } | Where-Object { $_ })
     }
+}
+
+function ConvertFrom-FTProbeLog {
+    <# Probe log text -> UTC ticks (Int64), sorted, unique; anything that is not a plausible tick count is ignored. #>
+    param([AllowNull()][string]$Text)
+    if (-not $Text) { return @() }
+    $min = [datetime]::new(2020, 1, 1).Ticks; $max = [datetime]::new(2100, 1, 1).Ticks
+    $out = foreach ($l in ($Text -split "`r?`n")) {
+        $v = 0L
+        if ([int64]::TryParse($l.Trim(), [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -gt $min -and $v -lt $max) { $v }
+    }
+    return @($out | Sort-Object -Unique)
+}
+
+function Read-FTSmallText([string]$Path, [int]$MaxBytes) {
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { $n = [int][math]::Min($fs.Length, $MaxBytes); $b = New-Object byte[] $n; $r = $fs.Read($b, 0, $n); return [Text.Encoding]::ASCII.GetString($b, 0, $r) }
+    finally { $fs.Dispose() }
+}
+
+function Test-FTReparseChain([string]$Path) {
+    <# True if the path or any of its parents is a junction / symbolic link (never delete through one). #>
+    $p = $Path
+    while ($p) {
+        try { if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint)) { return $true } } catch { }
+        $parent = [IO.Path]::GetDirectoryName($p); if ($parent -eq $p) { break }; $p = $parent
+    }
+    return $false
+}
+
+function Remove-FTProbeDir([string]$Dir) {
+    <# Deletes only the probe's own files, then the folder if it is empty; never recurses, never through a junction. #>
+    if (-not $Dir -or -not ([IO.Path]::GetFileName($Dir)).Equals('spycut-probe', [StringComparison]::OrdinalIgnoreCase)) { return }
+    if (-not [IO.Directory]::Exists($Dir)) { return }
+    if (Test-FTReparseChain $Dir) { Write-Host "Not deleting $Dir`: it is (or lies behind) a junction or symbolic link." -ForegroundColor Yellow; return }
+    foreach ($n in $script:ProbeName, 'last-read.txt', 'reads.log') {
+        $f = Join-Path $Dir $n
+        if ([IO.File]::Exists($f) -and -not ([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint)) { [IO.File]::Delete($f) }
+    }
+    try { [IO.Directory]::Delete($Dir, $false) } catch { Write-Host "Left $Dir (it holds other files)." -ForegroundColor Yellow }
 }
 
 function Get-FTMemorySlope {
@@ -160,7 +202,9 @@ function Get-FTSummary {
     $dead = @($inst | Where-Object { -not (Get-FTProp $_ 'watcherAlive' $false) })
     $n.watcherDownSamples = $dead.Count
     if ($dead.Count) { $fail.Add("Watcher not running in $($dead.Count) of $($inst.Count) sample(s) (first at $([string]$dead[0].utc)).") }
-    $wr = 0; $unexpected = 0
+    # A gap much longer than the sample interval means the PC slept or was off (the task did not run).
+    $gapSec = 3 * [math]::Max(1, $SampleMinutes) * 60
+    $wr = 0; $unexpected = 0; $afterGap = 0
     for ($i = 1; $i -lt $inst.Count; $i++) {
         $a = $inst[$i - 1]; $b = $inst[$i]
         if (-not (Get-FTProp $a 'pid') -or -not (Get-FTProp $b 'pid')) { continue }
@@ -168,11 +212,13 @@ function Get-FTSummary {
             $wr++
             $sameBoot = [string](Get-FTProp $a 'bootUtc') -eq [string](Get-FTProp $b 'bootUtc')
             $upHours = [double](Get-FTProp $a 'watcherUpHours' 0)
-            if ($sameBoot -and $upHours -lt 23) { $unexpected++ }
+            $gap = ((ConvertTo-FTUtc $b.utc) - (ConvertTo-FTUtc $a.utc)).TotalSeconds -gt $gapSec
+            if ($sameBoot -and $upHours -lt 23) { if ($gap) { $afterGap++ } else { $unexpected++ } }
         }
     }
-    $n.watcherRestarts = $wr; $n.watcherRestartsUnexpected = $unexpected
+    $n.watcherRestarts = $wr; $n.watcherRestartsUnexpected = $unexpected; $n.watcherRestartsAfterSleep = $afterGap
     if ($unexpected) { $look.Add("$unexpected watcher restart(s) before the planned 24 h restart and without a Windows restart: look for ERROR lines and tamper reports around then.") }
+    if ($afterGap) { $look.Add("$afterGap watcher restart(s) right after the PC slept or was off: the watchdog restarted a watcher whose heartbeat was old after the resume (fixed in later builds; check the SpyCut log).") }
 
     # ---- memory / handles / CPU, per watcher process
     $alive = @($inst | Where-Object { (Get-FTProp $_ 'watcherAlive' $false) -and $null -ne (Get-FTProp $_ 'privateMB') })
@@ -200,12 +246,13 @@ function Get-FTSummary {
             if ([string]$a.pid -ne [string]$b.pid) { continue }
             $dt = ((ConvertTo-FTUtc $b.utc) - (ConvertTo-FTUtc $a.utc)).TotalSeconds
             if ($dt -le 0) { continue }
+            $over += [math]::Max(0.0, [double](Get-FTProp $b 'overflow' 0) - [double](Get-FTProp $a 'overflow' 0))
+            $errs += [math]::Max(0.0, [double](Get-FTProp $b 'errors' 0) - [double](Get-FTProp $a 'errors' 0))
+            if ($dt -gt $gapSec) { continue }          # slept in between: wall time is not active time
             $ca = Get-FTProp $a 'cpuSec'; $cb = Get-FTProp $b 'cpuSec'
             if ($null -ne $ca -and $null -ne $cb) { $cpu.Add([math]::Max(0.0, ([double]$cb - [double]$ca) / $dt * 100)) }
             $e63 += [math]::Max(0.0, [double](Get-FTProp $b 'received4663' 0) - [double](Get-FTProp $a 'received4663' 0))
             $e88 += [math]::Max(0.0, [double](Get-FTProp $b 'received4688' 0) - [double](Get-FTProp $a 'received4688' 0))
-            $over += [math]::Max(0.0, [double](Get-FTProp $b 'overflow' 0) - [double](Get-FTProp $a 'overflow' 0))
-            $errs += [math]::Max(0.0, [double](Get-FTProp $b 'errors' 0) - [double](Get-FTProp $a 'errors' 0))
             $mins += $dt / 60
         }
         if ($cpu.Count) { $n.cpuPercentAvg = [math]::Round(($cpu | Measure-Object -Average).Average, 2); $n.cpuPercentMax = [math]::Round(($cpu | Measure-Object -Maximum).Maximum, 2) }
@@ -223,12 +270,15 @@ function Get-FTSummary {
     $flushOff = @($alive | Where-Object { (Get-FTProp $_ 'flushRunning' $true) -eq $false })
     $n.flushOffSamples = $flushOff.Count
     if ($flushOff.Count) { $fail.Add("Security-log flush not running in $($flushOff.Count) sample(s): $([string](Get-FTProp $flushOff[-1] 'flushStopped' 'no reason given'))") }
-    $hist = @($inst | ForEach-Object { Get-FTProp $_ 'secLogHistoryHours' } | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
-    if ($hist.Count) {
-        $n.securityLogHistoryHoursMin = [math]::Round(($hist | Measure-Object -Minimum).Minimum, 1)
-        $n.securityLogMaxMB = (@($inst | ForEach-Object { [double](Get-FTProp $_ 'secLogMaxMB' 0) }) | Measure-Object -Maximum).Maximum
-        # Only meaningful once the log has filled: a fresh log always holds little history.
-        $full = @($inst | Where-Object { [double](Get-FTProp $_ 'secLogFileMB' 0) -ge 0.9 * [double](Get-FTProp $_ 'secLogMaxMB' 1) })
+    $withHist = @($inst | Where-Object { $null -ne (Get-FTProp $_ 'secLogHistoryHours') })
+    if ($withHist.Count) {
+        $n.securityLogMaxMB = (@($withHist | ForEach-Object { [double](Get-FTProp $_ 'secLogMaxMB' 0) }) | Measure-Object -Maximum).Maximum
+        # Only meaningful once the log has filled (a log that was cleared or is still filling says nothing
+        # about how much history it can hold): judge the samples taken while it was full.
+        $full = @($withHist | Where-Object { [double](Get-FTProp $_ 'secLogFileMB' 0) -ge 0.9 * [double](Get-FTProp $_ 'secLogMaxMB' 1) })
+        $n.securityLogFull = [bool]$full.Count
+        $pool = if ($full.Count) { $full } else { $withHist }
+        $n.securityLogHistoryHoursMin = [math]::Round((@($pool | ForEach-Object { [double]$_.secLogHistoryHours }) | Measure-Object -Minimum).Minimum, 1)
         if ($full.Count -and $n.securityLogHistoryHoursMin -lt 24) { $look.Add("The Security log keeps only $($n.securityLogHistoryHoursMin) h of history at $($n.securityLogMaxMB) MB: consider a larger size.") }
     }
     $loss = @($inst | ForEach-Object { [int](Get-FTProp $_ 'saclLossTotal' 0) })
@@ -254,12 +304,17 @@ function Get-FTSummary {
     $used = @{}
     foreach ($rd in $reads) {
         $match = $null
+        $late = $null
         foreach ($inc in $probeInc) {
             if ($used.ContainsKey($inc.id)) { continue }
             $ev = ConvertTo-FTUtc $(if (Get-FTProp $inc 'eventUtc') { $inc.eventUtc } else { $inc.firstUtc })
-            if ($ev -and $ev -ge $rd.AddSeconds(-10) -and $ev -le $rd.AddSeconds(120)) { $match = $inc; break }
+            if (-not $ev -or $ev -lt $rd.AddSeconds(-10) -or $ev -gt $rd.AddSeconds(120)) { continue }
+            # Reported from the backlog after a watcher restart (no live response): the tripwire was blind then.
+            if (-not (Get-FTProp $inc 'startUtc') -or (Get-FTProp $inc 'live' $true) -eq $false) { if (-not $late) { $late = $inc }; continue }
+            $match = $inc; break
         }
-        $row = [ordered]@{ readUtc = $rd.ToString('o'); detected = $false; readToDetectMs = $null; eventToReceiveMs = $null; incident = $null }
+        $row = [ordered]@{ readUtc = $rd.ToString('o'); detected = $false; readToDetectMs = $null; eventToReceiveMs = $null; incident = $null; note = $null }
+        if (-not $match -and $late) { $used[$late.id] = 1; $row.incident = $late.id; $row.note = 'reported only later from the event backlog: the watcher was not running' }
         if ($match) {
             $used[$match.id] = 1
             $row.detected = $true; $row.incident = $match.id; $row.eventToReceiveMs = Get-FTProp $match 'eventToReceiveMs'
@@ -346,7 +401,7 @@ function Format-FTReport {
     if (@($Summary.probes).Count) {
         $o.Add('Probes:')
         foreach ($p in $Summary.probes) {
-            $st = if ($p.detected -eq $true) { "detected after $($p.readToDetectMs) ms (delivery $($p.eventToReceiveMs) ms)" } elseif ($null -eq $p.detected) { 'pending' } else { 'NOT DETECTED' }
+            $st = if ($p.detected -eq $true) { "detected after $($p.readToDetectMs) ms (delivery $($p.eventToReceiveMs) ms)" } elseif ($null -eq $p.detected) { 'pending' } else { 'NOT DETECTED' + $(if (Get-FTProp $p 'note') { " ($($p.note))" } else { '' }) }
             $o.Add("  $($p.readUtc)  $st")
         }
         $o.Add('')
@@ -358,7 +413,7 @@ function Format-FTReport {
     }
     $readme = @()
     foreach ($k in 'hours', 'privateMBFirst', 'privateMBLast', 'privateMBPerHour', 'cpuPercentAvg', 'events4663PerMin', 'events4688PerMin', 'probeReadToDetectMsMedian', 'probeReadToDetectMsP95', 'detectionsOtherThanProbes') {
-        if ($n.PSObject.Properties[$k]) { $readme += "$k=$($n.$k)" }
+        if ($n.PSObject.Properties[$k] -and $null -ne $n.$k -and [string]$n.$k -ne '') { $readme += "$k=$($n.$k)" }
     }
     $o.Add('For the README (numbers only): ' + ($readme -join ', '))
     return $o.ToArray()
@@ -455,8 +510,8 @@ function New-FTSampleTaskXml([string]$Script, [int]$Minutes) {
 
 function New-FTProbeTaskXml([string]$UserSid, [string]$Exe, [string]$Target, [string]$Mark, [int]$Hours, [switch]$S4U) {
     foreach ($v in $Exe, $Target, $Mark) { if ($v.Contains('"')) { throw "Path must not contain quotes: $v" } }
-    $arguments = "readmark `"$Target`" `"$Mark`" 2"
-    $start = (Get-Date).AddMinutes(30).ToString('yyyy-MM-ddTHH:mm:ss')
+    $arguments = "readlog `"$Target`" `"$Mark`" 2"
+    $start = (Get-Date).AddMinutes(30).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
 @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -550,7 +605,14 @@ function Invoke-FTSample {
                     if ($seen.ContainsKey($id)) { continue }
                     $json = Join-Path $rd "$id.json"
                     if ($f.Extension -eq '.txt' -and (Test-Path -LiteralPath $json)) { continue }   # handled with its JSON
-                    if ($f.Extension -eq '.txt') { $newTamper++; $seen[$id] = 1; continue }
+                    if ($f.Extension -eq '.txt') {
+                        # A .txt without .json is a tamper / health report, or an incident whose JSON is not written
+                        # yet: decide only once the file is settled, and by its header.
+                        if (([datetime]::UtcNow - $f.LastWriteTimeUtc).TotalSeconds -lt 30) { continue }
+                        $head = ''; try { $head = @(Get-Content -LiteralPath $f.FullName -TotalCount 1 -ErrorAction Stop)[0] } catch { continue }
+                        if ([string]$head -like 'SpyCut ALERT  (tamper / health)*') { $newTamper++ } else { $prob.Add("report ${id}: text without JSON") }
+                        $seen[$id] = 1; continue
+                    }
                     if ($f.Extension -ne '.json') { continue }
                     # A report is rewritten for a few seconds after the detection: take it once it is 30 s old.
                     if (([datetime]::UtcNow - $f.LastWriteTimeUtc).TotalSeconds -lt 30) { continue }
@@ -595,14 +657,20 @@ function Invoke-FTSample {
         } catch { $prob.Add("log: $_") }
     }
 
-    # ---- probe: the mark holds the UTC ticks of its last read
+    # ---- probe reads: UTC ticks, one per line, appended by the probe
     try {
         $mark = [string]$set.markPath
-        if ($mark -and (Test-Path -LiteralPath $mark)) {
-            $ticks = [int64]([IO.File]::ReadAllText($mark).Trim())
-            if ($ticks -ne [int64](Get-FTProp $set 'lastMarkTicks' 0)) {
-                Add-FTLine $FT.Probes ([pscustomobject]@{ readUtc = (New-Object DateTime($ticks, [DateTimeKind]::Utc)).ToString('o') })
-                $set | Add-Member -NotePropertyName lastMarkTicks -NotePropertyValue $ticks -Force
+        $fi = if ($mark) { New-Object IO.FileInfo $mark } else { $null }
+        if ($fi -and $fi.Exists) {
+            if (($fi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $fi.Length -gt 64KB) { $prob.Add('probe log: not a small regular file; ignored') }
+            else {
+                $last = [int64](Get-FTProp $set 'lastMarkTicks' 0)
+                foreach ($line in (ConvertFrom-FTProbeLog -Text (Read-FTSmallText -Path $mark -MaxBytes 64KB))) {
+                    if ($line -le $last) { continue }
+                    Add-FTLine $FT.Probes ([pscustomobject]@{ readUtc = (New-Object DateTime($line, [DateTimeKind]::Utc)).ToString('o') })
+                    $last = $line
+                }
+                $set | Add-Member -NotePropertyName lastMarkTicks -NotePropertyValue $last -Force
             }
         }
         $pt = $null; $f = Get-FTTaskFolder; if ($f) { try { $pt = $f.GetTask('Probe') } catch { } }
@@ -617,7 +685,14 @@ function Invoke-FTSample {
 
 function Invoke-FTSampleLocked {
     $m = $null
-    try { $m = New-Object Threading.Mutex($false, 'Global\SpyCut.FieldTest') } catch { return Invoke-FTSample }     # cannot open: run unlocked
+    try {
+        $sec = New-Object Security.AccessControl.MutexSecurity
+        foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+            $sec.AddAccessRule((New-Object Security.AccessControl.MutexAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), [Security.AccessControl.MutexRights]::FullControl, 'Allow')))
+        }
+        $created = $false
+        $m = New-Object Threading.Mutex($false, 'Global\SpyCut.FieldTest', [ref]$created, $sec)
+    } catch { return Invoke-FTSample }     # cannot open: run unlocked
     $got = $false
     try { try { $got = $m.WaitOne(120000) } catch [Threading.AbandonedMutexException] { $got = $true }
           if (-not $got) { throw 'Another sample is still running.' }
@@ -630,6 +705,7 @@ function Get-FTConsoleUser {
     $name = $null
     try { $name = (Get-CimInstance Win32_ComputerSystem).UserName } catch { }
     if ($name) { try { return (New-Object Security.Principal.NTAccount($name)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { } }
+    Write-Host 'Note: no user is logged on at the console (Remote Desktop?). The probe runs as the account running this script.' -ForegroundColor Yellow
     return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
 
@@ -672,9 +748,11 @@ switch ($PSCmdlet.ParameterSetName) {
         }
         if (-not $target -or -not [IO.File]::Exists($target)) { throw 'No armed file of the console user to probe. Pass -ProbeTarget <path of a monitored file>.' }
         $probeDir = Join-Path $folders.LocalAppData 'Temp\spycut-probe'
-        if (Test-Path -LiteralPath $probeDir) { Remove-Item -LiteralPath $probeDir -Recurse -Force }
-        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $probeDir -Name $script:ProbeName
-        $mark = Join-Path $probeDir 'last-read.txt'
+        Remove-FTProbeDir $probeDir
+        if (Test-FTReparseChain (Split-Path -Parent $probeDir)) { throw "The user's temp folder is behind a junction or symbolic link; refusing to place the probe there." }
+        # A Windows (not console) program: no window flashes when the task runs it in the user's session.
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $probeDir -Name $script:ProbeName -NoConsole
+        $mark = Join-Path $probeDir 'reads.log'
 
         $prev = Read-FTSettings
         $set = [pscustomobject][ordered]@{
@@ -683,7 +761,7 @@ switch ($PSCmdlet.ParameterSetName) {
             sampleMinutes = $SampleMinutes; probeEveryHours = $ProbeEveryHours
             logOffset = $(if ($prev) { Get-FTProp $prev 'logOffset' 0 } else { 0 })
             seenReports = $(if ($prev) { @(Get-FTProp $prev 'seenReports' @()) } else { @() })
-            lastMarkTicks = 0
+            lastMarkTicks = $(if ($prev) { [int64](Get-FTProp $prev 'lastMarkTicks' 0) } else { 0 })
         }
         if (-not $prev) {
             # Start counting from now: reports and log lines from before the test are not findings of it.
@@ -714,7 +792,8 @@ switch ($PSCmdlet.ParameterSetName) {
         }
         if ($hit) {
             $j = Read-STText $hit.FullName | ConvertFrom-Json
-            $readUtc = if (Test-Path -LiteralPath $mark) { New-Object DateTime([int64]([IO.File]::ReadAllText($mark).Trim()), [DateTimeKind]::Utc) } else { $null }
+            $ticks = if (Test-Path -LiteralPath $mark) { @(ConvertFrom-FTProbeLog -Text (Read-FTSmallText -Path $mark -MaxBytes 64KB)) } else { @() }
+            $readUtc = if ($ticks.Count) { New-Object DateTime([int64]$ticks[-1], [DateTimeKind]::Utc) } else { $null }
             $ms = if ($readUtc -and $j.response) { [math]::Round(((ConvertTo-FTUtc $j.response.startUtc) - $readUtc).TotalMilliseconds) } else { '?' }
             Write-Host "  PASS: the probe was detected ($ms ms from the read). Report: $($hit.Name)" -ForegroundColor Green
         } else {
@@ -757,10 +836,18 @@ switch ($PSCmdlet.ParameterSetName) {
             try { (Get-FTTaskService).GetFolder('\').DeleteFolder($script:TaskFolder, 0) } catch { }
             Write-Host 'Field-test tasks removed.'
         }
-        if ($set -and $set.probeDir -and ([string]$set.probeDir).EndsWith('\spycut-probe', [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $set.probeDir)) {
-            Remove-Item -LiteralPath $set.probeDir -Recurse -Force
-            Write-Host 'Probe removed.'
+        if ($set -and $set.probeDir) { Remove-FTProbeDir ([string]$set.probeDir); if (-not [IO.Directory]::Exists([string]$set.probeDir)) { Write-Host 'Probe removed.' } }
+        # The probes' reports on the Desktop (the copies in the install folder go with uninstall.ps1).
+        $gone = 0
+        foreach ($inc in @(Read-FTLines $FT.Incidents | Where-Object { Get-FTProp $_ 'isProbe' $false })) {
+            foreach ($c in @(Get-FTProp $inc 'desktopCopies' @())) {
+                foreach ($f in @([string]$c, [IO.Path]::ChangeExtension([string]$c, '.json'))) {
+                    if ([IO.Path]::GetFileName($f) -notmatch '^SpyCut_ALERT_\d{8}-\d{6}(_\d+)?\.(txt|json)$') { continue }
+                    if ([IO.File]::Exists($f) -and -not (Test-FTReparseChain $f)) { [IO.File]::Delete($f); $gone++ }
+                }
+            }
         }
+        if ($gone) { Write-Host "Removed $gone probe report file(s) from the Desktop." }
         if ($Purge) {
             if (Test-Path -LiteralPath $FT.Root) { Remove-Item -LiteralPath $FT.Root -Recurse -Force; Write-Host "Deleted $($FT.Root)." }
         } elseif (Test-Path -LiteralPath $FT.Data) {

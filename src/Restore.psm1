@@ -382,17 +382,23 @@ function Add-STReportDecision {
     param([Parameter(Mandatory)][string]$IncidentId, [Parameter(Mandatory)]$Decision, [string]$ReportsDir = (Get-STPaths).Reports)
     if ($IncidentId -notmatch '^SpyCut_ALERT_[0-9_-]+$') { return 'not an alert report id' }
     $txt = Join-Path $ReportsDir "$IncidentId.txt"; $json = Join-Path $ReportsDir "$IncidentId.json"
+    # The decision goes into the JSON with its text; the watcher keeps both when it rewrites the report
+    # (Write-STIncidentReport merges them back), so a later relaunch or event cannot erase it.
+    $text = Format-STRestoreDecisionText $Decision
+    $rec = $Decision.PSObject.Copy(); $rec | Add-Member -NotePropertyName text -NotePropertyValue $text -Force
     try {
-        if (Test-Path -LiteralPath $txt) {
-            Assert-STRuntimePath $txt
-            [IO.File]::AppendAllText($txt, (Format-STRestoreDecisionText $Decision), (New-Object Text.UTF8Encoding($false)))
-        }
-        if (Test-Path -LiteralPath $json) {
-            Assert-STRuntimePath $json
-            $j = Read-STText $json | ConvertFrom-Json
-            $j | Add-Member -NotePropertyName restoreDecisions -NotePropertyValue (@(Get-Prop $j 'restoreDecisions' @()) + $Decision) -Force
-            [IO.File]::WriteAllText($json, (ConvertTo-Json -InputObject $j -Depth 12), (New-Object Text.UTF8Encoding($false)))
-        }
+        Invoke-STLocked {
+            if (Test-Path -LiteralPath $json) {
+                Assert-STRuntimePath $json
+                $j = Read-STText $json | ConvertFrom-Json
+                $j | Add-Member -NotePropertyName restoreDecisions -NotePropertyValue (@(Get-Prop $j 'restoreDecisions' @()) + $rec) -Force
+                Write-STAtomicText -Path $json -Text (ConvertTo-Json -InputObject $j -Depth 12)
+            }
+            if (Test-Path -LiteralPath $txt) {
+                Assert-STRuntimePath $txt
+                Write-STAtomicText -Path $txt -Text ((Read-STText $txt) + $text) -Encoding (New-Object Text.UTF8Encoding($true))
+            }
+        } -TimeoutMs 15000 | Out-Null
         return $null
     } catch { return $_.Exception.Message }
 }

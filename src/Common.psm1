@@ -125,8 +125,17 @@ function Save-STJson {
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth
+    Write-STAtomicText -Path $Path -Text $json -Encoding (New-Object Text.UTF8Encoding($false))
+}
+
+function Write-STAtomicText {
+    <#
+        Writes a whole file so that readers see either the old or the new content, never half of it:
+        temp file next to it, then File.Replace (or Move for a new file). Callers check the path.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Text.Encoding]$Encoding = (New-Object Text.UTF8Encoding($false)))
     $tmp = "$Path.tmp"
-    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($tmp, $Text, $Encoding)
     # A reader that opened the file without FileShare.Delete (another tool, an editor) blocks the
     # replace for a moment: retry briefly instead of losing the write.
     for ($i = 1; ; $i++) {

@@ -478,6 +478,7 @@ function Format-STIncidentText {
     & $L '   A quarantined file is kept (not deleted) and can be restored from there.'
     & $L ''
     & $L "Incident id: $($i.id)   detected: $(& $loc $i.detectedUtc)"
+    foreach ($d in @(Get-Prop $i 'restoreDecisions' @())) { $t = Get-Prop $d 'text'; if ($t) { [void]$sb.Append([string]$t) } }
     return $sb.ToString()
 }
 
@@ -494,10 +495,28 @@ function Write-STIncidentReport {
     Assert-STRuntimePath $txt; Assert-STRuntimePath $json
     $dir = Split-Path -Parent $txt
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $text = Format-STIncidentText $Incident
-    $jsonText = Get-STIncidentJson $Incident
-    [IO.File]::WriteAllText($txt, $text, (New-Object Text.UTF8Encoding($true)))     # BOM so Notepad shows non-ASCII paths correctly
-    [IO.File]::WriteAllText($json, $jsonText, (New-Object Text.UTF8Encoding($false)))
+    $out = @{ text = $null; json = $null }
+    $write = {
+        # Decisions the Restore window added to the JSON on disk survive this rewrite.
+        if ([IO.File]::Exists($json)) {
+            try {
+                $disk = Read-STText $json | ConvertFrom-Json
+                $dd = @(Get-Prop $disk 'restoreDecisions' @())
+                if ($dd.Count -gt @(Get-Prop $Incident 'restoreDecisions' @()).Count) { $Incident | Add-Member -NotePropertyName restoreDecisions -NotePropertyValue $dd -Force }
+            } catch { }
+        }
+        $out.text = Format-STIncidentText $Incident
+        $out.json = Get-STIncidentJson $Incident
+        # JSON first, both atomically: readers (Restore window, field test) never see a half-written report,
+        # and a .txt without its .json only ever means a tamper / health report.
+        Write-STAtomicText -Path $json -Text $out.json -Encoding (New-Object Text.UTF8Encoding($false))
+        Write-STAtomicText -Path $txt -Text $out.text -Encoding (New-Object Text.UTF8Encoding($true))     # BOM so Notepad shows non-ASCII paths correctly
+    }
+    # Under the data lock (the Restore window appends decisions); without it if the lock cannot be opened.
+    $done = $false
+    try { [void](Invoke-STLocked -Script $write -TimeoutMs 10000); $done = $true } catch [UnauthorizedAccessException] { }
+    if (-not $done) { & $write }
+    $text = $out.text; $jsonText = $out.json
     if ($script:DesktopEnabled) { try { Publish-STIncidentToDesktops -Incident $Incident -Text $text -Json $jsonText } catch { Write-STLog ERROR "desktop copy failed: $_" } }
     $Incident.dirty = $false; $Incident.written = $true
 }
