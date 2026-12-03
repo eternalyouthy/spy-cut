@@ -724,3 +724,43 @@ user's to rename, move or replace.
   redirect the write. The impersonated Desktop write is no longer needed for reports.
 * The message box names the shortcut and the file. Users cannot delete reports there;
   `uninstall.ps1` removes them (`-KeepReports` keeps them).
+
+## D42 — Users may read the install folder; nobody else may change it
+
+Replaces "the install folder stays closed" from D38 and D41.
+
+**The bug.** The watchdog compared only the root folder with "SYSTEM and Administrators,
+nothing else" and repaired it by resetting the whole tree to inherited permissions. Anything
+that touched the root (for example Explorer's *Continue* button, which adds the user to a
+folder they cannot open) led to that reset, and the reset wiped the permissions set on
+purpose below the root: the icon became unreadable again (blank shortcut icon), the
+`user-reports\<SID>` folders closed to their users (the `SpyCut reports` shortcut showed
+"access denied"), and quarantined files lost their Deny Execute entry. It also raised the
+same alert whether the change was harmless or not.
+
+**The layout now** (`Set-STInstallAcl`, checked by `Get-STInstallAclProblems`):
+
+| Path | Access |
+|---|---|
+| root, `app\`, `spycut.ico`, `user-reports\` | SYSTEM + Administrators full control, Users read and execute (inherited) |
+| `data\`, `logs\`, `reports\`, `quarantine\` | SYSTEM + Administrators only, not inherited |
+| `user-reports\<SID>\` | SYSTEM + Administrators full control, that user read only, not inherited |
+| files in `quarantine\` | their own ACL: Deny Everyone Execute, SYSTEM + Administrators |
+
+* **Why reading is allowed.** The rule that matters (code that runs as SYSTEM must not be
+  writable by users) is about writing. Reading the scripts and the compiled DLL gives
+  nothing away: the source is public. Opening the root to reading removes the per-file
+  exceptions that broke, and a user browsing to the folder is no longer pushed to Explorer's
+  *Continue* button.
+* **What stays closed and why.** `data\` holds the whitelist and the state of a lockdown,
+  `logs\` and `reports\` hold every user's incidents (a shared PC must not show one user
+  another's activity), `quarantine\` holds malware.
+* **Repair re-applies the whole layout**, not just the root: reset everything below the root
+  to inherited except `quarantine\`, then set the closed folders, every `user-reports\<SID>`
+  and every quarantined file again. Running it twice gives the same result.
+* **Check covers the whole tree** (a few dozen items, well under a second every 5 minutes):
+  owner, protection, explicit entries on items that must only inherit, and write rights.
+  *Danger* means a principal other than SYSTEM or Administrators (or TrustedInstaller and
+  the service accounts) could change something, a closed folder inherits again, or a
+  quarantined file can be executed: alert and repair. An extra read-only entry (the
+  *Continue* button) is repaired quietly and logged.

@@ -166,28 +166,79 @@ Describe 'Find-STReparseInside' {
     }
 }
 
-Describe 'Set-STPublicReadAcl (the icon users must be able to read)' {
-    It 'leaves exactly SYSTEM and Administrators with full control and Users with read only, not inherited' {
-        $f = Join-Path $TestDrive 'pub.ico'; [IO.File]::WriteAllBytes($f, [byte[]](0, 0, 1, 0))
-        Set-STPublicReadAcl -Path $f
-        $acl = Get-Acl -LiteralPath $f
-        $acl.AreAccessRulesProtected | Should Be $true
-        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-        (@($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ',') | Should Be 'S-1-5-18,S-1-5-32-544,S-1-5-32-545'
-        $users = @($rules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' })
-        foreach ($r in $users) {
-            $r.AccessControlType | Should Be 'Allow'
-            ($r.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadData) | Should Not Be 0
-            ($r.FileSystemRights -band ([Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions)) | Should Be 0
-        }
-        [IO.File]::ReadAllBytes($f).Length | Should Be 4
+Describe 'Get-STAclProblems (what the watchdog repairs, and when it alerts)' {
+    # Runs unelevated: the test user owns the folder, so "owner" problems are ignored here. Only the
+    # SIDs the test sets are looked at: other software (sandboxes, backup agents) may add its own
+    # entries to new folders under %TEMP%.
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    function Get-Real($p, $read) { @(Get-STAclProblems -Path $p -ReadSids $read -Protected | Where-Object { $_.Problem -match '^(S-1-5-18|S-1-5-32-544|S-1-5-32-545) |^inherits' }) }
+    function Set-Dacl($p, [string[]]$grants) { $null = & icacls.exe $p /inheritance:r /grant:r @($grants + "*${me}:(OI)(CI)F") 2>&1 }
+    It 'accepts SYSTEM, Administrators and read-only for the listed SIDs' {
+        $d = Join-Path $TestDrive 'ok'; [void][IO.Directory]::CreateDirectory($d)
+        Set-Dacl $d @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+        @(Get-Real $d @('S-1-5-32-545', $me)).Count | Should Be 0
     }
-    AfterEach {
-        # give the test file back to the caller (as its owner), so TestDrive can be cleaned up
-        $f = Join-Path $TestDrive 'pub.ico'
-        if ([IO.File]::Exists($f)) { $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; & icacls.exe $f /grant "*${me}:F" | Out-Null }
+    It 'reports extra read access (Explorer "Continue") as a problem, not a danger' {
+        $d = Join-Path $TestDrive 'read'; [void][IO.Directory]::CreateDirectory($d)
+        Set-Dacl $d @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+        $p = @(Get-Real $d @($me))
+        @($p | Where-Object { $_.Problem -eq 'S-1-5-32-545 can read it' }).Count | Should Be 1
+        @($p | Where-Object { $_.Danger }).Count | Should Be 0
     }
-    It 'refuses something that is not a file' {
-        { Set-STPublicReadAcl -Path (Join-Path $TestDrive 'missing.ico') } | Should Throw
+    It 'reports write access for users as a danger' {
+        $d = Join-Path $TestDrive 'write'; [void][IO.Directory]::CreateDirectory($d)
+        Set-Dacl $d @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)M')
+        @(Get-Real $d @('S-1-5-32-545', $me) | Where-Object { $_.Danger -and $_.Problem -like 'S-1-5-32-545*' }).Count | Should Be 1
+    }
+    It 'reports a closed folder that inherits again as a danger' {
+        $d = Join-Path $TestDrive 'inherit'; [void][IO.Directory]::CreateDirectory($d)
+        @(Get-Real $d @() | Where-Object { $_.Problem -eq 'inherits permissions' -and $_.Danger }).Count | Should Be 1
+    }
+    It 'reports an explicit entry on an item that must only inherit' {
+        $f = Join-Path $TestDrive 'inherit\f.txt'; [IO.File]::WriteAllText($f, 'x')
+        $null = & icacls.exe $f /grant '*S-1-5-32-545:M' 2>&1
+        $p = @(Get-STAclProblems -Path $f | Where-Object { $_.Problem -eq 'explicit entry for S-1-5-32-545' })
+        $p.Count | Should BeGreaterThan 0
+        @($p | Where-Object { $_.Danger }).Count | Should BeGreaterThan 0
+    }
+}
+
+Describe 'Set-STInstallAcl (install folder layout, D42)' {
+    $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $e2e = $p.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544') -and ($env:SPYCUT_E2E -eq '1')
+    $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+    function Get-Sids($path) { @((Get-Acl -LiteralPath $path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' } | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) -join ',' }
+    function New-Layout($root) {
+        foreach ($d in 'app\src', 'data', 'logs', 'reports', 'quarantine', "user-reports\$sid") { [void][IO.Directory]::CreateDirectory((Join-Path $root $d)) }
+        foreach ($f in 'spycut.ico', 'app\src\Watcher.ps1', 'data\config.json', "user-reports\$sid\r.txt", 'quarantine\abc.bin') { [IO.File]::WriteAllText((Join-Path $root $f), 'x') }
+    }
+    It 'opens code and icon for reading, keeps data/logs/reports/quarantine closed, survives a repair' -Skip:(-not $e2e) {
+        $root = Join-Path $TestDrive 'SpyCut'; New-Layout $root
+        Set-STInstallAcl -Path $root
+        @(Get-STInstallAclProblems -Path $root).Count | Should Be 0
+        Get-Sids (Join-Path $root 'spycut.ico') | Should Be 'S-1-5-18,S-1-5-32-544,S-1-5-32-545'
+        Get-Sids (Join-Path $root 'app\src\Watcher.ps1') | Should Be 'S-1-5-18,S-1-5-32-544,S-1-5-32-545'
+        Get-Sids (Join-Path $root 'data\config.json') | Should Be 'S-1-5-18,S-1-5-32-544'
+        Get-Sids (Join-Path $root "user-reports\$sid\r.txt") | Should Be ((@('S-1-5-18', 'S-1-5-32-544', $sid) | Sort-Object) -join ',')
+
+        # What broke it before: a read entry on a closed folder (Explorer "Continue"), then the repair.
+        $null = & icacls.exe (Join-Path $root 'data') /grant '*S-1-5-32-545:(OI)(CI)RX' 2>&1
+        $bad = @(Get-STInstallAclProblems -Path $root)
+        $bad.Count | Should BeGreaterThan 0
+        @($bad | Where-Object { $_.Danger }).Count | Should Be 0
+        Set-STInstallAcl -Path $root
+        @(Get-STInstallAclProblems -Path $root).Count | Should Be 0
+        Get-Sids (Join-Path $root 'spycut.ico') | Should Be 'S-1-5-18,S-1-5-32-544,S-1-5-32-545'
+        Get-Sids (Join-Path $root "user-reports\$sid") | Should Be ((@('S-1-5-18', 'S-1-5-32-544', $sid) | Sort-Object) -join ',')
+        $deny = @((Get-Acl -LiteralPath (Join-Path $root 'quarantine\abc.bin')).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -eq 'S-1-1-0' })
+        $deny.Count | Should Be 1
+    }
+    It 'flags write access for users anywhere in the code as a danger' -Skip:(-not $e2e) {
+        $root = Join-Path $TestDrive 'SpyCut2'; New-Layout $root
+        Set-STInstallAcl -Path $root
+        $null = & icacls.exe (Join-Path $root 'app\src\Watcher.ps1') /grant '*S-1-5-32-545:M' 2>&1
+        @(Get-STInstallAclProblems -Path $root | Where-Object { $_.Danger -and $_.Path -like '*Watcher.ps1' }).Count | Should BeGreaterThan 0
+        Set-STInstallAcl -Path $root
+        @(Get-STInstallAclProblems -Path $root).Count | Should Be 0
     }
 }

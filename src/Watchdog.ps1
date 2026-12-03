@@ -41,9 +41,16 @@ function Note([string]$s) { $notes.Add($s); if ($Console) { Write-Host $s } }
 
 # 1. install folder ACL
 try {
-    if (-not (Test-STProtectedAcl -Path $paths.Root)) {
-        Set-STProtectedAcl -Path $paths.Root
-        Write-STSystemAlert 'The permissions of the SpyCut folder were changed; they have been reset.' @($paths.Root) | Out-Null
+    $aclProblems = @(Get-STInstallAclProblems -Path $paths.Root)
+    if ($aclProblems.Count) {
+        $what = @($aclProblems | Select-Object -First 10 | ForEach-Object { "$($_.Path): $($_.Problem)" })
+        Set-STInstallAcl -Path $paths.Root
+        if (@($aclProblems | Where-Object { $_.Danger }).Count) {
+            Write-STSystemAlert 'The permissions of the SpyCut folder were changed so that someone else could change it; they have been reset.' (@($paths.Root) + $what) | Out-Null
+        } else {
+            # e.g. Explorer's "Continue" button gave a user read access to a closed folder: repair quietly
+            Write-STLog WARN "install folder permissions repaired: $($what -join '; ')"
+        }
     }
 } catch { Note "ACL check failed: $_" }
 

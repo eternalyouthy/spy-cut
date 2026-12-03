@@ -498,24 +498,163 @@ function Find-STReparseInside {
     return $null
 }
 
-function Set-STPublicReadAcl {
+#   Install folder layout (D42). Nobody but SYSTEM and Administrators can WRITE anywhere in it (code in
+#   it runs as SYSTEM, so a user-writable file would be a privilege escalation). Reading is split:
+#     root, app\, spycut.ico, user-reports\   Users read: code that is public anyway, the shortcut icon
+#     data\ logs\ reports\ quarantine\        SYSTEM + Administrators only: config, every user's
+#                                             activity, malware
+#     user-reports\<SID>\                     that user read only: their own report copies
+#   quarantine\ files keep their own protected ACL with Deny Everyone Execute.
+$script:ClosedInstallDirs = @('data', 'logs', 'reports', 'quarantine')
+$script:UsersSid = 'S-1-5-32-545'
+$script:AclWriteMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+
+function New-STDirSecurity {
+    <# Protected folder DACL: each @(sid, rights) applies to the folder, its subfolders and files. #>
+    param([Parameter(Mandatory)][object[]]$Rules)
+    $s = New-Object Security.AccessControl.DirectorySecurity
+    $s.SetAccessRuleProtection($true, $false)
+    foreach ($r in $Rules) {
+        $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $r[0]),
+            [Security.AccessControl.FileSystemRights]$r[1], [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
+    }
+    return $s
+}
+
+function New-STQuarantineFileSecurity {
+    <# Same as SpyCut.Core QuarantineSecurity (DACL only): Deny Everyone Execute, SYSTEM + Administrators full control, protected. #>
+    $s = New-Object Security.AccessControl.FileSecurity
+    $s.SetAccessRuleProtection($true, $false)
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $script:Sid.Everyone), [Security.AccessControl.FileSystemRights]::ExecuteFile, [Security.AccessControl.AccessControlType]::Deny)))
+    foreach ($sid in $script:Sid.System, $script:Sid.Administrators) {
+        $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
+    }
+    return $s
+}
+
+function Set-STInstallAcl {
     <#
-        One file in the protected install folder that every user may READ (the icon: Explorer draws the
-        Restore shortcut's icon as the logged-on user). SYSTEM and Administrators keep full control,
-        Users get read only; inheritance is removed so nothing else applies. The folder stays closed:
-        users open the file by its full path (traverse checking is bypassed for everyone by default).
+        Applies the install folder layout above, from scratch, and is safe to repeat (the watchdog
+        repairs with it). Everything below the root goes back to inherited first, except quarantine\,
+        then the closed folders, every user-reports\<SID>\ and the quarantined files get their own
+        ACLs again. (The old repair reset the whole tree and stopped there, which wiped the icon's
+        and the report folders' read access and the Deny Execute on quarantined files.)
+        Refuses reparse points so a pre-created junction cannot redirect the recursive reset.
     #>
     param([Parameter(Mandatory)][string]$Path)
-    if (-not [IO.File]::Exists($Path)) { throw "not a file: $Path" }
-    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { throw "refusing a link: $Path" }
-    $out = & icacls.exe $Path /inheritance:r /grant:r "*$($script:Sid.System):F" "*$($script:Sid.Administrators):F" '*S-1-5-32-545:RX' 2>&1
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+    if (Test-STReparseChain $Path) { throw "Install folder or one of its parents is a reparse point: $Path" }
+    $inside = Find-STReparseInside $Path
+    if ($inside) { throw "There is a junction or symbolic link inside $Path ($inside). Remove it (or the whole folder) and run again." }
+    $sys = $script:Sid.System; $adm = $script:Sid.Administrators
+    $out = & icacls.exe $Path /inheritance:r /grant:r "*${sys}:(OI)(CI)F" "*${adm}:(OI)(CI)F" "*$($script:UsersSid):(OI)(CI)RX" 2>&1
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${Path}: $out" }
-    # Drop any other explicit entry; DACL only (Get-Acl / Set-Acl would also rewrite the SACL and need SeSecurityPrivilege).
-    $acl = [IO.File]::GetAccessControl($Path, [Security.AccessControl.AccessControlSections]::Access); $dirty = $false
+    # Drop any other explicit entry (e.g. from a folder somebody pre-created) and fix the owner.
+    $acl = Get-Acl -LiteralPath $Path
     foreach ($ace in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
-        if (@($script:Sid.System, $script:Sid.Administrators, 'S-1-5-32-545') -notcontains $ace.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($ace); $dirty = $true }
+        if (@($sys, $adm, $script:UsersSid) -notcontains $ace.IdentityReference.Value) { [void]$acl.RemoveAccessRuleSpecific($ace) }
     }
-    if ($dirty) { [IO.File]::SetAccessControl($Path, $acl) }
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]$adm)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+
+    $quarantine = Join-Path $Path 'quarantine'
+    foreach ($c in @([IO.Directory]::GetFileSystemEntries($Path))) {
+        if ([string]::Equals($c, $quarantine, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $null = & icacls.exe $c /reset /T /C /L /Q 2>&1
+        $null = & icacls.exe $c /setowner "*$adm" /T /C /L /Q 2>&1
+    }
+    foreach ($n in $script:ClosedInstallDirs) {
+        $d = Join-Path $Path $n
+        if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
+        [IO.Directory]::SetAccessControl($d, (New-STDirSecurity @(@($sys, 'FullControl'), @($adm, 'FullControl'))))
+    }
+    foreach ($f in @([IO.Directory]::GetFiles($quarantine))) {
+        if ([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint) { continue }
+        try { [IO.File]::SetAccessControl($f, (New-STQuarantineFileSecurity)) } catch { Write-STLog WARN "quarantine ACL not set on ${f}: $_" }
+    }
+    $ur = Join-Path $Path 'user-reports'
+    if ([IO.Directory]::Exists($ur)) {
+        foreach ($d in @([IO.Directory]::GetDirectories($ur))) {
+            $sid = [IO.Path]::GetFileName($d)
+            if ($sid -match '^S-1-(5-21|12-1)(-\d+)+$') { [IO.Directory]::SetAccessControl($d, (New-STUserReportSecurity $sid)) }
+        }
+    }
+}
+
+function New-STUserReportSecurity {
+    param([Parameter(Mandatory)][string]$Sid)
+    return (New-STDirSecurity @(@($script:Sid.System, 'FullControl'), @($script:Sid.Administrators, 'FullControl'), @($Sid, 'ReadAndExecute')))
+}
+
+function Get-STAclProblems {
+    <#
+        How one item's ACL differs from what it should be: only SYSTEM / Administrators, plus read-only
+        access for $ReadSids. $Protected: must not inherit (folders with their own ACL); otherwise it
+        must inherit everything and hold no explicit entry. Danger = someone else could change it
+        (write, delete, permissions, owner) or a closed item lost its protection; an extra read-only
+        entry (e.g. Explorer's "Continue" button) is a problem, not a danger.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [string[]]$ReadSids = @(), [switch]$Protected)
+    $out = @()
+    try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { return @([pscustomobject]@{ Path = $Path; Problem = "ACL unreadable: $_"; Danger = $true }) }
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($script:PrivilegedSids -notcontains $owner) { $out += [pscustomobject]@{ Path = $Path; Problem = "owner $owner"; Danger = $true } }
+    if ($Protected -and -not $acl.AreAccessRulesProtected) { $out += [pscustomobject]@{ Path = $Path; Problem = 'inherits permissions'; Danger = $true } }
+    if (-not $Protected -and $acl.AreAccessRulesProtected) { $out += [pscustomobject]@{ Path = $Path; Problem = 'does not inherit permissions'; Danger = $true } }
+    foreach ($ace in @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
+        $sid = $ace.IdentityReference.Value
+        $write = (([int]$ace.FileSystemRights) -band $script:AclWriteMask) -ne 0
+        if (-not $Protected) {      # inherited entries are checked on the folder they come from
+            if (-not $ace.IsInherited) { $out += [pscustomobject]@{ Path = $Path; Problem = "explicit entry for $sid"; Danger = ($write -and $ace.AccessControlType -eq 'Allow' -and $script:PrivilegedSids -notcontains $sid) } }
+            continue
+        }
+        if ($ace.AccessControlType -ne 'Allow') { $out += [pscustomobject]@{ Path = $Path; Problem = "deny entry for $sid"; Danger = ($script:PrivilegedSids -contains $sid) }; continue }
+        if (@($script:Sid.System, $script:Sid.Administrators) -contains $sid) { continue }
+        if ($write) { $out += [pscustomobject]@{ Path = $Path; Problem = "$sid can change it"; Danger = $true }; continue }
+        if ($ReadSids -notcontains $sid) { $out += [pscustomobject]@{ Path = $Path; Problem = "$sid can read it"; Danger = $false } }
+    }
+    return $out
+}
+
+function Get-STInstallAclProblems {
+    <# Every difference from the layout Set-STInstallAcl applies (empty = all as it should be). #>
+    param([Parameter(Mandatory)][string]$Path)
+    $out = @()
+    $out += Get-STAclProblems -Path $Path -ReadSids $script:UsersSid -Protected
+    $closed = @($script:ClosedInstallDirs | ForEach-Object { Join-Path $Path $_ })
+    $ur = Join-Path $Path 'user-reports'
+    foreach ($d in $closed) {
+        if ([IO.Directory]::Exists($d)) { $out += Get-STAclProblems -Path $d -Protected }
+        else { $out += [pscustomobject]@{ Path = $d; Problem = 'missing'; Danger = $false } }
+    }
+    $q = Join-Path $Path 'quarantine'
+    if ([IO.Directory]::Exists($q)) {
+        foreach ($f in @([IO.Directory]::GetFiles($q))) {
+            $acl = Get-Acl -LiteralPath $f
+            $deny = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
+                $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -eq $script:Sid.Everyone -and ([int]$_.FileSystemRights -band [int][Security.AccessControl.FileSystemRights]::ExecuteFile) })
+            if (-not $deny.Count) { $out += [pscustomobject]@{ Path = $f; Problem = 'quarantined file can be executed'; Danger = $true } }
+            else { $out += Get-STAclProblems -Path $f -Protected | Where-Object { $_.Problem -notlike 'deny entry for S-1-1-0' } }
+        }
+    }
+    # Everything else (app\, the icon, user-reports\ and the SID folders below it) one level at a time.
+    $stack = New-Object Collections.Generic.Stack[string]; $stack.Push($Path)
+    while ($stack.Count) {
+        $dir = $stack.Pop()
+        foreach ($e in @([IO.Directory]::GetFileSystemEntries($dir))) {
+            if ($closed -contains $e) { continue }
+            $isDir = [IO.Directory]::Exists($e)
+            if ([string]::Equals([IO.Path]::GetDirectoryName($e), $ur, [StringComparison]::OrdinalIgnoreCase) -and $isDir) {
+                $sid = [IO.Path]::GetFileName($e)
+                $out += Get-STAclProblems -Path $e -ReadSids $sid -Protected
+            } else {
+                $out += Get-STAclProblems -Path $e
+            }
+            if ($isDir -and -not ([IO.File]::GetAttributes($e) -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($e) }
+        }
+    }
+    return $out
 }
 
 function Get-STUserReportDir {
@@ -527,10 +666,10 @@ function Get-STUserReportDir {
 
 function Initialize-STUserReportDir {
     <#
-        Creates (or resets) one user's report folder inside the protected install folder: SYSTEM and
-        Administrators full control, that user read only, inheritance removed. The user opens it through
-        the "SpyCut reports" Desktop shortcut (by its full path: the folders above stay closed). Only
-        SpyCut writes there, as SYSTEM, so no user-made link or junction can redirect those writes.
+        Creates (or resets) one user's report folder inside the install folder: SYSTEM and
+        Administrators full control, that user read only, inheritance removed (D41, D42). The user
+        opens it through the "SpyCut reports" Desktop shortcut. Only SpyCut writes there, as SYSTEM,
+        so no user-made link or junction can redirect those writes.
     #>
     param([Parameter(Mandatory)][string]$Sid)
     $paths = Get-STPaths
@@ -540,25 +679,8 @@ function Initialize-STUserReportDir {
         if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
         if (Test-STReparseChain $d) { throw "refusing a junction or symbolic link: $d" }
     }
-    $s = New-Object Security.AccessControl.DirectorySecurity
-    $s.SetAccessRuleProtection($true, $false)
-    foreach ($r in @(@($script:Sid.System, 'FullControl'), @($script:Sid.Administrators, 'FullControl'), @($Sid, 'ReadAndExecute'))) {
-        $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $r[0]),
-            [Security.AccessControl.FileSystemRights]$r[1], [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit', [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)))
-    }
-    [IO.Directory]::SetAccessControl($dir, $s)
+    [IO.Directory]::SetAccessControl($dir, (New-STUserReportSecurity $Sid))
     return $dir
-}
-
-function Test-STProtectedAcl {
-    <# True if only SYSTEM and Administrators hold any access to the folder and it is not inheriting. #>
-    param([Parameter(Mandatory)][string]$Path)
-    $acl = Get-Acl -LiteralPath $Path
-    if (-not $acl.AreAccessRulesProtected) { return $false }
-    foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-        if (@($script:Sid.System, $script:Sid.Administrators) -notcontains $ace.IdentityReference.Value) { return $false }
-    }
-    return $true
 }
 
 # ------------------------------------------------------------------ C# core

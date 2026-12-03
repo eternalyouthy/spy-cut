@@ -193,12 +193,15 @@ the prompt you start it from.
 
 Nothing is hidden, and `uninstall.ps1` undoes all of it:
 
-* **Install folder.** `%ProgramData%\SpyCut`, accessible only to SYSTEM and
-  Administrators. It holds a copy of the scripts, `app\bin\SpyCut.Core.dll` (compiled
-  locally from `src\Core\*.cs`), `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`),
-  `data\` (config, state, signature cache, heartbeat), `logs\` and `reports\`.
-  `user-reports\<SID>\` holds each user's copy of the reports: readable by that user only
-  (the folders above stay closed), opened by the `SpyCut reports` shortcut on their Desktop.
+* **Install folder.** `%ProgramData%\SpyCut`. Only SYSTEM and Administrators can change
+  anything in it (the watcher runs code from it as SYSTEM). Users can read the code
+  (`app\`, with `app\bin\SpyCut.Core.dll` compiled locally from `src\Core\*.cs`) and
+  `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`), which are public anyway.
+  `data\` (config, state, signature cache, heartbeat), `logs\`, `reports\` (every user's
+  incidents) and `quarantine\` are closed to users. `user-reports\<SID>\` holds each user's
+  copy of the reports, readable by that user only, opened by the `SpyCut reports` shortcut
+  on their Desktop. The watchdog checks this layout every 5 minutes and puts it back; it
+  raises an alert if someone other than SYSTEM or Administrators could change something.
 * **Audit policy.** The *File System* subcategory gets *Success* auditing (by GUID, so it
   works on any language). `SCENoApplyLegacyAuditPolicy` is set to 1, so legacy category
   policy cannot override it. The previous values are restored on uninstall.

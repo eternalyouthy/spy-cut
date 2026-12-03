@@ -111,13 +111,14 @@ if (Get-STTask 'Watcher') {
 }
 
 # ---------------------------------------------------------------- install folder
-Write-Step "Preparing $($paths.Root) (SYSTEM and Administrators only)"
-Set-STProtectedAcl -Path $paths.Root
+Write-Step "Preparing $($paths.Root) (changed only by SYSTEM and Administrators; data, logs, reports and quarantine closed to users)"
 foreach ($d in $paths.App, $paths.Data, $paths.Logs, $paths.Reports, $paths.Quarantine) {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
+Set-STInstallAcl -Path $paths.Root
 Set-InstallMarker
-if (-not (Test-STProtectedAcl -Path $paths.Root)) { throw "Could not lock down $($paths.Root)." }
+$aclProblems = @(Get-STInstallAclProblems -Path $paths.Root)
+if ($aclProblems.Count) { throw "Could not set the permissions of $($paths.Root): $(($aclProblems | Select-Object -First 3 | ForEach-Object { "$($_.Path): $($_.Problem)" }) -join '; ')" }
 Enable-STFileLog
 $previous = Read-STJson $paths.Config
 if (-not $Mode) { $Mode = if ($previous -and $previous.PSObject.Properties['mode']) { [string]$previous.mode } else { 'Test' } }
@@ -146,8 +147,7 @@ Write-Step 'Drawing the application icon (spycut.ico)'
 try {
     Import-Module (Join-Path $repo 'src\Logo.psm1') -Force -DisableNameChecking
     [void](Save-STLogoIcon -Path $paths.Icon)
-    Set-STPublicReadAcl -Path $paths.Icon          # Explorer reads it as the user to draw the Restore shortcut's icon
-    Write-Host "  $($paths.Icon) (readable by users; the folder stays closed)"
+    Write-Host "  $($paths.Icon) (readable by users: Explorer draws the shortcut's icon as the user)"
 } catch {
     Write-Warn "could not draw the icon ($($_.Exception.Message)); the Restore window and shortcut use a Windows icon."
     Write-STLog WARN "icon not drawn: $_"
