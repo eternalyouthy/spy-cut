@@ -32,3 +32,5 @@ desktop.ini
 # private project plan for coding agents (auto-read by Codex/Cursor/Claude Code etc.)
 AGENTS.md
 CLAUDE.md
+# locally built sandbox installer
+dist/
