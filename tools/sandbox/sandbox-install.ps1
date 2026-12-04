@@ -8,6 +8,9 @@
     * creates a decoy Chrome profile (Local State, Default\Login Data with random bytes) when the
       VM has none, so there is something for a stealer to read and for SpyCut to arm;
     * installs SpyCut non-interactively (default Armed) with a 256 MB Security log;
+    * first of all, starts a sandbox-only packet capture task (sandbox-netcap.ps1, built-in pktmon):
+      pcapng files plus a summary of what left the VM between the first read and the lockdown,
+      in %ProgramData%\SpyCut-sandbox\netcap;
     * registers a sandbox-only diagnostics task: every 30 s a new file in
       %ProgramData%\SpyCut-sandbox\diag with the watcher's state (sandboxes keep created files);
     * shows the status and leaves a log on the Desktop.
@@ -49,10 +52,46 @@ function Install-SandboxDiag {
     Write-Host "  a new state file every 30 s in $dir\diag"
 }
 
+function Install-SandboxNetcap {
+    # Packet capture (pktmon) + per-incident "what left before the lockdown" summaries. Started before
+    # SpyCut is installed, so the whole run is on record.
+    $dir = Join-Path $env:ProgramData 'SpyCut-sandbox'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $null = & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' 2>&1
+    $name = 'SpyCut sandbox netcap'
+    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+    if ($existing -and $existing.State -eq 'Running') { Write-Host "  already recording ($dir\netcap)"; return }
+    foreach ($f in 'sandbox-netcap.ps1', 'NetCap.cs') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination (Join-Path $dir $f) -Force }
+    $script = Join-Path $dir 'sandbox-netcap.ps1'
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`""
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    $since = [datetime]::UtcNow.AddSeconds(-1)
+    Start-ScheduledTask -TaskPath '\' -TaskName $name
+    $out = Join-Path $dir 'netcap'
+    $deadline = [datetime]::UtcNow.AddSeconds(30)
+    while ([datetime]::UtcNow -lt $deadline) {
+        $s = @(Get-ChildItem -LiteralPath $out -Filter 'started-*.txt' -File -ErrorAction SilentlyContinue | Where-Object { $_.CreationTimeUtc -ge $since })
+        if ($s.Count) {
+            $msg = [IO.File]::ReadAllText($s[-1].FullName)
+            if ($msg -like 'capture running*') { Write-Host "  recording all traffic: $out" } else { Write-Host "  $msg ($out)" -ForegroundColor Red }
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Host "  the capture did not confirm its start within 30 s; see $out\netcap-*.log" -ForegroundColor Yellow
+}
+
 $ok = $false
 try {
     Write-Host 'SpyCut sandbox setup' -ForegroundColor Green
     Write-Host "Mode: $Mode   (only for a throw-away VM)"
+
+    Step 'Network capture (sandbox only)'
+    try { Install-SandboxNetcap } catch { Write-Host "  network capture not started: $_" -ForegroundColor Yellow }
 
     if ((Test-Path -LiteralPath (Join-Path $env:ProgramData 'SpyCut\data\config.json')) -and (Test-WatcherRunning)) {
         Write-Host "`nSpyCut is already installed and its watcher is running. Nothing is reinstalled" -ForegroundColor Yellow
@@ -105,6 +144,7 @@ try {
 if ($ok) {
     Write-Host "`nREADY. SpyCut is running. Now start the sample (do not run this setup again)." -ForegroundColor Green
     Write-Host "Reports: Desktop\SpyCut reports  (and %ProgramData%\SpyCut\reports). Diagnostics: %ProgramData%\SpyCut-sandbox\diag. Setup log: $log"
+    Write-Host "Traffic: %ProgramData%\SpyCut-sandbox\netcap (capture-*.pcapng; netsummary-*.txt 15 s after a lockdown and every 90 s)"
 }
 Write-Host 'This window closes in 60 s (or press Enter).'
 $t = [DateTime]::UtcNow.AddSeconds(60)

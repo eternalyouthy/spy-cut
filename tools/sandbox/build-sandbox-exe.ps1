@@ -32,7 +32,8 @@ try {
     # tools\sandbox may be uncommitted while it is being developed: take the working copy.
     $sb = Join-Path $stage 'tools\sandbox'
     New-Item -ItemType Directory -Path $sb -Force | Out-Null
-    foreach ($f in 'sandbox-install.ps1', 'sandbox-diag.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination $sb }
+    $sbFiles = 'sandbox-install.ps1', 'sandbox-diag.ps1', 'sandbox-netcap.ps1', 'NetCap.cs'
+    foreach ($f in $sbFiles) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination $sb }
 
     # Privacy check on everything that goes into the exe (repo-relative paths: the temp folder name
     # itself would contain the local user name). The archive is HEAD, so refuse uncommitted changes.
@@ -40,7 +41,7 @@ try {
     if (@(git -C $repo status --porcelain -- $paths).Count) { throw 'shipped files have uncommitted changes: commit them first (the exe is built from HEAD)' }
     $global:LASTEXITCODE = 0
     Push-Location $repo
-    try { & (Join-Path $repo 'tools\check-privacy.ps1') -Path (@($paths) + 'tools/sandbox/sandbox-install.ps1' + 'tools/sandbox/sandbox-diag.ps1') } finally { Pop-Location }
+    try { & (Join-Path $repo 'tools\check-privacy.ps1') -Path (@($paths) + @($sbFiles | ForEach-Object { "tools/sandbox/$_" })) } finally { Pop-Location }
     if ($LASTEXITCODE) { throw 'privacy check failed' }
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
