@@ -937,3 +937,25 @@ Considered and rejected:
   payloads can reach gigabytes on a fast link, and it holds the same secrets as above.
 * **Polling `GetPerTcpConnectionEStats`.** It has to be enabled per connection, it polls, and it misses
   short connections, which is how a stealer uploads.
+
+## D48 — Reports about Windows programs and script hosts point at what used them
+
+Two field-test reports gave misleading advice when the reader was a program that runs whatever it is
+told. A test script run by `powershell.exe` got an autostart list with every PowerShell scheduled task on
+the PC, SpyCut's own watcher among them, under "remove them", plus "delete the file shown above", that
+is, `powershell.exe`. A short-lived tool (`ls.exe` from Git for Windows) had exited before the
+report-only snapshot, so the report had no command line and no parent, although the watcher had both
+from its 4688 event.
+
+* **Shared image** = any binary under `%SystemRoot%` that only administrators can change, or a validly
+  signed script host / LOLBin from the interpreter list. An unsigned `python.exe` in `%TEMP%` is not
+  shared: it is the suspect and keeps the normal advice.
+* For a shared image the autostart scan matches the **files named on its command line** (absolute local
+  paths that exist; the command line is untrusted, so it is only tokenized and tested with
+  `File.Exists`, never expanded or run; UNC paths are skipped to stay offline). Without such a file the
+  report says the scan was not done instead of listing every task that runs the interpreter.
+* The checklist says not to delete the shared image and to remove what ran it (command line, parent).
+* Entries whose command references SpyCut's own admin-only folders are never listed.
+* A snapshot of a process that already exited is filled from the PID map (4688) when the map entry has
+  the same image and started before the audit event; the report says where the data came from. Armed
+  mode already did this; report-only mode and the verify path now do too.

@@ -172,6 +172,36 @@ Describe 'Incidents and reports' {
         $txt | Should Not Match 'Delete the file shown above'
         $txt | Should Match 'Read section 7 first'
     }
+    It 'never tells the user to delete a shared Windows program or script host (powershell.exe)' {
+        $c = Add-STIncidentItem -Item (New-Item2 'alert' 'X:\ud\Default\Web Data' 6363) -Mode Test
+        $c.process | Add-Member -NotePropertyName sharedImage -NotePropertyValue $true -Force
+        $c.enrichment = [pscustomobject]@{ persistence = @([pscustomobject]@{ type = 'Scheduled task'; location = '\'; name = '\Evil'; command = 'powershell.exe -File X:\Users\alice\AppData\Roaming\x.ps1'; match = 'path' })
+            persistenceNote = 'matched by the file on its command line'; logon = $null; sessions = @(); spawned = @(); errors = @() }
+        $txt = Format-STIncidentText -Incident $c
+        $txt | Should Not Match 'Delete the file shown above'
+        $txt | Should Not Match 'remove them'
+        $txt | Should Match 'Do NOT delete a1b2\.exe'
+        $txt | Should Match 'start the file on its command line \(check them\)'
+        $txt | Should Match 'Autostart scan: matched by the file on its command line'
+    }
+    It 'treats Windows binaries and signed script hosts as shared, an unsigned look-alike as the suspect' {
+        Test-STSharedImage (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') | Should Be $true
+        Test-STSharedImage 'X:\Users\alice\AppData\Local\Temp\python.exe' | Should Be $false
+        Test-STSharedImage 'X:\Users\alice\AppData\Local\Programs\Python\python.exe' $true | Should Be $true
+        Test-STSharedImage 'X:\Users\alice\AppData\Local\Temp\a1b2.exe' $true | Should Be $false
+    }
+    It 'finds the script on an interpreter command line (absolute local paths that exist only)' {
+        $dir = Join-Path $TestDrive 'scripts dir'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $a = Join-Path $dir 'a.ps1'; $b = Join-Path $TestDrive 'b.js'
+        Set-Content -LiteralPath $a -Value '#'; Set-Content -LiteralPath $b -Value '//'
+        $img = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $f = @(Get-STCommandLineFiles -CommandLine "`"$img`" -NoProfile -File `"$a`" -x $b .\rel.ps1 \\server\share\c.ps1 X:\nope\d.ps1" -Image $img)
+        $f.Count | Should Be 2
+        $f -contains $a | Should Be $true
+        $f -contains $b | Should Be $true
+        @(Get-STCommandLineFiles -CommandLine "wscript.exe /script:$b" -Image $null) | Should Be $b
+        @(Get-STCommandLineFiles -CommandLine $null).Count | Should Be 0
+    }
     It 'rates a cross-app read as low severity without planned kill' {
         $c = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Default\Login Data' 5151) -Mode Armed
         $c.severity | Should Be 'low'

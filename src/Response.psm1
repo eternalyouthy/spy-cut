@@ -323,8 +323,12 @@ function Find-STPersistence {
     param([Parameter(Mandatory)][string]$Image)
     $name = [IO.Path]::GetFileName($Image)
     $out = New-Object System.Collections.Generic.List[object]
+    # SpyCut's own tasks (and the field-test tool's) run scripts from these admin-only folders: never "remove them".
+    $own = @()
+    try { $r0 = (Get-STPaths).Root; $own = @($r0.TrimEnd('\') + '\', (Join-Path (Split-Path -Parent $r0) 'SpyCut-FieldTest').TrimEnd('\') + '\') } catch { }
     function Test-Ref([string]$Text) {
         if (-not $Text) { return $null }
+        foreach ($o in $own) { if ($Text.IndexOf($o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $null } }
         if ($Text.IndexOf($Image, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return 'path' }
         if ($Text -match ('(?i)(^|[\\/"\s])' + [regex]::Escape($name) + '($|["\s,])')) { return 'name' }
         return $null
@@ -399,6 +403,40 @@ function Find-STPersistence {
     return $out.ToArray()
 }
 
+function Test-STSharedImage {
+    <#
+        A program that runs whatever it is told: any Windows binary under %SystemRoot% that only
+        administrators can change, or a validly signed script host / LOLBin (Policy.Interpreters, e.g. a
+        per-user python.exe). Its path says nothing about the incident: every PowerShell task on the PC
+        "points to" powershell.exe, and deleting it would break Windows. What matters is the script or
+        program that used it. An unsigned "python.exe" in %TEMP% is not shared: it is the suspect.
+    #>
+    param([string]$Image, [bool]$ValidSignature = $false)
+    if (-not $Image) { return $false }
+    $sr = [Environment]::GetFolderPath('Windows')
+    try { if ([SpyCut.Core.Policy]::IsUnder($Image, $sr) -and -not [SpyCut.Core.Acl]::IsUserWritable($Image)) { return $true } } catch { }
+    return $ValidSignature -and [SpyCut.Core.Policy]::IsInterpreter($Image)
+}
+
+function Get-STCommandLineFiles {
+    <#
+        Existing files named by absolute local path on a command line (the script an interpreter ran).
+        The command line is untrusted: it is only split into tokens and each token tested with
+        File.Exists; nothing is executed or expanded. UNC paths are skipped (no network access).
+    #>
+    param([string]$CommandLine, [string]$Image)
+    $out = @()
+    if (-not $CommandLine) { return $out }
+    foreach ($m in [regex]::Matches($CommandLine, '"([^"]+)"|(\S+)')) {
+        $t = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        $t = $t -replace '^[-/][A-Za-z]+:(?=[A-Za-z]:\\)', ''          # -File:C:\x.ps1, /script:C:\x.js
+        if ($t.Length -lt 4 -or $t -notmatch '^[A-Za-z]:\\' -or $t.IndexOfAny([IO.Path]::GetInvalidPathChars()) -ge 0) { continue }
+        if ($Image -and $t -ieq $Image) { continue }
+        try { if ([IO.File]::Exists($t) -and $out -notcontains $t) { $out += $t } } catch { }
+    }
+    return $out
+}
+
 function Get-STLogonInfo {
     <# Logon type / source of the offender's logon session (Security 4624). #>
     param([string]$LogonId)
@@ -432,6 +470,7 @@ function Invoke-STIncidentFileFacts {
             $prot = $false
             try { $prot = ([string]$r.Status -eq 'Valid') -and -not [SpyCut.Core.Acl]::IsUserWritable($img) } catch { }
             $p | Add-Member -NotePropertyName signedProtected -NotePropertyValue $prot -Force
+            $p | Add-Member -NotePropertyName sharedImage -NotePropertyValue (Test-STSharedImage $img ([string]$r.Status -eq 'Valid')) -Force
             if ($fi.Length -lt 512MB) { $p.sha256 = (Get-FileHash -LiteralPath $img -Algorithm SHA256).Hash }
             $mw = Get-STZoneIdentifier $img
             if ($mw) { $p.downloadedFrom = [pscustomobject]@{ zoneId = $mw.zoneId; hostUrl = $mw.hostUrl; referrerUrl = $mw.referrerUrl } }
@@ -444,8 +483,18 @@ function Invoke-STIncidentEnrichment {
     <# Everything that may take seconds (autostart scan, logon session, children); runs after containment and quarantine. #>
     param([Parameter(Mandatory)]$Incident, $Pump)
     $p = $Incident.process; $img = $p.image
-    $en = [ordered]@{ persistence = @(); logon = $null; sessions = @(); spawned = @(); errors = @(Get-Prop $Incident 'fileFactErrors' @()) }
-    try { if ($img) { $en.persistence = @(Find-STPersistence -Image $img) } } catch { $en.errors += "persistence: $($_.Exception.Message)" }
+    $en = [ordered]@{ persistence = @(); persistenceNote = $null; logon = $null; sessions = @(); spawned = @(); errors = @(Get-Prop $Incident 'fileFactErrors' @()) }
+    try {
+        $shared = Get-Prop $p 'sharedImage' $null
+        if ($null -eq $shared -and $img) { $shared = Test-STSharedImage $img }
+        if ($img -and $shared) {
+            # Every PowerShell / cmd task "points to" the interpreter: look for what starts the script instead.
+            $files = @(Get-STCommandLineFiles -CommandLine $p.commandLine -Image $img)
+            foreach ($f in $files) { $en.persistence += @(Find-STPersistence -Image $f) }
+            $en.persistenceNote = if ($files.Count) { "matched by the file on its command line ($($files -join ', ')), not by $([IO.Path]::GetFileName($img)) itself" }
+                                  else { "not searched: $([IO.Path]::GetFileName($img)) is a shared Windows program or script host and its command line names no script file" }
+        } elseif ($img) { $en.persistence = @(Find-STPersistence -Image $img) }
+    } catch { $en.errors += "persistence: $($_.Exception.Message)" }
     try { $en.logon = Get-STLogonInfo $p.logonId } catch { $en.errors += "logon: $($_.Exception.Message)" }
     try { $en.sessions = @([SpyCut.Core.Sessions]::List() | ForEach-Object { [pscustomobject]@{ id = $_.SessionId; state = $_.State; user = $_.User; protocol = $_.Protocol; client = $_.ClientName; clientAddress = $_.ClientAddress } }) } catch { }
     try {
@@ -485,10 +534,11 @@ function Format-STIncidentText {
     if (Get-Prop $p 'size') { & $L "   Size:           $($p.size) bytes, file created $(& $loc $p.fileCreatedUtc)" }
     $dl = Get-Prop $p 'downloadedFrom'
     if ($dl) { & $L "   Downloaded from: $($dl.hostUrl)$(if ($dl.referrerUrl) { "  (page: $($dl.referrerUrl))" })  [zone $($dl.zoneId)]" }
-    & $L "   User:           $($p.user)  ($($p.userSid), logon $($p.logonId), session $(Get-Prop $p 'sessionId'))"
+    $sid = Get-Prop $p 'sessionId'; if ($null -eq $sid -or [int]$sid -lt 0) { $sid = '-' }
+    & $L "   User:           $($p.user)  ($($p.userSid), logon $($p.logonId), session $sid)"
     & $L "   Parent:         $($p.parentPid)  $($p.parentImage)"
     & $L "   Parent cmdline: $($p.parentCommandLine)"
-    if (@($p.ancestry).Count) { & $L "   Ancestry:       $((@($p.ancestry) | ForEach-Object { $_ -replace '\|', ' ' }) -join '  <-  ')" }
+    if (@($p.ancestry).Count) { & $L "   Ancestry:       $((@($p.ancestry) | ForEach-Object { $a = [string]$_; if ($a -match '\|$') { $a + '(image unknown)' } else { $a } } | ForEach-Object { $_ -replace '\|', ' ' }) -join '  <-  ')" }
     if ($p.snapshotError) { & $L "   Note:           $($p.snapshotError)" }
     if ($en -and $en.logon) { & $L "   Logon session:  $($en.logon.logonType), account $($en.logon.account), from $($en.logon.sourceIp) $($en.logon.workstation) at $(& $loc $en.logon.logonUtc)" }
     if ($r -and @($r.connections).Count) {
@@ -505,10 +555,14 @@ function Format-STIncidentText {
         & $L '   Processes it started:'
         foreach ($c in @($en.spawned) | Select-Object -First 20) { & $L "     $(& $loc $c.utc)  PID $($c.pid)  $($c.commandLine)" }
     }
+    $shared = [bool](Get-Prop $p 'sharedImage' $false)
     if ($en -and @($en.persistence).Count) {
-        & $L $(if (Get-Prop $p 'signedProtected' $false) { '   AUTOSTART ENTRIES pointing to this file:' } else { '   AUTOSTART ENTRIES pointing to this file (remove them):' })
+        & $L $(if ($shared) { '   AUTOSTART ENTRIES that start the file on its command line (check them):' }
+               elseif (Get-Prop $p 'signedProtected' $false) { '   AUTOSTART ENTRIES pointing to this file:' }
+               else { '   AUTOSTART ENTRIES pointing to this file (remove them):' })
         foreach ($x in @($en.persistence)) { & $L "     [$($x.type)] $($x.location) : $($x.name)  ->  $($x.command)$(if ($x.match -eq 'name') { '  (file name match only)' })" }
     }
+    if ($en -and (Get-Prop $en 'persistenceNote')) { & $L "   Autostart scan: $($en.persistenceNote)" }
     & $L ''
     & $L "4. TIMELINE ($($i.eventCount) event(s); first $(@($i.events).Count) listed)"
     foreach ($e in @($i.events)) { $ep = Get-Prop $e 'pid'; & $L "   $(& $loc $e.timeUtc)  $($e.type)  $(if ($ep) { "PID $ep  " })$($e.object)" ; if ($e.reason) { & $L "        reason: $($e.reason)" } }
@@ -532,7 +586,11 @@ function Format-STIncidentText {
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
         & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
-        if (Get-Prop $p 'signedProtected' $false) {
+        if ($shared) {
+            & $L "   - Do NOT delete $([IO.Path]::GetFileName([string]$p.image)): it is part of Windows or a script host that"
+            & $L '     something else used. The command line and the parent process above show what ran it: remove'
+            & $L '     that script or program, and the autostart entries that start it, not this file.'
+        } elseif (Get-Prop $p 'signedProtected' $false) {
             & $L '   - Read section 7 first: this program is validly signed and installed in a folder only'
             & $L '     administrators can change. If it is software you installed, do not delete its files or'
             & $L '     services; update it, change its settings or uninstall it through Windows Settings.'
@@ -852,6 +910,6 @@ function Write-STSystemAlert {
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
     Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine, Enable-STIncidentOutputs,
-    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STLogonInfo, Invoke-STIncidentFileFacts,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName

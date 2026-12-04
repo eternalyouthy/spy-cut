@@ -435,7 +435,7 @@ namespace SpyCut.Core
                     LedgerAdd(e.ProcessId, created);
                 }
             }
-            if (e.Live) job.Snapshot = Proc.Snapshot(e.ProcessId);
+            if (e.Live) { job.Snapshot = Proc.Snapshot(e.ProcessId); Map.FillSnapshot(job.Snapshot, e.ProcessName, e.TimeUtc); }
             if (!_verify.TryAdd(job))
             {
                 VerifyJob dummy; _pending.TryRemove(e.ProcessId, out dummy);
@@ -533,11 +533,13 @@ namespace SpyCut.Core
         }
 
         // ---------------------------------------------------------------- output
-        ProcSnapshot SnapshotCached(int pid)
+        ProcSnapshot SnapshotCached(RawEvent e)
         {
+            int pid = e.ProcessId;
             ProcSnapshot s;
             if (_snaps.TryGetValue(pid, out s) && (DateTime.UtcNow - s.TakenUtc).TotalSeconds < 60) return s;
             s = Proc.Snapshot(pid);
+            Map.FillSnapshot(s, e.ProcessName, e.TimeUtc);      // already exited: what its 4688 recorded
             if (_snaps.Count > 500) _snaps.Clear();
             _snaps[pid] = s;
             return s;
@@ -547,7 +549,7 @@ namespace SpyCut.Core
         {
             string key = e != null ? KeyFor(e.ProcessId, e.ProcessName) : null;
             if (snap == null && key == null && e != null && e.Live && (type == "alert" || type == "crossapp" || type == "verify-failed"))
-                snap = SnapshotCached(e.ProcessId);
+                snap = SnapshotCached(e);
             TryEnqueue(new PumpItem { Type = type, Event = e, Decision = d, Snapshot = snap, Held = held, IncidentKey = key, Message = msg ?? (d != null ? d.Reason : null) });
         }
 

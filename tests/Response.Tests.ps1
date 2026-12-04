@@ -149,6 +149,35 @@ Describe 'ProcMap' {
         1..250 | ForEach-Object { $p = New-Object SpyCut.Core.ProcInfo; $p.Pid = 1000000 + $_; $p.CreatedUtc = [datetime]::UtcNow.AddSeconds($_); $m.Add($p) }
         $m.Count | Should Not BeGreaterThan 100
     }
+    It 'fills a failed snapshot (process already exited) from the 4688 records' {
+        $m = New-Object SpyCut.Core.ProcMap
+        $t = [datetime]::UtcNow
+        $img = 'X:\Program Files\Git\usr\bin\ls.exe'
+        $gp = New-Object SpyCut.Core.ProcInfo; $gp.Pid = 900100; $gp.ParentPid = 900099; $gp.Image = 'X:\Windows\explorer.exe'; $gp.CreatedUtc = $t.AddMinutes(-30); $m.Add($gp)
+        $pa = New-Object SpyCut.Core.ProcInfo; $pa.Pid = 900101; $pa.ParentPid = 900100; $pa.Image = 'X:\Program Files\Git\usr\bin\bash.exe'; $pa.CommandLine = 'bash.exe --login'; $pa.CreatedUtc = $t.AddMinutes(-5); $m.Add($pa)
+        $ch = New-Object SpyCut.Core.ProcInfo; $ch.Pid = 900102; $ch.ParentPid = 900101; $ch.Image = $img; $ch.ParentImage = $pa.Image; $ch.CommandLine = 'ls -la'; $ch.CreatedUtc = $t.AddMilliseconds(-50); $m.Add($ch)
+        $s = New-Object SpyCut.Core.ProcSnapshot; $s.Pid = 900102; $s.Error = 'process not accessible or gone (87)'
+        $m.FillSnapshot($s, $img, $t) | Should Be $true
+        $s.CommandLine | Should Be 'ls -la'
+        $s.ParentPid | Should Be 900101
+        $s.ParentCommandLine | Should Be 'bash.exe --login'
+        @($s.Ancestry).Count | Should Be 3
+        @($s.Ancestry)[1] | Should Be '900100|X:\Windows\explorer.exe'
+        @($s.Ancestry)[2] | Should Be '900099|(not recorded)'
+        $s.Error | Should Match '4688'
+    }
+    It 'does not fill a snapshot from a different image or a later process (PID reused)' {
+        $m = New-Object SpyCut.Core.ProcMap
+        $t = [datetime]::UtcNow
+        $p = New-Object SpyCut.Core.ProcInfo; $p.Pid = 900110; $p.Image = 'X:\a\other.exe'; $p.CreatedUtc = $t.AddSeconds(-1); $m.Add($p)
+        $s = New-Object SpyCut.Core.ProcSnapshot; $s.Pid = 900110; $s.Error = 'gone'
+        $m.FillSnapshot($s, 'X:\a\ls.exe', $t) | Should Be $false
+        $p.Image = 'X:\a\ls.exe'; $p.CreatedUtc = $t.AddSeconds(30)
+        $m.FillSnapshot($s, 'X:\a\ls.exe', $t) | Should Be $false
+        $s.Error | Should Be 'gone'
+        $ok = New-Object SpyCut.Core.ProcSnapshot; $ok.Pid = 900110
+        $m.FillSnapshot($ok, 'X:\a\ls.exe', $t) | Should Be $false       # a live snapshot is never overwritten
+    }
     It 'seeds from the running processes' {
         $m = New-Object SpyCut.Core.ProcMap
         $m.Seed() | Should BeGreaterThan 5

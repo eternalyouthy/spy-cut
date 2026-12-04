@@ -75,6 +75,54 @@ namespace SpyCut.Core
             return l;
         }
 
+        /// <summary>
+        /// A snapshot that failed because the process had already exited (short-lived tools such as
+        /// ls.exe finish before the snapshot): fills in what the 4688 events recorded about it and its
+        /// ancestors. Only when the map entry is the same image and started before the audit event
+        /// (otherwise the PID was reused). Returns true if anything was filled in.
+        /// </summary>
+        public bool FillSnapshot(ProcSnapshot s, string expectedImage, DateTime eventUtc)
+        {
+            if (s == null || s.Error == null) return false;
+            var p = Get(s.Pid);
+            if (p == null || string.IsNullOrEmpty(p.Image)) return false;
+            if (!string.IsNullOrEmpty(expectedImage) &&
+                !string.Equals(PathNorm.Normalize(p.Image), PathNorm.Normalize(expectedImage), StringComparison.OrdinalIgnoreCase)) return false;
+            if (p.CreatedUtc != DateTime.MinValue && eventUtc != default(DateTime) && p.CreatedUtc > eventUtc.AddSeconds(2)) return false;
+
+            s.Image = p.Image;
+            s.CommandLine = p.CommandLine;
+            if (p.CreatedUtc != DateTime.MinValue) s.CreatedUtc = p.CreatedUtc;
+            s.ParentPid = p.ParentPid;
+            s.ParentImage = p.ParentImage;
+            if (s.UserSid == null) s.UserSid = p.UserSid;
+
+            s.Ancestry.Clear();
+            int cur = p.ParentPid;
+            DateTime child = p.CreatedUtc;
+            for (int depth = 0; depth < 5 && cur > 4; depth++)
+            {
+                var a = Get(cur);
+                if (a == null)
+                {
+                    s.Ancestry.Add(cur + "|" + (depth == 0 && !string.IsNullOrEmpty(p.ParentImage) ? p.ParentImage : "(not recorded)"));
+                    break;
+                }
+                if (a.CreatedUtc != DateTime.MinValue && child != DateTime.MinValue && a.CreatedUtc > child.AddSeconds(2))
+                { s.Ancestry.Add(cur + "|(pid reused)"); break; }
+                s.Ancestry.Add(cur + "|" + a.Image);
+                if (depth == 0)
+                {
+                    if (string.IsNullOrEmpty(s.ParentImage)) s.ParentImage = a.Image;
+                    s.ParentCommandLine = a.CommandLine;
+                }
+                if (a.CreatedUtc != DateTime.MinValue) child = a.CreatedUtc;
+                cur = a.ParentPid;
+            }
+            s.Error = "process had exited before the snapshot; details from its process-creation event (4688)";
+            return true;
+        }
+
         /// <summary>Adds every running process not already known (start-up; 4688 only covers new ones).</summary>
         public int Seed()
         {
