@@ -62,6 +62,10 @@ not replace it.
     (Telegram, Discord, a pinned false positive) could in principle be overwritten by a
     same-size file with a forged timestamp. SpyCut watches those folders and re-checks
     changed files, which narrows the gap; it does not close it.
+  * **Apps without a known signer:** for a catalog app whose builds are unsigned (some
+    Chromium and Gecko forks), an unsigned program in its install folder is trusted by path.
+    A stealer running as administrator could drop a copy there. Apps with a known signer
+    (Chrome, Edge, Firefox, Telegram, ...) never trust an unsigned file, wherever it lives.
   * **DLL side-loading:** a signed program in a user-writable folder that loads a malicious
     DLL is killed, but not quarantined (only unsigned files are).
   * **Relaunch window:** Windows reports a new process slightly after it starts, so a

@@ -509,7 +509,8 @@ function Get-STTrust {
     <#
         Decides how a legitimate executable is trusted:
           signature          valid signature by an expected signer
-          path               unsigned, but only admins can modify it (Program Files, WindowsApps)
+          path               unsigned, but only admins can modify it (Program Files, WindowsApps), and the
+                             catalog lists no signer for the app (D46: with a signer, unsigned is untrusted)
           unexpected-signer  valid signature, signer not in the catalog list   (not trusted)
           untrusted          unsigned/invalid in a user-writable place          (not trusted)
     #>
@@ -518,7 +519,7 @@ function Get-STTrust {
         foreach ($s in $Signers) { if ($Sig.signer -and $Sig.signer -ieq $s) { return 'signature' } }
         return 'unexpected-signer'
     }
-    if ($Sig.status -eq 'NotSigned' -and -not $UserWritable) { return 'path' }
+    if ($Sig.status -eq 'NotSigned' -and -not $UserWritable -and @($Signers | Where-Object { $_ }).Count -eq 0) { return 'path' }
     return 'untrusted'
 }
 

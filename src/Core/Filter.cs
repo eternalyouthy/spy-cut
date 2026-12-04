@@ -146,6 +146,10 @@ namespace SpyCut.Core
                 foreach (var pin in p.Pins) if (pin.Key == s.Ticks && pin.Value == s.Length) return true;
                 return false;
             }
+            // An entry that names its signers never trusts an unsigned file, even in an admin-only folder:
+            // a stealer running as administrator can drop one there (seen in the wild: an unsigned copy
+            // in Chrome's Application folder matched Chrome's own pattern).
+            if (p.Signers != null && p.Signers.Length > 0) return false;
             if (!s.UserWritable) return true;
             return false;
         }

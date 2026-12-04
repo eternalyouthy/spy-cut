@@ -150,8 +150,9 @@ Describe 'Get-STTrust' {
     It 'never trusts an unsigned file in a user-writable folder' {
         Get-STTrust -Sig ([pscustomobject]@{ status = 'NotSigned'; signer = $null }) -Signers @() -UserWritable $true | Should Be 'untrusted'
     }
-    It 'trusts an unsigned file by path only in an admin-only folder' {
+    It 'trusts an unsigned file by path only in an admin-only folder, and only for an app without a listed signer' {
         Get-STTrust -Sig ([pscustomobject]@{ status = 'NotSigned'; signer = $null }) -Signers @() -UserWritable $false | Should Be 'path'
+        Get-STTrust -Sig ([pscustomobject]@{ status = 'NotSigned'; signer = $null }) -Signers @('Google LLC') -UserWritable $false | Should Be 'untrusted'
     }
     It 'never trusts an invalid signature' {
         Get-STTrust -Sig ([pscustomobject]@{ status = 'Invalid'; signer = 'Google LLC' }) -Signers @('Google LLC') -UserWritable $false | Should Be 'untrusted'

@@ -870,3 +870,25 @@ runs because the install marker (`installing.json`) was fresh. The sample ran wi
 The sandbox setup (`tools/sandbox`) does not reinstall at all when SpyCut already runs, and writes a
 new small state file every 30 s, because online sandboxes keep files as they are created and miss the
 watcher's in-place heartbeat updates. That diagnostics task exists only in the sandbox build.
+
+## D46 — An app with known signers never trusts an unsigned file on its path
+
+The filter used to trust an **unsigned** image on a whitelisted path when no normal user can write to
+its folder (Program Files, WindowsApps), because only an administrator could have put it there. That
+assumption fails against the stealers this tool targets: they often run as administrator. In a sandbox
+run, an infostealer dropped unsigned copies of itself into several folders under Program Files, one of
+them in Chrome's `Application` folder. That copy matched Chrome's own executable pattern, so its reads
+of Chrome's data would have been allowed silently as "Chrome".
+
+* **If the catalog (or the user's entry) names the expected signers, an unsigned file on that path is
+  never trusted**, wherever it lives. It goes through the normal path: suspend, verify, and an alert
+  when it is still unsigned. Every executable of the browsers and messengers in the catalog is signed.
+* Path-only trust for unsigned files in admin-only folders stays **only for entries without a signer**
+  (apps that ship unsigned builds, such as some Chromium and Gecko forks). Those remain exposed to an
+  administrator dropping a file into their folder; the README's threat model covers that.
+* A user entry for an unsigned tool keeps working through its pinned version (D28), unchanged.
+* Discovery reports such a file as `untrusted` instead of `path`, so the install summary shows it.
+
+Measured risk of false positives: on a fresh Windows image with Chrome, Edge and Firefox, the only
+unsigned file in an admin-only folder of an app with a listed signer was an uninstaller, which never
+reads profile data.

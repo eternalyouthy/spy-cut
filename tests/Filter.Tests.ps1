@@ -86,6 +86,19 @@ Describe 'TargetFilter.Evaluate' {
         Set-Cached $g "$TestDrive\app\chrome.exe" 'NotSigned' $null $false
         [string]$g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
     }
+    It 'never trusts an unsigned binary on the path of an app that names its signers, even in an admin-only folder' {
+        # An administrator stealer dropped an unsigned copy into Chrome's Application folder.
+        $g = New-Object SpyCut.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddPattern($p, "$TestDrive\app\*.exe")
+        $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
+        Set-Cached $g "$TestDrive\app\chrome.exe" 'NotSigned' $null $false
+        $d = $g.Evaluate((New-Ev $login "$TestDrive\app\chrome.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Reason | Should Match 'NotSigned'
+        $r = $g.AddPrincipal('reader:x', 'reader', 'x', 'X', [string[]]@('X Inc')); $g.AddPattern($r, "$TestDrive\reader\scan.exe")
+        Set-Cached $g "$TestDrive\reader\scan.exe" 'NotSigned' $null $false
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Alert'
+    }
     It 'trusts a user-whitelisted unsigned, user-writable image only in its pinned version' {
         $img = "$TestDrive\tool\mytool.exe"; New-File $img 'v1'
         $fi = New-Object IO.FileInfo $img
