@@ -11,8 +11,8 @@ function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o.PSObjec
 function New-STFilter {
     <#
         TargetFilter from config.json: one principal per armed app instance (its executable
-        patterns + expected signers, owner of its targets), plus global principals for system
-        readers, confirmed third-party readers and user whitelist entries.
+        patterns + expected signers, owner of its targets) and its app-scoped readers, plus global
+        principals for system readers, confirmed third-party readers and user whitelist entries.
     #>
     param([Parameter(Mandatory)]$Config, [hashtable]$SigCache = @{})
     $cache = New-Object SpyCut.Core.SigCache
@@ -31,6 +31,12 @@ function New-STFilter {
         $name = if ($a.account) { "$($a.name) ($($a.account))" } else { $a.name }
         $p = $f.AddPrincipal($key, 'app', $a.id, $name, [string[]]@($a.signers))
         foreach ($pat in @($a.executables.patterns)) { if ($pat) { $f.AddPattern($p, [string]$pat) } }
+        # Readers trusted for this app's data only (catalog "readers", e.g. NVIDIA's tools reading Steam).
+        foreach ($r in @(Get-Prop $a 'readers' @())) {
+            if (-not $r -or -not (Get-Prop $r 'id')) { continue }
+            $rp = $f.AddPrincipal("appreader:$($r.id)|$key", 'appReader', $a.id, [string]$r.name, [string[]]@($r.signers))
+            foreach ($pat in @($r.patterns)) { if ($pat) { $f.AddPattern($rp, [string]$pat) } }
+        }
         foreach ($t in @($a.targets)) {
             $items = (@($t.items) -join ', ')
             if ($t.kind -eq 'file') { $f.AddFileTarget([string]$t.path, $p, $key, $items) }

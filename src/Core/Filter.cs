@@ -308,6 +308,18 @@ namespace SpyCut.Core
             return null;
         }
 
+        /// <summary>
+        /// An app-scoped reader (catalog "readers" of an app, e.g. a GPU tool scanning Steam's config for
+        /// the game library) may read that app's data, in every instance of the app, and nothing else.
+        /// </summary>
+        bool ReadsFor(int id, TargetHit t)
+        {
+            if (t == null) return false;
+            var p = GetPrincipal(id); var o = GetPrincipal(t.Owner);
+            return p != null && o != null && p.Kind == "appReader" && o.Kind == "app"
+                && string.Equals(p.AppId, o.AppId, StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>Principals whose executable patterns match the image path (cached per path).</summary>
         public int[] MatchProcess(string image)
         {
@@ -342,7 +354,7 @@ namespace SpyCut.Core
                 // readers touch such files all the time: drop. Anyone else: a hard link to a credential store
                 // created inside the folder (it shares the store's SACL and can have any name) is exactly
                 // this case, so look at the file: more than one name, or already gone again, is an alert.
-                foreach (int id in procs) if (_global.Contains(id) || (folder != null && folder.Owner == id)) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+                foreach (int id in procs) if (_global.Contains(id) || (folder != null && folder.Owner == id) || ReadsFor(id, folder)) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 int links = LinkCounter != null ? LinkCounter(d.ObjectName) : 1;
                 if (links == 1) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 d.Target = folder;
@@ -362,7 +374,8 @@ namespace SpyCut.Core
                 // Outside every target (hard link elsewhere, another tool's SACL) only the global readers are
                 // trusted silently; a known app reading it is reported as cross-app below. Exception: a file
                 // below the app's own armed folder (moved there with its audit entry) is the app's own data.
-                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id) || (tree != null && tree.Owner == id);
+                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id) || (tree != null && tree.Owner == id)
+                               || ReadsFor(id, d.Target) || ReadsFor(id, tree);
                 if (!allowed) continue;
                 anyAllowedPath = true;
                 if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
@@ -379,20 +392,21 @@ namespace SpyCut.Core
                 return d;
             }
 
-            // 2) another known app (e.g. one browser importing another's data)
-            if (procs.Length > 0)
+            // 2) another known app (e.g. one browser importing another's data). Only the monitored apps
+            // themselves: a reader trusted for one app's data (appReader) gets no leniency elsewhere.
+            bool anyApp = false;
+            foreach (int id in procs)
             {
-                foreach (int id in procs)
+                if (_principals[id].Kind != "app") continue;
+                anyApp = true;
+                if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
                 {
-                    if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
-                    {
-                        d.Verdict = Verdict.CrossApp; d.MatchedPrincipal = _principals[id].Key;
-                        d.Reason = "validly signed " + _principals[id].Name + " read another app's data";
-                        return d;
-                    }
+                    d.Verdict = Verdict.CrossApp; d.MatchedPrincipal = _principals[id].Key;
+                    d.Reason = "validly signed " + _principals[id].Name + " read another app's data";
+                    return d;
                 }
-                if (sig == null) { d.Verdict = Verdict.NeedsVerify; d.Reason = "known app path (cross-app), signature not cached"; return d; }
             }
+            if (anyApp && sig == null) { d.Verdict = Verdict.NeedsVerify; d.Reason = "known app path (cross-app), signature not cached"; return d; }
 
             d.Verdict = Verdict.Alert;
             d.Reason = d.Target == null

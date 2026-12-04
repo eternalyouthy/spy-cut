@@ -162,6 +162,44 @@ Describe 'TargetFilter.Evaluate' {
         # the direct children of the folder still go through the name filter as before
         [string]$f.Evaluate((New-Ev "$ud\Last Version" "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Drop'
     }
+    It 'lets an app-scoped reader read only that app''s data, in every instance of the app' {
+        $g = New-Object SpyCut.Core.TargetFilter
+        $steam = $g.AddPrincipal('steam|', 'app', 'steam', 'Steam', [string[]]@('Valve'))
+        $chromeA = $g.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Chrome A', [string[]]@('Google LLC'))
+        $chromeB = $g.AddPrincipal('chrome|S-2', 'app', 'chrome', 'Chrome B', [string[]]@('Google LLC'))
+        $gpu = $g.AddPrincipal('appreader:gpu|steam|', 'appReader', 'steam', 'GPU tool', [string[]]@('GPU Corp'))
+        $g.AddPattern($gpu, "$TestDrive\gpu\container.exe")
+        $tool = $g.AddPrincipal('appreader:tool|chrome|S-1', 'appReader', 'chrome', 'Chrome tool', [string[]]@('Tool Inc'))
+        $g.AddPattern($tool, "$TestDrive\tool\t.exe")
+        New-File "$TestDrive\gpu\container.exe" 'gpu'; New-File "$TestDrive\tool\t.exe" 'tool'
+        New-File "$TestDrive\steam\config\loginusers.vdf"; New-File "$TestDrive\b\Login Data"
+        $g.AddDirTarget("$TestDrive\steam\config", 'files', [string[]]@('loginusers.vdf'), $steam, 'steam|', 'config\loginusers.vdf')
+        $g.AddFileTarget($login, $chromeA, 'chrome|S-1', 'Login Data')
+        $g.AddFileTarget("$TestDrive\b\Login Data", $chromeB, 'chrome|S-2', 'Login Data')
+        $vdf = "$TestDrive\steam\config\loginusers.vdf"
+        $gpuExe = "$TestDrive\gpu\container.exe"
+
+        # not verified yet: suspend -> verify -> resume, as for the app itself
+        [string]$g.Evaluate((New-Ev $vdf $gpuExe)).Verdict | Should Be 'NeedsVerify'
+        Set-Cached $g $gpuExe 'Valid' 'GPU Corp' $false
+        $d = $g.Evaluate((New-Ev $vdf $gpuExe))
+        [string]$d.Verdict | Should Be 'Allowed'
+        $d.MatchedPrincipal | Should Be 'appreader:gpu|steam|'
+        # a non-sensitive file in the armed folder: dropped like for the app
+        New-File "$TestDrive\steam\config\other.vdf"
+        [string]$g.Evaluate((New-Ev "$TestDrive\steam\config\other.vdf" $gpuExe)).Verdict | Should Be 'Drop'
+        # another app's data: a full alert, not the low-severity cross-app verdict
+        $d = $g.Evaluate((New-Ev $login $gpuExe))
+        [string]$d.Verdict | Should Be 'Alert'
+        # wrong signer on the reader's path: alert
+        Set-Cached $g $gpuExe 'Valid' 'Someone Else' $true
+        [string]$g.Evaluate((New-Ev $vdf $gpuExe)).Verdict | Should Be 'Alert'
+        # a reader for one app id covers that app in every user profile
+        Set-Cached $g "$TestDrive\tool\t.exe" 'Valid' 'Tool Inc' $false
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\tool\t.exe")).Verdict | Should Be 'Allowed'
+        [string]$g.Evaluate((New-Ev "$TestDrive\b\Login Data" "$TestDrive\tool\t.exe")).Verdict | Should Be 'Allowed'
+        [string]$g.Evaluate((New-Ev $vdf "$TestDrive\tool\t.exe")).Verdict | Should Be 'Alert'
+    }
     It 'is case-insensitive on paths' {
         [string]$f.Evaluate((New-Ev $login.ToUpperInvariant() "$TestDrive\APP\CHROME.EXE")).Verdict | Should Be 'Allowed'
     }

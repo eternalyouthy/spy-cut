@@ -111,6 +111,7 @@ Describe 'New-STFilter (config -> filter)' {
             apps = @(
                 [pscustomobject]@{ id = 'chrome'; name = 'Google Chrome'; user = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; account = 'TESTPC\alice'
                     status = 'ready'; signers = @('Google LLC'); executables = [pscustomobject]@{ patterns = @("$TestDrive\app\*.exe") }
+                    readers = @([pscustomobject]@{ id = 'imp'; name = 'Importer'; signers = @('Imp Co'); patterns = @("$TestDrive\imp\imp.exe"); found = @() })
                     targets = @([pscustomobject]@{ path = "$ud\Default\Login Data"; kind = 'file'; inherit = 'none'; match = $null; items = @('Login Data') },
                                 [pscustomobject]@{ path = $ud; kind = 'dir'; inherit = 'files'; match = @('Local State'); items = @('Local State') }) },
                 [pscustomobject]@{ id = 'brave'; name = 'Brave'; user = 'S-1'; account = $null; status = 'not_installed'; signers = @(); executables = [pscustomobject]@{ patterns = @() }; targets = @() })
@@ -122,8 +123,11 @@ Describe 'New-STFilter (config -> filter)' {
 
     function New-Ev([string]$o, [string]$i) { $e = New-Object SpyCut.Core.RawEvent; $e.ObjectName = $o; $e.ProcessName = $i; $e.AccessMask = 1; $e.TimeUtc = [datetime]::UtcNow; $e }
 
-    It 'creates principals only for ready apps, accepted readers and user entries' {
-        $f.PrincipalCount | Should Be 2
+    It 'creates principals only for ready apps (with their app readers), accepted readers and user entries' {
+        $f.PrincipalCount | Should Be 3
+        $f.GetPrincipal(1).Kind | Should Be 'appReader'
+        $f.GetPrincipal(1).AppId | Should Be 'chrome'
+        $f.MatchProcess("$TestDrive\imp\imp.exe") | Should Be 1
         $f.TargetCount | Should Be 2
     }
     It 'allows the owner from the cached signature and alerts on others' {
@@ -159,6 +163,14 @@ Describe 'Incidents and reports' {
         $txt = [IO.File]::ReadAllText("$($b.reportBase).txt")
         foreach ($s in '1. VERDICT', '2. WHAT WAS TARGETED', '3. OFFENDING PROCESS', '4. TIMELINE', '5. ACTIONS TAKEN', '6. WHAT TO DO NOW', '7. COULD THIS BE A FALSE POSITIVE') { $txt | Should Match ([regex]::Escape($s)) }
         (Get-Content -Raw "$($b.reportBase).json" | ConvertFrom-Json).eventCount | Should Be 2
+        $txt | Should Match 'Delete the file shown above'
+    }
+    It 'does not tell the user to delete a validly signed program from an admin-only folder' {
+        $c = Add-STIncidentItem -Item (New-Item2 'alert' 'X:\steam\config\config.vdf' 6262) -Mode Test
+        $c.process | Add-Member -NotePropertyName signedProtected -NotePropertyValue $true -Force
+        $txt = Format-STIncidentText -Incident $c
+        $txt | Should Not Match 'Delete the file shown above'
+        $txt | Should Match 'Read section 7 first'
     }
     It 'rates a cross-app read as low severity without planned kill' {
         $c = Add-STIncidentItem -Item (New-Item2 'crossapp' 'X:\ud\Default\Login Data' 5151) -Mode Armed

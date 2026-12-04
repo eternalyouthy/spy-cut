@@ -122,7 +122,8 @@
         "{LocalAppData}\\Programs\\Opera\\*.exe",
         "{LocalAppData}\\Programs\\Opera\\*\\*.exe",
         "{ProgramFiles}\\Opera\\*.exe",
-        "{ProgramFiles}\\Opera\\*\\*.exe"
+        "{ProgramFiles}\\Opera\\*\\*.exe",
+        "{LocalAppData}\\Temp\\.opera\\*\\*\\installing\\installer.exe"
       ],
       "signers": [ "Opera Norway AS" ],
       "browserImages": [ "opera.exe" ]
@@ -136,7 +137,8 @@
       "uninstall": "^Opera GX",
       "executables": [
         "{LocalAppData}\\Programs\\Opera GX\\*.exe",
-        "{LocalAppData}\\Programs\\Opera GX\\*\\*.exe"
+        "{LocalAppData}\\Programs\\Opera GX\\*\\*.exe",
+        "{LocalAppData}\\Temp\\.opera\\*\\*\\installing\\installer.exe"
       ],
       "signers": [ "Opera Norway AS" ],
       "browserImages": [ "opera.exe" ], "verified": false
@@ -368,7 +370,15 @@
         { "path": "config\\config.vdf", "type": "file", "save": "replaced" }
       ],
       "executables": [ "{Root}\\*.exe", "{Root}\\bin\\*.exe", "{Root}\\bin\\cef\\*\\*.exe" ],
-      "signers": [ "Valve", "Valve Corp.", "Valve Corporation" ]
+      "signers": [ "Valve", "Valve Corp.", "Valve Corporation" ],
+      "readers": [
+        { "id": "nvidia", "name": "NVIDIA app (game library scan)",
+          "executables": [
+            "{ProgramFiles}\\NVIDIA Corporation\\NvContainer\\nvcontainer.exe",
+            "{ProgramFiles}\\NVIDIA Corporation\\NVIDIA App\\CEF\\*.exe"
+          ],
+          "signers": [ "NVIDIA Corporation" ] }
+      ]
     },
     {
       "id": "filezilla", "name": "FileZilla", "category": "other", "scope": "user", "layout": "files",

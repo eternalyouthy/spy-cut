@@ -110,6 +110,13 @@ function Test-STCatalog {
         foreach ($rr in @(Get-P $app 'registryRoots' @())) {
             if (@('HKLM', 'HKCU') -notcontains (Get-P $rr 'hive')) { $e.Add("${w}: registryRoots hive must be HKLM|HKCU") }
         }
+        foreach ($ar in @(Get-P $app 'readers' @())) {
+            $rw = "${w} reader '$(Get-P $ar 'id')'"
+            if ((Get-P $ar 'id') -notmatch '^[a-z0-9-]+$' -or -not (Get-P $ar 'name')) { $e.Add("${rw}: needs an id ([a-z0-9-]+) and a name") }
+            if (@(Get-P $ar 'signers' @()).Count -eq 0) { $e.Add("${rw}: needs signers") }
+            if (@(Get-P $ar 'executables' @()).Count -eq 0) { $e.Add("${rw}: needs executables") }
+            foreach ($x in @(Get-P $ar 'executables' @())) { & $checkPattern "${rw} executable" $x $false }
+        }
         $s = Get-P $app 'search'
         if ($s -and -not (Get-P $s 'marker')) { $e.Add("${w}: search needs a marker") }
         $un = Get-P $app 'uninstall'
@@ -629,7 +636,7 @@ function Invoke-STDiscovery {
                 id = $app.id; name = $app.name; category = $app.category; scope = $app.scope
                 user = $sid; account = $(if ($u) { $u.User.Account } else { $null })
                 status = 'not_installed'; reason = $null; roots = @(); profiles = @(); items = @(); targets = @()
-                executables = [ordered]@{ patterns = @(); found = @() }
+                executables = [ordered]@{ patterns = @(); found = @() }; readers = @()
                 signers = @($app.signers); browserImages = @(Get-P $app 'browserImages' @())
                 verified = [bool](Get-P $app 'verified' $true); warnings = $aw
             }
@@ -753,6 +760,19 @@ function Invoke-STDiscovery {
                         $rec.reason = "none of its executables can be verified (unsigned or unexpected signer in a user-writable folder); arming it would alert on the app itself"
                     }
                 }
+
+                # ---- app-scoped readers: another vendor's tool that reads this app's data by design
+                # (e.g. a GPU tool scanning Steam's config for the game library). Trusted for this app only.
+                $rds = @()
+                foreach ($ar in @(Get-P $app 'readers' @())) {
+                    $rp = New-Object System.Collections.Generic.List[string]
+                    foreach ($x in @($ar.executables)) { $e = Expand-STTokens $x $tokens; if ($e -and -not ($rp -contains $e)) { $rp.Add($e) } }
+                    $rds += [pscustomobject]@{
+                        id = $ar.id; name = $ar.name; signers = @($ar.signers); patterns = $rp.ToArray()
+                        found = @(Resolve-STExecutables -Patterns $rp -Signers @($ar.signers) -SigCache $SigCache -Verifier $Verifier -WritableTest $WritableTest)
+                    }
+                }
+                $rec.readers = $rds
             } catch {
                 $rec.status = 'error'; $rec.reason = $_.Exception.Message
             }
@@ -869,6 +889,16 @@ function Format-STDiscoverySummary {
         $ok = @($found | Where-Object { $_.trust -eq 'signature' -or $_.trust -eq 'path' }).Count
         $state = if ($r.accepted) { 'whitelisted' } else { 'detected - needs your confirmation' }
         & $line ('  {0,-28} {1,-10} {2,-36} exe ok/found {3}/{4}' -f $r.name, $r.kind, $state, $ok, $found.Count)
+    }
+    $seen = @{}
+    foreach ($a in @($Result.apps | Where-Object { $_.status -eq 'ready' })) {
+        foreach ($r in @(Get-P $a 'readers' @())) {
+            $found = @($r.found)
+            if ($found.Count -eq 0 -or $seen.ContainsKey("$($a.id)|$($r.id)")) { continue }
+            $seen["$($a.id)|$($r.id)"] = 1
+            $ok = @($found | Where-Object { $_.trust -eq 'signature' -or $_.trust -eq 'path' }).Count
+            & $line ('  {0,-28} {1,-10} {2,-36} exe ok/found {3}/{4}' -f $r.name, 'app', "may read $($a.name) only", $ok, $found.Count)
+        }
     }
     foreach ($w in @($Result.warnings)) { & $line "Warning: $w" }
     & $line ("Discovery took {0:N1} s." -f ($Result.durationMs / 1000))

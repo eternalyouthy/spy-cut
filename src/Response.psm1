@@ -427,6 +427,11 @@ function Invoke-STIncidentFileFacts {
             $p.size = $fi.Length; $p.fileCreatedUtc = $fi.CreationTimeUtc.ToString('o')
             $r = [SpyCut.Core.Authenticode]::Verify($img)
             $p.signature = if ($r.SignerName) { "$($r.Status) ($($r.Kind), signer: $($r.SignerName))" } else { "$($r.Status)" }
+            # A signed program in an admin-only folder (a vendor's service, say) gets different advice:
+            # deleting its files or its service entry can break the PC and is rarely the right fix.
+            $prot = $false
+            try { $prot = ([string]$r.Status -eq 'Valid') -and -not [SpyCut.Core.Acl]::IsUserWritable($img) } catch { }
+            $p | Add-Member -NotePropertyName signedProtected -NotePropertyValue $prot -Force
             if ($fi.Length -lt 512MB) { $p.sha256 = (Get-FileHash -LiteralPath $img -Algorithm SHA256).Hash }
             $mw = Get-STZoneIdentifier $img
             if ($mw) { $p.downloadedFrom = [pscustomobject]@{ zoneId = $mw.zoneId; hostUrl = $mw.hostUrl; referrerUrl = $mw.referrerUrl } }
@@ -501,7 +506,7 @@ function Format-STIncidentText {
         foreach ($c in @($en.spawned) | Select-Object -First 20) { & $L "     $(& $loc $c.utc)  PID $($c.pid)  $($c.commandLine)" }
     }
     if ($en -and @($en.persistence).Count) {
-        & $L '   AUTOSTART ENTRIES pointing to this file (remove them):'
+        & $L $(if (Get-Prop $p 'signedProtected' $false) { '   AUTOSTART ENTRIES pointing to this file:' } else { '   AUTOSTART ENTRIES pointing to this file (remove them):' })
         foreach ($x in @($en.persistence)) { & $L "     [$($x.type)] $($x.location) : $($x.name)  ->  $($x.command)$(if ($x.match -eq 'name') { '  (file name match only)' })" }
     }
     & $L ''
@@ -527,7 +532,13 @@ function Format-STIncidentText {
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
         & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
-        & $L '   - Delete the file shown above and every autostart entry listed for it.'
+        if (Get-Prop $p 'signedProtected' $false) {
+            & $L '   - Read section 7 first: this program is validly signed and installed in a folder only'
+            & $L '     administrators can change. If it is software you installed, do not delete its files or'
+            & $L '     services; update it, change its settings or uninstall it through Windows Settings.'
+        } else {
+            & $L '   - Delete the file shown above and every autostart entry listed for it.'
+        }
         & $L '   - If the theft may have succeeded, from ANOTHER device: change your passwords;'
         & $L '     Telegram: Settings > Devices > terminate other sessions; Discord: change password (revokes the token);'
         & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'

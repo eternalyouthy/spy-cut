@@ -64,6 +64,33 @@ Describe 'targets.json' {
         ($errs -join "`n") | Should Match 'needs save = inPlace\|replaced'
         ($errs -join "`n") | Should Match "'\.\.' not allowed"
     }
+    It 'validates app-scoped readers' {
+        $bad = $cat | ConvertTo-Json -Depth 12 | ConvertFrom-Json
+        $bad.apps[0] | Add-Member -NotePropertyName readers -NotePropertyValue @(
+            [pscustomobject]@{ id = 'Bad Id'; name = 'X'; executables = @('{Root}\x.exe'); signers = @() }) -Force
+        $errs = (Test-STCatalog $bad) -join "`n"
+        $errs | Should Match "reader 'Bad Id': needs an id"
+        $errs | Should Match "reader 'Bad Id': needs signers"
+        $errs | Should Match '\{Root\} only allowed in executables'
+    }
+}
+
+Describe 'Set-STReaderAcceptance' {
+    Import-Module (Join-Path $repo 'src\Setup.psm1') -Force -DisableNameChecking
+    It 'keeps system readers trusted and third-party readers only when the user accepted them' {
+        $r = @(
+            [pscustomobject]@{ id = 'defender'; source = 'system'; accepted = $false },
+            [pscustomobject]@{ id = 'eset'; source = 'thirdParty'; accepted = $true },
+            [pscustomobject]@{ id = 'dropbox'; source = 'thirdParty'; accepted = $false })
+        Set-STReaderAcceptance -Readers $r -Accepted @('dropbox')
+        $r[0].accepted | Should Be $true
+        $r[1].accepted | Should Be $false
+        $r[2].accepted | Should Be $true
+        # nothing accepted (the usual rediscovery case): system readers stay trusted
+        Set-STReaderAcceptance -Readers $r -Accepted @()
+        $r[0].accepted | Should Be $true
+        $r[2].accepted | Should Be $false
+    }
 }
 
 Describe 'Expand-STTokens / Resolve-STWildPath' {

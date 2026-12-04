@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '0.5.0'
+$script:Version = '0.5.1'
 
 function Get-STVersion { $script:Version }
 
@@ -71,7 +71,7 @@ function Invoke-STDiscoveryPass {
     if (-not $response) {
         $response = [pscustomobject][ordered]@{ killAncestors = $true; maxAncestorKill = 1; quarantine = $true; keepRdpFromLan = $false; firewallRules = @(); restoreShortcut = ''; securityLogFlushMs = 100 }
     }
-    foreach ($r in $disc.readers) { if ($accepted -contains $r.id) { $r.accepted = $true } }
+    Set-STReaderAcceptance -Readers @($disc.readers) -Accepted $accepted
 
     [pscustomobject][ordered]@{
         schemaVersion = 1
@@ -87,4 +87,16 @@ function Invoke-STDiscoveryPass {
     }
 }
 
-Export-ModuleMember -Function Get-STVersion, Copy-STAppFiles, Get-STVerifier, Invoke-STDiscoveryPass
+function Set-STReaderAcceptance {
+    <#
+        Marks the discovered readers as trusted: system readers (Defender, Windows Search, OneDrive)
+        always, third-party readers only if the user accepted them (whitelist.acceptedReaders).
+    #>
+    param([object[]]$Readers = @(), [string[]]$Accepted = @())
+    foreach ($r in @($Readers)) {
+        if (-not $r -or -not $r.PSObject.Properties['accepted']) { continue }
+        $r.accepted = [bool](($r.source -eq 'system') -or (@($Accepted) -contains $r.id))
+    }
+}
+
+Export-ModuleMember -Function Get-STVersion, Copy-STAppFiles, Get-STVerifier, Invoke-STDiscoveryPass, Set-STReaderAcceptance

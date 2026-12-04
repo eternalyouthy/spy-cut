@@ -40,7 +40,8 @@ $stats = Invoke-STLocked {
     if ($latest) {
         foreach ($k in 'mode', 'response', 'core', 'whitelist') { if ($latest.PSObject.Properties[$k]) { $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $latest.$k -Force } }
         $acc = @(); if ($latest.PSObject.Properties['whitelist'] -and $latest.whitelist -and $latest.whitelist.PSObject.Properties['acceptedReaders']) { $acc = @($latest.whitelist.acceptedReaders) }
-        if ($cfg.discovery -and $cfg.discovery.PSObject.Properties['readers']) { foreach ($r in @($cfg.discovery.readers)) { if ($r -and $r.PSObject.Properties['accepted']) { $r.accepted = [bool]($acc -contains $r.id) } } }
+        # System readers stay trusted: acceptedReaders lists only the user's third-party choices.
+        if ($cfg.discovery -and $cfg.discovery.PSObject.Properties['readers']) { Set-STReaderAcceptance -Readers @($cfg.discovery.readers) -Accepted $acc }
     }
     Save-STJson -InputObject $cfg -Path $paths.Config
 

@@ -38,6 +38,7 @@ redirection works) or per machine:
 | `package` | no | MSIX package name; its install folder is added |
 | `signers` | yes, may be empty | expected Authenticode signer names (certificate CN) |
 | `browserImages` | browsers | process image names, used by the browser-launch sensor (v1.1) |
+| `readers` | no | other vendors' tools that read **this app's** data by design: `{id, name, executables, signers}` (see Readers) |
 | `verified` | no | `false` = paths, save modes or signers not yet confirmed on a real install |
 
 ## Items
@@ -69,3 +70,9 @@ re-arms lost SACLs and counts them, which shows when an entry needs to change.
 `systemReaders` (Defender, Windows Search, OneDrive) are always whitelisted, by path **and**
 signature. `thirdPartyReaders` (antivirus, backup, sync) are proposed at install when their
 `detect` regex matches an installed program's `DisplayName`; the user confirms each one.
+
+An app's own `readers` list is narrower: those executables (path **and** signer, as always) may
+read that one app's data and nothing else. Example: NVIDIA's container service reads Steam's
+`config\loginusers.vdf` and `config.vdf` every night to find the game library. The same process
+reading a browser's passwords is a normal alert; it gets no "known app" leniency elsewhere.
+Prefer this over a global reader whenever a tool has a reason to touch only one app.

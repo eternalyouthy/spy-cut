@@ -764,3 +764,39 @@ same alert whether the change was harmless or not.
   the service accounts) could change something, a closed folder inherits again, or a
   quarantined file can be executed: alert and repair. An extra read-only entry (the
   *Continue* button) is repaired quietly and logged.
+
+## D43 — Rediscovery keeps the system readers; readers trusted for one app only
+
+Findings from a 48 h field test in Test mode on a real Windows 11 PC.
+
+**Rediscovery dropped the system readers.** `rediscover.ps1` re-applied the user's accepted
+third-party readers with `accepted = (acceptedReaders contains id)`. That list holds only the
+user's third-party choices, so Defender, Windows Search and OneDrive came out as *not accepted*
+after the first rediscovery (daily, and at every logon): the watcher's principal count fell
+from 11 to 8 and the next watcher start also lost the XPath exclusions for Defender and the
+indexer. In Test mode nothing showed; in Armed mode the first Defender scan of a browser
+profile would have been treated as a stealer. Both install and rediscovery now go through one
+function, `Set-STReaderAcceptance`: system readers always, third-party readers only if accepted.
+
+**A signed tool that reads one app's data by design.** NVIDIA's container service
+(`nvcontainer.exe`, Program Files, signed by NVIDIA) reads Steam's `config\loginusers.vdf` and
+`config\config.vdf` every night to find the game library. That was a high-severity alert, which
+in Armed mode means killing a vendor service and cutting the network every night.
+
+* Considered: a global reader like Defender. Rejected: it would also let the NVIDIA process read
+  browser passwords silently, and nothing in its job needs that.
+* Considered: treating every validly signed process in an admin-only folder as low severity.
+  Rejected for now: it is a much wider policy change (signed LOLBins, signed tools abused by
+  loaders) that a single observed case does not justify.
+* Chosen: `readers` on the app's catalog entry, `{id, name, executables, signers}`. Discovery
+  expands them per app instance; the filter adds them as `appReader` principals with the app's
+  id. Such a reader is trusted (path **and** signer, cache miss = suspend → verify → resume) for
+  every instance of that app and for nothing else. Reading another app's data is a normal
+  alert: it does not get the low-severity "known app reads another app" verdict, which stays
+  reserved for the monitored apps themselves.
+
+**Opera's updater runs from `%TEMP%`.** Opera's auto-update starts a signed
+`installer.exe` from `%LOCALAPPDATA%\Temp\.opera\<id>\<mangled install path>\installing\`, and
+it reads Opera's `Local State`. The pattern `{LocalAppData}\Temp\.opera\*\*\installing\installer.exe`
+is now one of Opera's (and Opera GX's) executables. The folder is user-writable, so trust
+comes from the Opera signature only, as for the per-user Opera install itself.
