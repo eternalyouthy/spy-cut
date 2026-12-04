@@ -2,7 +2,7 @@
   "_comment": "Illustrative shape of %ProgramData%\\SpyCut\\data\\config.json (fabricated placeholder values). The real file is generated on the target machine and never belongs in the repository.",
   "schemaVersion": 1,
   "product": "SpyCut",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "mode": "Test",
   "updatedUtc": "2026-01-01T12:00:00.0000000Z",
   "installedUtc": "2026-01-01T12:00:00.0000000Z",

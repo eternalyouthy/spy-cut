@@ -178,6 +178,24 @@ function Read-STJson {
     return ($t | ConvertFrom-Json)
 }
 
+function Test-STInstallerAlive {
+    <#
+        Is the install.ps1 that wrote this installing.json marker ({ utc, pid }) still running? Its PID must
+        exist and have started before the marker was written; otherwise the installer is gone (window closed,
+        crash) and the PID may belong to an unrelated process now. $GetStartUtc is for tests.
+    #>
+    param($Marker, [scriptblock]$GetStartUtc = { param($id) try { (Get-Process -Id $id -ErrorAction Stop).StartTime.ToUniversalTime() } catch { $null } })
+    if ($null -eq $Marker -or -not $Marker.PSObject.Properties['pid'] -or -not $Marker.PSObject.Properties['utc']) { return $false }
+    $id = 0
+    if (-not [int]::TryParse([string]$Marker.pid, [ref]$id) -or $id -le 0) { return $false }
+    $written = $null
+    if ($Marker.utc -is [datetime]) { $written = $Marker.utc.ToUniversalTime() }
+    else { try { $written = [datetime]::Parse([string]$Marker.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { return $false } }
+    $start = & $GetStartUtc $id
+    if ($null -eq $start) { return $false }
+    return ([datetime]$start -le $written.AddSeconds(5))
+}
+
 # ------------------------------------------------------------------ cross-process lock
 function Invoke-STLocked {
     <#

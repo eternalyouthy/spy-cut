@@ -242,3 +242,32 @@ Describe 'Set-STInstallAcl (install folder layout, D42)' {
         @(Get-STInstallAclProblems -Path $root).Count | Should Be 0
     }
 }
+
+Describe 'Test-STInstallerAlive' {
+    $written = [datetime]::new(2026, 1, 2, 10, 0, 0, [DateTimeKind]::Utc)
+    $marker = [pscustomobject]@{ utc = $written.ToString('o'); pid = 4242 }
+
+    It 'is alive when the PID exists and started before the marker was written' {
+        Test-STInstallerAlive $marker -GetStartUtc { param($id) $written.AddMinutes(-1) } | Should Be $true
+    }
+    It 'is gone when the PID does not exist (window closed, crash)' {
+        Test-STInstallerAlive $marker -GetStartUtc { param($id) $null } | Should Be $false
+    }
+    It 'is gone when the PID was reused by a process started after the marker' {
+        Test-STInstallerAlive $marker -GetStartUtc { param($id) $written.AddMinutes(3) } | Should Be $false
+    }
+    It 'accepts a marker time already parsed as a date' {
+        $m = [pscustomobject]@{ utc = $written; pid = 4242 }
+        Test-STInstallerAlive $m -GetStartUtc { param($id) $written.AddSeconds(-30) } | Should Be $true
+    }
+    It 'treats a missing or malformed marker as gone' {
+        Test-STInstallerAlive $null | Should Be $false
+        Test-STInstallerAlive ([pscustomobject]@{ utc = $written.ToString('o') }) | Should Be $false
+        Test-STInstallerAlive ([pscustomobject]@{ utc = 'not a date'; pid = 4242 }) -GetStartUtc { param($id) $written } | Should Be $false
+        Test-STInstallerAlive ([pscustomobject]@{ utc = $written.ToString('o'); pid = 'x' }) | Should Be $false
+    }
+    It 'finds the current process alive' {
+        $m = [pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); pid = $PID }
+        Test-STInstallerAlive $m | Should Be $true
+    }
+}

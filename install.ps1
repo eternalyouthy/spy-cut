@@ -101,11 +101,45 @@ $paths = Get-STPaths
 # with the old hash) and raise a false tamper alert: it skips its run while this marker is fresh (30 min).
 $installMarker = Join-Path $paths.Data 'installing.json'
 function Set-InstallMarker { if (Test-Path -LiteralPath $paths.Data) { try { Save-STJson -InputObject ([pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); pid = $PID }) -Path $installMarker } catch { } } }
+
+# Two installs at once (a second window, a double double-click) stop each other's watcher and fight over the files.
+$otherInstall = $null
+try { $otherInstall = Read-STJson $installMarker } catch { }
+if ($otherInstall -and [string]$otherInstall.pid -ne [string]$PID -and (Test-STInstallerAlive $otherInstall)) {
+    throw "Another SpyCut install is running (PID $($otherInstall.pid)). Wait for it to finish; run this again afterwards only if you need to."
+}
+# A plain second run over a healthy install of the same version is usually a mistake, and it stops the watcher
+# for a minute for nothing. Any parameter (a mode, -NonInteractive, ...) means the rerun is meant.
+if ($PSBoundParameters.Count -eq 0) {
+    $installed = $null
+    try { $installed = Read-STJson $paths.Config } catch { }
+    $running = Get-STTask 'Watcher'
+    if ($installed -and $installed.PSObject.Properties['version'] -and [string]$installed.version -eq (Get-STVersion) -and $running -and $running.State -eq 4) {
+        $ans = Read-Host "SpyCut $(Get-STVersion) is already installed and its watcher is running. Install it again anyway? [y/N]"
+        if ($ans -notmatch '^(y|yes|j|ja)$') { Write-Host 'Nothing changed. SpyCut keeps running.' -ForegroundColor Green; return }
+    }
+}
 Set-InstallMarker
 
+# If anything below fails after the running watcher was stopped, start it again before giving up: a failed
+# reinstall must not leave the PC unwatched until the watchdog notices. (A closed window or Ctrl+C skips
+# this; the watchdog then ignores the marker of the dead installer and restarts the watcher at its next run.)
+$watcherStopped = $false
+trap {
+    if ($watcherStopped) {
+        Remove-Item -LiteralPath $installMarker -Force -ErrorAction SilentlyContinue
+        try { Start-STTask 'Watcher'; Write-Host 'Install failed: the previous watcher was started again.' -ForegroundColor Yellow }
+        catch { Write-Host "Install failed and the watcher could not be started again: $_" -ForegroundColor Red }
+        try { Write-STLog ERROR "install failed after stopping the watcher; watcher restart requested: $_" } catch { }
+    }
+    break
+}
+
 # ---------------------------------------------------------------- stop a running copy before replacing files
-if (Get-STTask 'Watcher') {
+$runningWatcher = Get-STTask 'Watcher'
+if ($runningWatcher) {
     Write-Step 'Stopping the running watcher (upgrade / reinstall)'
+    $watcherStopped = ($runningWatcher.State -eq 4)
     Stop-STTask 'Watcher'
     for ($i = 0; $i -lt 40 -and (Get-STTask 'Watcher').State -eq 4; $i++) { Start-Sleep -Milliseconds 250 }
 }

@@ -846,3 +846,27 @@ Considered and rejected:
   path with a pinned version and an app scope.
 
 `-Mode Test` stays as a report-only mode for evaluation and demos; it learns nothing.
+
+## D45 — A reinstall never leaves the PC unwatched
+
+A reinstall has to stop the running watcher before it replaces the scripts and the core DLL. A test in
+a sandbox VM showed what happens when that reinstall then stops half-way: the setup was started a second
+time, the second run stopped the watcher and never got to start a new one, and the watchdog skipped its
+runs because the install marker (`installing.json`) was fresh. The sample ran with nothing watching.
+
+* **A failed install starts the previous watcher again.** `install.ps1` remembers whether it stopped a
+  running watcher; any terminating error after that point removes the marker and starts the Watcher
+  task before the script gives up. If the half-replaced files keep the watcher from loading, that is
+  logged and the watchdog reports it, which is better than silence.
+* **The marker counts only while its installer is alive.** It holds the installer's PID and the time it
+  was written; the watchdog skips its run only if that PID still exists and started before the marker
+  (otherwise the PID was reused), and never for more than 30 minutes. A closed window or a crash
+  therefore costs at most one watchdog interval (5 minutes) instead of 30.
+* **No two installs at once.** A second `install.ps1` refuses to run while another one is alive.
+* **A plain rerun asks first.** Run with no parameters over a running install of the same version,
+  `install.ps1` asks before reinstalling; that case is almost always a second double-click. Any
+  parameter (a mode, `-NonInteractive`) means the rerun is meant and it proceeds as before.
+
+The sandbox setup (`tools/sandbox`) does not reinstall at all when SpyCut already runs, and writes a
+new small state file every 30 s, because online sandboxes keep files as they are created and miss the
+watcher's in-place heartbeat updates. That diagnostics task exists only in the sandbox build.

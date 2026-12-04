@@ -28,11 +28,16 @@ $paths = Get-STPaths
 Enable-STFileLog
 Enable-STIncidentOutputs -EventLog
 # install.ps1 is replacing files right now (new DLL, old hash in config.json for a moment): skip this run.
-# A marker older than 30 minutes is from an install that died half-way and no longer counts.
+# The marker counts only while the installer that wrote it is still running, and for 30 minutes at most:
+# an install that was closed or crashed half-way may have stopped the watcher, which this run restarts.
 $marker = Join-Path $paths.Data 'installing.json'
 if (Test-Path -LiteralPath $marker) {
     $age = ([datetime]::UtcNow - (Get-Item -LiteralPath $marker).LastWriteTimeUtc).TotalMinutes
-    if ($age -lt 30) { Write-STLog INFO ("watchdog: install in progress ({0:N0} min); this run skipped" -f $age); exit 0 }
+    $installer = $null
+    try { $installer = Read-STJson $marker } catch { }
+    if ($age -lt 30 -and (Test-STInstallerAlive $installer)) { Write-STLog INFO ("watchdog: install in progress ({0:N0} min); this run skipped" -f $age); exit 0 }
+    Write-STLog WARN ("watchdog: stale install marker ({0:N0} min, installer no longer running); checking anyway" -f $age)
+    Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
 }
 $cfg = Read-STJson $paths.Config
 if (-not $cfg) { Write-STLog ERROR 'watchdog: config.json missing'; exit 3 }
