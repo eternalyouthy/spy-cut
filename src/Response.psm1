@@ -276,7 +276,7 @@ function Get-STPlannedActions {
     param([string]$Severity, [string]$Mode, $Item)
     $now = [datetime]::UtcNow.ToString('o')
     if ($Severity -eq 'low') {
-        return [pscustomobject]@{ utc = $now; action = 'report only'; result = 'low severity: a validly signed known app read another app''s data; no kill, no lockdown' }
+        return [pscustomobject]@{ utc = $now; action = 'report only'; result = 'low severity: a validly signed browser read another browser''s data; no kill, no lockdown' }
     }
     $what = "kill PID $($Item.Event.ProcessId) and its child processes, then block all network traffic"
     if (-not $Item.Event.Live) {
@@ -582,7 +582,7 @@ function Format-STIncidentText {
     & $L ''
     & $L '6. WHAT TO DO NOW'
     if ($i.severity -eq 'low') {
-        & $L '   A known, validly signed app read another app''s data (e.g. a browser importing passwords).'
+        & $L '   A validly signed browser read another browser''s data (e.g. Edge importing from Chrome).'
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
         & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
@@ -737,7 +737,7 @@ function Get-STAlertText {
     $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
     $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in '$(Get-STReportFolderName)' (the shortcut on your Desktop):`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
     if ($Incident.severity -eq 'low') {
-        return @{ Title = 'SpyCut: one app read another app''s saved data'
+        return @{ Title = 'SpyCut: one browser read another browser''s saved data'
                   Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }
     }
     if ($Incident.mode -ne 'Armed' -or -not $r -or -not $r.armed) {

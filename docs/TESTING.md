@@ -119,7 +119,7 @@ With the watcher running (Armed):
 ## 7. Edge import from Chrome
 
 Turn on Edge's "import browser data from Google Chrome on each launch", then start Edge.
-Expected: a **low**-severity report ("one app read another app's saved data"); no kill and
+Expected: a **low**-severity report ("one browser read another browser's saved data"); no kill and
 no lockdown. Record where Edge keeps this setting on the build you tested (still unverified,
 see `docs/TARGETS.md`).
 

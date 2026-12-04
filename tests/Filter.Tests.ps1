@@ -34,6 +34,7 @@ Describe 'TargetFilter.Evaluate' {
     $f.AddPattern($chrome, "$TestDrive\app\*.exe"); $f.AddPattern($chrome, "$TestDrive\app\*\*.exe")
     $edge = $f.AddPrincipal('edge|S-1', 'app', 'edge', 'Microsoft Edge', [string[]]@('Microsoft Corporation'))
     $f.AddPattern($edge, "$TestDrive\edge\msedge.exe")
+    $f.MarkBrowser($chrome); $f.MarkBrowser($edge)
     $reader = $f.AddPrincipal('reader:scan', 'reader', 'scan', 'Scanner', [string[]]@('Scanner Inc'))
     $f.AddPattern($reader, "$TestDrive\reader\scan.exe")
     $f.AddFileTarget("$ud\Default\Login Data", $chrome, 'chrome|S-1', 'Login Data')
@@ -122,6 +123,53 @@ Describe 'TargetFilter.Evaluate' {
     It 'reports another signed browser reading the store as cross-app (low severity)' {
         $d = $f.Evaluate((New-Ev $login "$TestDrive\edge\msedge.exe"))
         [string]$d.Verdict | Should Be 'CrossApp'
+    }
+    It 'gives the cross-app leniency only to a browser reading another browser''s data' {
+        $g = New-Object SpyCut.Core.TargetFilter
+        $c = $g.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Google Chrome', [string[]]@('Google LLC')); $g.MarkBrowser($c)
+        $g.AddPattern($c, "$TestDrive\app\chrome.exe")
+        $e = $g.AddPrincipal('edge|S-1', 'app', 'edge', 'Microsoft Edge', [string[]]@('Microsoft Corporation')); $g.MarkBrowser($e)
+        $g.AddPattern($e, "$TestDrive\edge\msedge.exe")
+        $dc = $g.AddPrincipal('discord|S-1', 'app', 'discord', 'Discord', [string[]]@('Discord Inc.'))
+        $g.AddPattern($dc, "$TestDrive\discord\Discord.exe")
+        $tg = $g.AddPrincipal('telegram|S-1', 'app', 'telegram', 'Telegram', [string[]]@('Telegram FZ-LLC'))
+        $g.AddPattern($tg, "$TestDrive\tg\Telegram.exe")
+        $g.MarkBrowser($g.AddPrincipal('reader:r', 'reader', 'r', 'R', [string[]]@()))     # ignored: only app principals
+        New-File "$TestDrive\discord\Discord.exe" 'dc'; New-File "$TestDrive\tg\Telegram.exe" 'tg'
+        New-File "$TestDrive\dcdata\leveldb\000005.ldb"; New-File "$TestDrive\tdata\key_datas"
+        $g.AddFileTarget($login, $c, 'chrome|S-1', 'Login Data')
+        $g.AddDirTarget("$TestDrive\dcdata\leveldb", 'files', $null, $dc, 'discord|S-1', 'Local Storage')
+        $g.AddFileTarget("$TestDrive\tdata\key_datas", $tg, 'telegram|S-1', 'tdata')
+        foreach ($x in @(@("$TestDrive\app\chrome.exe", 'Google LLC'), @("$TestDrive\edge\msedge.exe", 'Microsoft Corporation'),
+                         @("$TestDrive\discord\Discord.exe", 'Discord Inc.'), @("$TestDrive\tg\Telegram.exe", 'Telegram FZ-LLC'))) {
+            Set-Cached $g $x[0] 'Valid' $x[1]
+        }
+        $ldb = "$TestDrive\dcdata\leveldb\000005.ldb"; $tdata = "$TestDrive\tdata\key_datas"
+
+        # browser -> another browser's store: low severity, as before
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\edge\msedge.exe")).Verdict | Should Be 'CrossApp'
+        # a signed messenger reading a browser's store (a grabber patched into its JS): full alert
+        $d = $g.Evaluate((New-Ev $login "$TestDrive\discord\Discord.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Reason | Should Match 'not whitelisted'
+        # ...or another messenger's store
+        [string]$g.Evaluate((New-Ev $tdata "$TestDrive\discord\Discord.exe")).Verdict | Should Be 'Alert'
+        [string]$g.Evaluate((New-Ev $ldb "$TestDrive\tg\Telegram.exe")).Verdict | Should Be 'Alert'
+        # a browser reading a messenger's store is no import: full alert
+        [string]$g.Evaluate((New-Ev $tdata "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Alert'
+        [string]$g.Evaluate((New-Ev $ldb "$TestDrive\edge\msedge.exe")).Verdict | Should Be 'Alert'
+        # a messenger without a cached signature is not suspended for verification: it gets no leniency anyway
+        Set-Cached $g "$TestDrive\discord\Discord.exe" 'Valid' 'Discord Inc.'
+        [IO.File]::SetLastWriteTimeUtc("$TestDrive\discord\Discord.exe", [datetime]::UtcNow.AddMinutes(2))
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\discord\Discord.exe")).Verdict | Should Be 'Alert'
+        # each app still reads its own data
+        [string]$g.Evaluate((New-Ev $tdata "$TestDrive\tg\Telegram.exe")).Verdict | Should Be 'Allowed'
+        # an app not marked as a browser (config without a category) gets no leniency
+        $h = New-Object SpyCut.Core.TargetFilter
+        $hc = $h.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Google Chrome', [string[]]@('Google LLC')); $h.AddFileTarget($login, $hc, 'chrome|S-1', 'Login Data')
+        $he = $h.AddPrincipal('edge|S-1', 'app', 'edge', 'Microsoft Edge', [string[]]@('Microsoft Corporation')); $h.AddPattern($he, "$TestDrive\edge\msedge.exe")
+        Set-Cached $h "$TestDrive\edge\msedge.exe" 'Valid' 'Microsoft Corporation'
+        [string]$h.Evaluate((New-Ev $login "$TestDrive\edge\msedge.exe")).Verdict | Should Be 'Alert'
     }
     It 'lets a trusted global reader read any target' {
         [string]$f.Evaluate((New-Ev $login "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
