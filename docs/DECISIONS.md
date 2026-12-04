@@ -800,3 +800,49 @@ in Armed mode means killing a vendor service and cutting the network every night
 it reads Opera's `Local State`. The pattern `{LocalAppData}\Temp\.opera\*\*\installing\installer.exe`
 is now one of Opera's (and Opera GX's) executables. The folder is user-writable, so trust
 comes from the Opera signature only, as for the per-user Opera install itself.
+
+## D44 — Learning mode: a supervised baseline, never a blind one
+
+*Status: planned, not implemented yet.*
+
+Every PC has legitimate readers the catalog does not know: backup and AV products, sync clients,
+password managers, vendor services (see D43), tools installed by the user. A first period after
+install that learns them lets Armed mode start with fewer false positives. The obvious version
+("whitelist everything that reads during the first days") has one fatal flaw: a stealer already on
+the PC, or one that arrives during that period, is learned and then trusted forever. That is worse
+than not installing the tool. A one-shot stealer that already ran has exfiltrated anyway, but
+loaders, clippers and stealers with persistence come back, and they must never become trusted.
+
+Chosen design (`-Mode Learn`, the default for a fresh install):
+
+* **Unsigned readers are never learned.** An unsigned or invalidly signed image in a user-writable
+  folder that reads a credential store gets the full Armed response even while learning: freeze,
+  kill, lockdown, quarantine, report. Its report says that it may predate the install.
+* **Interpreters are never learned.** `powershell.exe`, `python.exe`, `rundll32.exe` and the like
+  also get the full response. What matters is the script they run, and that cannot be pinned.
+* **Only validly signed readers become candidates.** They are logged (image, signer, folder ACL,
+  which app's data, which files, how often) and not stopped.
+* **Nothing is whitelisted without the user.** A review screen in the elevated Restore window lists
+  the candidates. Signed images in admin-only folders are pre-selected; signed images in
+  user-writable folders are not, and carry a warning. Unsigned images and interpreters only ever get
+  in through the false-positive path of D28.
+* **Accepted entries are scoped to the app whose data they read**, like the app readers of D43. A
+  learned backup tool that later reads another app's data is a normal alert.
+* **At least 7 days.** Two days miss weekly backups, monthly tasks and update cycles. The review is
+  proposed after 7 days with the last 3 quiet, or after 14 days at the latest. Learn never switches
+  to Armed by itself; until the user reviews, unsigned stealers are still stopped.
+* **Install-time hygiene:** recommend a Microsoft Defender Offline scan, show recent Defender
+  detections, and list unsigned images in user-writable folders that are referenced by an autostart
+  entry. Nothing is removed automatically.
+
+Considered and rejected:
+
+* Auto-whitelisting everything seen in the first N days: the poisoning problem above.
+* Asking the user not to download anything while learning: users don't comply, and it would make
+  the period an unprotected window.
+* A mandatory Defender Offline scan before install: the tool cannot verify that it happened.
+* Learning tools that read browser cookies by design (cookie export for downloaders, for example):
+  their behaviour is identical to a stealer's. Only the user can decide, through the false-positive
+  path with a pinned version and an app scope.
+
+`-Mode Test` stays as a report-only mode for evaluation and demos; it learns nothing.
