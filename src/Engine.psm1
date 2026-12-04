@@ -30,6 +30,7 @@ function New-STFilter {
         $key = "$($a.id)|$($a.user)"
         $name = if ($a.account) { "$($a.name) ($($a.account))" } else { $a.name }
         $p = $f.AddPrincipal($key, 'app', $a.id, $name, [string[]]@($a.signers))
+        if ([string](Get-Prop $a 'category' '') -like 'browser-*') { $f.MarkBrowser($p) }
         foreach ($pat in @($a.executables.patterns)) { if ($pat) { $f.AddPattern($p, [string]$pat) } }
         # Readers trusted for this app's data only (catalog "readers", e.g. NVIDIA's tools reading Steam).
         foreach ($r in @(Get-Prop $a 'readers' @())) {

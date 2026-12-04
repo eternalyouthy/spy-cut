@@ -937,3 +937,26 @@ Considered and rejected:
   payloads can reach gigabytes on a fast link, and it holds the same secrets as above.
 * **Polling `GetPerTcpConnectionEStats`.** It has to be enabled per connection, it polls, and it misses
   short connections, which is how a stealer uploads.
+
+## D49 — Only a browser reading another browser's data is a low-severity cross-app read
+
+The low-severity "cross-app" verdict (report, no kill, no lockdown) exists for one legitimate case:
+a browser importing another browser's data (Edge's "import from Chrome on each launch", import
+wizards). The filter used to grant it to **every** validly signed app in the catalog. A signed
+`Discord.exe` reading Chrome's `Login Data`, or `Telegram.exe` reading Discord's token store, was
+only reported. That is exactly what a grabber does after patching itself into an app's own code
+(Discord's `discord_desktop_core\index.js` is the common case): the process is genuinely signed,
+the code it runs is not the vendor's.
+
+* **Cross-app is now limited to a browser (catalog category `browser-*`) reading another browser's
+  data**, or an audited file outside every target (a hard link, another tool's SACL), as before.
+* A messenger, wallet, game client or VPN client reading any other app's data, and a browser reading
+  a non-browser app's data (a messenger's session, a wallet file), get the full response: freeze,
+  kill, lockdown. None of these apps reads another app's stores by design.
+* Such a process is not suspended for a signature check first: a valid signature would not change
+  the verdict.
+* Vendor tools that read one app's data by design keep their app-scoped reader entries (D43).
+
+Risk of false positives: an import feature in a non-browser app (a password manager importing from a
+browser) is not in the catalog as an app and was never covered by cross-app; it goes through the
+user whitelist with an app scope, as before.

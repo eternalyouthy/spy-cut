@@ -43,6 +43,8 @@ namespace SpyCut.Core
         public string AppId;
         public string Name;
         public string[] Signers;
+        /// <summary>App principals only: a web browser (catalog category browser-*). Only a browser reading another browser's data is a low-severity cross-app read.</summary>
+        public bool Browser;
         /// <summary>User whitelist only: exact versions (LastWriteTimeUtc ticks, length) of an unsigned image the user confirmed.</summary>
         public List<KeyValuePair<long, long>> Pins = new List<KeyValuePair<long, long>>();
     }
@@ -191,6 +193,13 @@ namespace SpyCut.Core
             _principals.Add(p);
             if (kind == "reader" || kind == "user") _global.Add(p.Id);
             return p.Id;
+        }
+
+        /// <summary>Marks an app principal as a web browser (see Principal.Browser).</summary>
+        public void MarkBrowser(int principal)
+        {
+            var p = GetPrincipal(principal);
+            if (p != null && p.Kind == "app") p.Browser = true;
         }
 
         /// <summary>User whitelist: trust this exact version (timestamp + size) of an unsigned image.</summary>
@@ -396,17 +405,23 @@ namespace SpyCut.Core
                 return d;
             }
 
-            // 2) another known app (e.g. one browser importing another's data). Only the monitored apps
-            // themselves: a reader trusted for one app's data (appReader) gets no leniency elsewhere.
+            // 2) one browser reading another browser's data (Edge importing from Chrome at launch, import
+            // wizards). Only browsers, and only on browser data or on an audited file outside every target:
+            // a signed messenger, wallet or game client reading another app's store runs code it should
+            // not (a grabber patched into Discord's JS) and is a full alert. A reader trusted for one app's
+            // data (appReader) gets no leniency elsewhere.
+            TargetHit store = d.Target ?? tree;
+            Principal storeOwner = store != null ? GetPrincipal(store.Owner) : null;
+            bool browserStore = storeOwner == null || storeOwner.Browser;
             bool anyApp = false;
             foreach (int id in procs)
             {
-                if (_principals[id].Kind != "app") continue;
+                if (_principals[id].Kind != "app" || !_principals[id].Browser || !browserStore) continue;
                 anyApp = true;
                 if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
                 {
                     d.Verdict = Verdict.CrossApp; d.MatchedPrincipal = _principals[id].Key;
-                    d.Reason = "validly signed " + _principals[id].Name + " read another app's data";
+                    d.Reason = "validly signed " + _principals[id].Name + " read another browser's data";
                     return d;
                 }
             }
