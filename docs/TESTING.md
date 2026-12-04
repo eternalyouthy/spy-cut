@@ -123,6 +123,26 @@ Expected: a **low**-severity report ("one app read another app's saved data"); n
 no lockdown. Record where Edge keeps this setting on the build you tested (still unverified,
 see `docs/TARGETS.md`).
 
+## 7a. Reads with backup semantics (administrator stealers)
+
+A stealer running as administrator can open any file "for backup" (`SeBackupPrivilege` +
+`FILE_FLAG_BACKUP_SEMANTICS`). This checks that such reads still write event 4663, so the file
+sensor sees them. The probe uses its own dummy files under `%TEMP%`, gives each one an audit entry
+and deletes them at the end; no real profile is touched.
+
+```powershell
+# elevated; SpyCut in Test mode or not installed (it refuses Armed unless -AllowArmed)
+powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-backup-read.ps1
+```
+
+Expected: `AUDITED`, with one 4663 (mask `0x1`) for each case: `control` (plain read), `backup`
+(the DACL grants the read anyway) and `backup-only` (only SYSTEM in the DACL, so the privilege is the
+only way in). In Test mode a single report names `powershell.exe` (the three reads are one
+incident). `GAP` (exit code 1) means backup reads bypass the file sensor. `INCONCLUSIVE` (exit code 2)
+means the plain read got no 4663: File System auditing is off, or retry with `-WaitSeconds 20`.
+
+Result on Windows 11 (December 2026): `AUDITED`, all three cases.
+
 ## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
 The best soak is a real PC in normal use. `tools/FieldTest.ps1` runs SpyCut in **Test mode**
