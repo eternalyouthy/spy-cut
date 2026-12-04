@@ -892,3 +892,48 @@ of Chrome's data would have been allowed silently as "Chrome".
 Measured risk of false positives: on a fresh Windows image with Chrome, Edge and Firefox, the only
 unsigned file in an admin-only folder of an app with a listed signer was an uninstaller, which never
 reads profile data.
+
+## D47 — "Did anything leak?" from traffic metadata, never from decrypted traffic
+
+*Status: planned, not implemented yet.*
+
+The read that triggers an alert (4663) is logged after it happened, so the honest question after every
+incident is whether the stolen data left the PC before the kill and the lockdown. The report should
+answer it with numbers instead of leaving the user to guess.
+
+Chosen design: a **network accounting ring**, in memory only.
+
+* **One real-time ETW session (`SpyCut`)** in the core DLL, always on while the watcher runs:
+  `Microsoft-Windows-Kernel-Network` send events (process ID, remote address and port, size; IPv4 and
+  IPv6) and `Microsoft-Windows-DNS-Client` queries (process ID, name). No third-party libraries.
+* **Aggregated, bounded, not stored.** Each event is added to per-process, per-endpoint one-second
+  buckets in a ring that keeps the last 60 seconds. The number of processes and endpoints is capped.
+  Nothing is written to disk unless there is an incident.
+* **On an incident** the report takes the window of the offender's process tree and splits the bytes
+  it sent into: before the first credential read (a C2 check-in, reported as an indicator), after the
+  read and before the kill, and before the network block. Destinations come with the DNS names the
+  tree resolved, so a server behind a CDN is still named.
+* **A one-line verdict**: about zero bytes after the read means theft is unlikely; any real upload
+  means the user should assume the data was stolen and follow the checklist.
+* **Honest limits**, stated in the report and the README: this is metadata and cannot prove *what* was
+  sent; a stealer that injects into another process or hands the upload to an unrelated helper can
+  hide it (the report also lists the top other senders in the same window, for context only); ETW can
+  drop events under heavy load, and the lost-event count is reported.
+* If the ETW session cannot start (for example the system's session limit is reached), the watcher
+  logs it and the report says that network accounting was unavailable. Detection and response do not
+  depend on it.
+
+Considered and rejected:
+
+* **Recording and decrypting all traffic.** Decrypting TLS for every app needs a local
+  man-in-the-middle with our own trusted root certificate. Its private key on disk would let anyone who
+  steals it intercept all of the user's HTTPS, which turns a defensive tool into the biggest hole on
+  the PC. It also breaks apps with certificate pinning and does not cover QUIC or Telegram's own
+  protocol. It would not help anyway: commodity stealers encrypt or pack their log before sending it,
+  so the decrypted payload is still an opaque blob. And a buffer of decrypted traffic holds the
+  user's fresh cookies, tokens and passwords, which is exactly the kind of credential store this tool
+  exists to protect.
+* **A full-packet ring with `pktmon` or `netsh trace`.** It cannot filter by process, a minute of
+  payloads can reach gigabytes on a fast link, and it holds the same secrets as above.
+* **Polling `GetPerTcpConnectionEStats`.** It has to be enabled per connection, it polls, and it misses
+  short connections, which is how a stealer uploads.
