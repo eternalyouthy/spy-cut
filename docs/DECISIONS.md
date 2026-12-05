@@ -1,7 +1,101 @@
 # Design decisions
 
-Each entry records a choice the brief left open (or a deviation from it), with the reason.
-Measurements are reported without machine-specific details.
+Why SpyCut works the way it does: each entry records a choice, the reason for it, and the
+alternatives that were considered and rejected. Read this before proposing a change to how
+detection, response or restore work; many obvious ideas (decrypting traffic to see what leaked,
+a restore token file, capping CPU for unsigned programs) are already discussed here.
+
+How to read it:
+
+* Entries are numbered in the order they were made. The code refers to them by number (`D2`,
+  `D43`), so numbers never change and entries are not deleted.
+* A later entry can replace part of an earlier one; the earlier entry then says so in a status line.
+* *Status: planned* means the design is decided but not implemented yet.
+* Measurements are reported without machine-specific details.
+* Open questions are collected at the end, under [Open items](#open-items).
+
+If you read only a few: D2 (what makes a program trusted), D21 and D22 (how a process is stopped
+safely), D24 (quarantine), D11 and D19 (why restore needs a human), D44 (learning without trusting
+a stealer), D47 (the leak verdict), D49 (when one app may read another app's data).
+
+## Index by topic
+
+**What the tool trusts**
+
+* [D2](#d2--trust-model-for-legitimate-executables) Trust model for legitimate executables
+* [D46](#d46--an-app-with-known-signers-never-trusts-an-unsigned-file-on-its-path) An app with known signers never trusts an unsigned file on its path
+* [D1](#d1--own-winverifytrust-pinvoke-instead-of-get-authenticodesignature) Own WinVerifyTrust P/Invoke instead of Get-AuthenticodeSignature
+* [D14](#d14--suspend--verify--resume-with-a-crash-ledger) Suspend → verify → resume, with a crash ledger
+* [D28](#d28--false-positive-whitelisting-signer-or-a-pinned-version) False-positive whitelisting: signer, or a pinned version
+* [D33](#d33--registry-hints-from-a-users-hive-do-not-widen-the-whitelist) Registry hints from a user's hive do not widen the whitelist
+
+**What it watches**
+
+* [D3](#d3--sacl-shape-milestone-2-applies-it-discovery-computes-it) SACL shape (milestone 2 applies it, discovery computes it)
+* [D13](#d13--the-event-callback-is-c-powershell-only-handles-what-survives-the-filter) The event callback is C#; PowerShell only handles what survives the filter
+* [D15](#d15--audited-reads-through-unknown-names-are-alerts) Audited reads through unknown names are alerts
+* [D16](#d16--sacl-arming-is-reversible-and-only-touches-our-own-ace) SACL arming is reversible and only touches our own ACE
+* [D20](#d20--process-creation-auditing-is-part-of-v10) Process creation auditing is part of v1.0
+* [D30](#d30--audit-policy-through-the-win32-api-auditpolexe-only-as-a-fallback) Audit policy through the Win32 API, auditpol.exe only as a fallback
+* [D31](#d31--flush-the-security-logs-etw-session-instead-of-waiting-for-its-timer) Flush the Security log's ETW session instead of waiting for its timer
+* [D32](#d32--hard-links-and-unlisted-audited-files) Hard links and unlisted audited files
+* [D36](#d36--the-live-subscription-never-carries-the-backlog-bounds) The live subscription never carries the backlog bounds
+* [D49](#d49--only-a-browser-reading-another-browsers-data-is-a-low-severity-cross-app-read) Only a browser reading another browser's data is a low-severity cross-app read
+
+**How it responds**
+
+* [D21](#d21--freeze-snapshot-then-kill-only-through-held-handles) Freeze, snapshot, then kill, only through held handles
+* [D22](#d22--killing-a-parent-barriers-and-the-start-time-check) Killing a parent: barriers and the start-time check
+* [D23](#d23--relaunch-watch) Relaunch watch
+* [D24](#d24--auto-quarantine-in-armed-mode-on-by-default) Auto-quarantine in Armed mode, on by default
+* [D34](#d34--quarantine-through-checked-handles-no-reboot-time-moves) Quarantine through checked handles; no reboot-time moves
+* [D50](#d50--resisting-starvation-our-own-priority-the-offenders-siblings-lag-as-a-tamper-signal) Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
+
+**Network lockdown and restore**
+
+* [D11](#d11--no-txt-restore-token) No .txt restore token
+* [D19](#d19--emergency-network-restore-that-needs-no-generated-file) Emergency network restore that needs no generated file
+* [D26](#d26--the-restore-shortcut-random-name-elevated-written-safely) The Restore shortcut: random name, elevated, written safely
+* [D27](#d27--restore-window-read-first-revert-exactly-what-was-changed) Restore window: read first, revert exactly what was changed
+* [D29](#d29--restore-from-quarantine) Restore from quarantine
+* [D40](#d40--the-restore-shortcut-is-called-spycut-chromes-moved-metrics-files) The Restore shortcut is called "SpyCut"; Chrome's moved metrics files
+
+**Legitimate readers and false positives**
+
+* [D43](#d43--rediscovery-keeps-the-system-readers-readers-trusted-for-one-app-only) Rediscovery keeps the system readers; readers trusted for one app only
+* [D44](#d44--learning-mode-a-supervised-baseline-never-a-blind-one) Learning mode: a supervised baseline, never a blind one
+* [D37](#d37--low-severity-reads-are-grouped-per-program-app-not-per-process) Low-severity reads are grouped per (program, app), not per process
+* [D48](#d48--reports-about-windows-programs-and-script-hosts-point-at-what-used-them) Reports about Windows programs and script hosts point at what used them
+
+**Did anything leak?**
+
+* [D47](#d47--did-anything-leak-from-traffic-metadata-never-from-decrypted-traffic) "Did anything leak?" from traffic metadata, never from decrypted traffic
+
+**Keeping the tool itself safe**
+
+* [D4](#d4--install-folder-layout-and-acl) Install folder layout and ACL
+* [D42](#d42--users-may-read-the-install-folder-nobody-else-may-change-it) Users may read the install folder; nobody else may change it
+* [D5](#d5--runtime-data-can-never-be-written-into-the-repository) Runtime data can never be written into the repository
+* [D6](#d6--per-user-folders-come-from-the-users-hive) Per-user folders come from the user's hive
+* [D7](#d7--untrusted-inputs-during-discovery) Untrusted inputs during discovery
+* [D8](#d8--bounded-search-for-portable-apps) Bounded search for portable apps
+* [D9](#d9--c-core-compiled-once-in-a-child-process) C# core compiled once, in a child process
+* [D17](#d17--one-machine-wide-lock-for-configstatecache) One machine-wide lock for config/state/cache
+* [D18](#d18--watcher-restarts-crash-hang-and-a-planned-one-every-24-h) Watcher restarts: crash, hang, and a planned one every 24 h
+* [D25](#d25--outputs-outside-the-install-folder-are-opt-in-per-process) Outputs outside the install folder are opt-in per process
+* [D45](#d45--a-reinstall-never-leaves-the-pc-unwatched) A reinstall never leaves the PC unwatched
+
+**Reports and the Restore window**
+
+* [D41](#d41--report-copies-live-in-the-install-folder-the-desktop-gets-a-shortcut) Report copies live in the install folder; the Desktop gets a shortcut
+* [D39](#d39--reports-go-into-a-spycut-reports-folder-on-the-desktop) Reports go into a "SpyCut reports" folder on the Desktop
+* [D38](#d38--logo-generated-icon-branded-restore-shortcut) Logo, generated icon, branded Restore shortcut
+
+**Testing and project process**
+
+* [D10](#d10--default-mode-is-test-until-v10) Default mode is Test until v1.0
+* [D12](#d12--tests-use-pester-34-syntax) Tests use Pester 3.4 syntax
+* [D35](#d35--review-fixes-in-the-response-path-and-the-watcher) Review fixes in the response path and the watcher
 
 ## D1 — Own `WinVerifyTrust` P/Invoke instead of `Get-AuthenticodeSignature`
 
@@ -132,6 +226,8 @@ just the same. Only the test on a clean install with SAC on will tell.
 
 ## D10 — Default mode is `Test` until v1.0
 
+*Status: in force for now. Once learning mode (D44) lands, a fresh install defaults to Learn.*
+
 Until v1.0 is stabilized, a plain `install.ps1` installs in Test mode: every detection gets a
 report (install folder and Desktop) and a message box, but nothing is killed, blocked or
 quarantined. `-Mode Armed` is explicit.
@@ -246,30 +342,6 @@ runs its slow signature checks outside the lock and merges the cache inside it.
   soak test (milestone 5) can be read straight from it.
 * Every mode writes incident reports to `%ProgramData%\SpyCut\reports`, a copy to each
   logged-on user's Desktop and a message box.
-
-## Open items
-
-* **License.** The repository was created with AGPL-3.0. The brief asked for MIT. The
-  repository owner decides; nothing was changed.
-* **Edge "import browser data from Chrome on each launch".** The low-severity "signed
-  browser reads another browser's store" path exists (no kill, no lockdown). Detecting the
-  setting at install, as planned, is not implemented: where it lives on current builds is
-  not verified yet.
-* **`verified: false` catalog entries.** Paths, save modes and signers for those apps still
-  need checking on real installs. On the development machine, Chrome, Edge, Brave, Opera,
-  Telegram, WhatsApp, Discord and Steam were found. Their executables verified with the
-  catalog's signers, after the Steam fix in D2.
-* **What CI covers, and what it does not.** On every push an elevated Windows Server runner
-  installs SpyCut in Armed mode and runs kill, lockdown (rules swapped for TEST-NET-only
-  rules), report, quarantine (also locked files and the watchdog's retry), relaunch via a
-  loader and via Task Scheduler, restore and uninstall, plus the field test's life cycle in
-  Test mode. Not covered there: real traffic being cut, the message box, Desktop reports,
-  UAC and the Restore window, Remote Desktop and `-KeepRdpFromLan`, the adapter fallback,
-  client Windows 10/11, Defender and Smart App Control, real apps. These are the manual
-  tests in `docs/TESTING.md` and the 48 h field test.
-* **WhatsApp.** It rotates numbered `nondb_settings*.dat` files, so its items are
-  `replaced` (folder SACL + name filter). Which file actually holds the session key on
-  current builds is still to be confirmed.
 
 ## D19 — Emergency network restore that needs no generated file
 
@@ -407,6 +479,8 @@ and tools that run the incident pipeline therefore never put a real `WTSSendMess
 on the developer's screen, nor a report on their Desktop.
 
 ## D26 — The Restore shortcut: random name, elevated, written safely
+
+*Status: the default name changed to plain `SpyCut` in D40; the random name is now opt-in.*
 
 At install, a shortcut named from two random words plus two digits (e.g. `Maple Harbor 47`,
 built-in word list, system RNG) goes on the Desktop of every user profile. The Desktop is
@@ -672,20 +746,11 @@ so every start got its own Desktop report and message box: several per minute.
 
 ## D39 — Reports go into a "SpyCut reports" folder on the Desktop
 
-Every detection used to put a `.txt` and a `.json` straight on the Desktop. After a few alerts
-the Desktop was cluttered, and the one thing that must be found there after a lockdown, the
-Restore shortcut, got lost between them.
+*Status: superseded by D41.*
 
-* The Desktop copies now go into a folder named `SpyCut reports` on each logged-on user's
-  Desktop. The Desktop itself only holds the Restore shortcut.
-* The message box names the folder and the file. The full copy stays in
-  `%ProgramData%\SpyCut\reports`, as before.
-* The folder is created by the same write that creates the report, with the user's own rights
-  (`WriteFileAsUser`, impersonating the session's user), so a folder or junction planted under
-  that name can never redirect a SYSTEM write.
-* The name is plain on purpose: the user has to recognise it at a glance. It is not a secret;
-  a file grabber that reads Desktop text files could read the reports either way, and they hold
-  nothing a stealer does not already know about itself.
+Report copies moved from loose files on the Desktop into a `SpyCut reports` folder there, so the
+Restore shortcut was not lost among them. D41 replaced the folder with a protected per-user folder
+in the install directory and a Desktop shortcut to it.
 
 ## D40 — The Restore shortcut is called "SpyCut"; Chrome's moved metrics files
 
@@ -1023,3 +1088,25 @@ Considered and rejected:
   breaks legitimate unsigned software (games, mods, developer tools).
 * **Continuous monitoring of "who overloads the CPU".** That is antivirus work, outside a tripwire's
   scope, with constant false positives from compilers, games and rendering.
+
+## Open items
+
+* **License.** The repository is AGPL-3.0 (see `LICENSE`). Whether to switch to MIT is the
+  owner's call; nothing was changed.
+* **Edge "import browser data from Chrome on each launch".** The low-severity "signed
+  browser reads another browser's store" path exists (no kill, no lockdown). Detecting the
+  setting at install, as planned, is not implemented: where it lives on current builds is
+  not verified yet.
+* **`verified: false` catalog entries.** Paths, save modes and signers for those apps still
+  need checking on real installs.
+* **What CI covers, and what it does not.** On every push an elevated Windows Server runner
+  installs SpyCut in Armed mode and runs kill, lockdown (rules swapped for TEST-NET-only
+  rules), report, quarantine (also locked files and the watchdog's retry), relaunch via a
+  loader and via Task Scheduler, restore and uninstall, plus the field test's life cycle in
+  Test mode. Not covered there: real traffic being cut, the message box, Desktop reports,
+  UAC and the Restore window, Remote Desktop and `-KeepRdpFromLan`, the adapter fallback,
+  client Windows 10/11, Defender and Smart App Control, real apps. These are the manual
+  tests in `docs/TESTING.md` and the 48 h field test.
+* **WhatsApp.** It rotates numbered `nondb_settings*.dat` files, so its items are
+  `replaced` (folder SACL + name filter). Which file actually holds the session key on
+  current builds is still to be confirmed.
