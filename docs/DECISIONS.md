@@ -982,3 +982,44 @@ the code it runs is not the vendor's.
 Risk of false positives: an import feature in a non-browser app (a password manager importing from a
 browser) is not in the catalog as an app and was never covered by cross-app; it goes through the
 user whitelist with an app scope, as before.
+
+## D50 — Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
+
+*Status: planned, not implemented yet.*
+
+An attacker can try to widen the window between a credential read and the lockdown without touching
+SpyCut directly: saturate the CPU with normal-priority threads, push the watcher out of RAM, or flood
+the Security log so the real 4663 waits in a backlog. Meanwhile a sibling process started by the same
+loader uploads what was read. Once our WFP filters are in place the kernel enforces them regardless of
+load, so the window that matters is the one before the first lockdown.
+
+* **Our own priority, not limits on others.** The watcher runs at high priority class and the response
+  thread at time-critical thread priority (never realtime, which can hang the system). The hot path
+  keeps a hard minimum working set, so paging pressure does not slow it down. On Windows a ready thread
+  of higher priority always preempts a lower one, so normal-priority spinners cannot starve the
+  response. The response already runs in the core DLL before any PowerShell code; it stays there.
+* **Siblings of the offender, at incident time only.** Other children of the offender's parent (same
+  parent process ID and start time, started within about a minute of the offender, unsigned, in a
+  user-writable folder by ACL, not whitelisted, not a barrier) are frozen together with the offender
+  tree. When the parent is a barrier such as `explorer.exe`, a sibling qualifies only through a link to
+  the offender (same folder, same SHA-256, same download origin in `Zone.Identifier`), never by time
+  alone. A frozen sibling is killed and quarantined only with an amplifier: it sent traffic in the
+  accounting window, it used a lot of CPU time, or it has such a link. Otherwise it stays frozen until
+  the response ends and the report lists it. CPU load is an amplifier, never a trigger. The parent is
+  never touched beyond the existing ancestor rules.
+* **Processing lag is a tamper signal.** The watcher measures, per event, the delay from the event's
+  creation time to our callback and the queue wait. Sustained lag above a threshold (default 500 ms)
+  is reported as `tamper-starved`. In Armed mode, lag above the threshold while a credential-read
+  incident is pending, or close to another tamper signal, locks the network down at once, before the
+  backlog is drained, and the report says the lockdown was preventive. We do not try to find out who
+  loads the CPU; we react to the symptom on our own side.
+
+Considered and rejected:
+
+* **Capping CPU for unsigned processes with job objects.** Assigning a process to a job races the same
+  delayed process-creation event; a signature check at process start is too slow; the cap is bypassed
+  by moving the load to signed script hosts, by injection, by disk and paging pressure, or by flooding
+  the event log; CPU rate control does not guarantee that our thread is scheduled promptly; and it
+  breaks legitimate unsigned software (games, mods, developer tools).
+* **Continuous monitoring of "who overloads the CPU".** That is antivirus work, outside a tripwire's
+  scope, with constant false positives from compilers, games and rendering.
