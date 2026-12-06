@@ -185,7 +185,7 @@ function Set-STPumpOptions {
     $layered.Firewall = $fw
     $rs.Lockdown = $layered
     if ($rs.Guard) { Set-STGuardOptions -Guard $rs.Guard -Options $o }
-    Set-STSessionCopyRoots -Watch $Pump.Sessions -Config $Config
+    [void](Set-STSessionCopyRoots -Watch $Pump.Sessions -Config $Config)      # never let its count leak into this function's output
     # Always attempt: if neither WFP nor the pre-created rules hold, Apply() fails explicitly and the
     # pipeline falls back to disabling the network adapters.
     $rs.LockdownEnabled = $true

@@ -79,6 +79,17 @@ Describe 'Session copy check (synthetic tdata folders)' {
         $h.How | Should Match 'taken for a portable install'
         $w3.Check((Join-Path $r2 'Telegram.exe'), 'Telegram.exe') | Should Be $null                   # the real one stays quiet
     }
+    It 'keeps Set-STPumpOptions returning one options object (the watcher reads it under StrictMode)' {
+        $p = New-Object SpyCut.Core.Pump($null, (Join-Path $TestDrive 'lo.txt'), $win)
+        try {
+            $cfg = [pscustomobject]@{ mode = 'Test'; response = [pscustomobject]@{}; discovery = [pscustomobject]@{ apps = @(
+                [pscustomobject]@{ id = 'telegram'; name = 'Telegram Desktop'; account = 'TESTPC\alice'; status = 'ready'; roots = @($real) }) } }
+            $o = @(Set-STPumpOptions -Pump $p -Config $cfg -SystemRoot $win)
+            $o.Count | Should Be 1
+            $o[0].securityLogFlushMs | Should Be 100
+            $p.Sessions.Count | Should Be 1
+        } finally { $p.Dispose() }
+    }
     It 'takes the real folders from discovery (ready Telegram apps only)' {
         $cfg = [pscustomobject]@{ discovery = [pscustomobject]@{ apps = @(
             [pscustomobject]@{ id = 'telegram'; name = 'Telegram Desktop'; account = 'TESTPC\alice'; status = 'ready'; roots = @($real) },
