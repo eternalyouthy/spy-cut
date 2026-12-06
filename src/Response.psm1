@@ -27,6 +27,10 @@ $script:DesktopCache = @{}
 $script:ReportFolderName = 'SpyCut reports'     # name of the Desktop shortcut to the user's report folder (user-reports\<SID>)
 $script:EventSource = 'SpyCut'
 $script:RestoreShortcut = $null      # name of the Restore shortcut (from the pipeline options), for the report text
+# Attempts to undo a lockdown (D51): from this many on the report says "likely still active malware".
+$script:UndoRepeatThreshold = 3
+$script:MaxUndoListed = 100           # attempts listed in an incident (all are counted)
+$script:UndoNoIncidentAlerted = $false
 # Low severity (a signed known app reading another app's data) is grouped per (image, app), not per process:
 # a browser started over and over with fresh profiles (automation, headless screenshots) reads the other
 # browser's files at every start. One report + one message box per pair and window; later reads only grow it.
@@ -94,6 +98,7 @@ function Get-STIncidentKey {
     param($Item)
     $k = Get-Prop $Item 'IncidentKey'
     if ($k) { return $k }
+    if ($Item.Type -eq 'session-copy') { return "$($Item.Event.NewProcessId)|0|$($Item.Event.NewProcessName)" }
     $pid0 = $Item.Event.ProcessId
     $created = if ($Item.Snapshot -and $Item.Snapshot.CreatedUtc -ne [datetime]::MinValue) { $Item.Snapshot.CreatedUtc.Ticks } else { 0 }
     return "$pid0|$created|$($Item.Event.ProcessName)"
@@ -101,7 +106,7 @@ function Get-STIncidentKey {
 
 function Get-STSeverity {
     param([string]$Type)
-    switch ($Type) { 'crossapp' { 'low' } 'alert' { 'high' } 'verify-failed' { 'high' } 'relaunch' { 'high' } default { 'info' } }
+    switch ($Type) { 'crossapp' { 'low' } 'alert' { 'high' } 'verify-failed' { 'high' } 'relaunch' { 'high' } 'session-copy' { 'high' } default { 'info' } }
 }
 
 function Get-STNewReportBase {
@@ -131,6 +136,9 @@ function ConvertFrom-STResponse {
         offenderGone = $r.OffenderGone; offenderProtected = $r.OffenderProtected; killed = $r.Killed
         lockdownAttempted = $r.LockdownAttempted; lockdownOk = $r.LockdownOk; lockdownAlreadyActive = $r.LockdownAlreadyActive
         lockdownError = $(if ($r.Lockdown) { $r.Lockdown.Error } else { $null })
+        lockdownWarning = $(if ($r.Lockdown) { $r.Lockdown.Warning } else { $null })
+        lockdownMethod = $(if ($r.Lockdown) { $r.Lockdown.Method } else { $null })
+        wfpOk = $(if ($r.Lockdown) { $r.Lockdown.WfpOk } else { $false }); wfpFilters = $(if ($r.Lockdown) { $r.Lockdown.WfpFilters } else { 0 })
         profilesTurnedOn = $(if ($r.Lockdown) { @($r.Lockdown.ProfilesTurnedOn) } else { @() })
         rulesEnabled = $(if ($r.Lockdown) { @($r.Lockdown.RulesEnabled) } else { @() })
         creatorPid = $r.CreatorPid; creatorImage = $r.CreatorImage; mechanism = $r.Mechanism
@@ -193,14 +201,15 @@ function Find-STIncidentById {
 function New-STIncident {
     param($Item, [string]$Mode, [string]$Key, [string]$Severity, [switch]$NoReportFile)
     $e = $Item.Event; $d = $Item.Decision; $s = $Item.Snapshot; $r = $Item.Response
-    $img = if ($s -and $s.Image) { $s.Image } elseif ($d -and $d.Image) { $d.Image } elseif ($Item.Type -eq 'relaunch') { $e.NewProcessName } else { $e.ProcessName }
-    $pidv = if ($s -and $s.Pid) { $s.Pid } elseif ($Item.Type -eq 'relaunch') { $e.NewProcessId } else { $e.ProcessId }
+    $newProc = $Item.Type -in 'relaunch', 'session-copy'        # 4688: the new process is the subject, not its creator
+    $img = if ($s -and $s.Image) { $s.Image } elseif ($d -and $d.Image) { $d.Image } elseif ($newProc) { $e.NewProcessName } else { $e.ProcessName }
+    $pidv = if ($s -and $s.Pid) { $s.Pid } elseif ($newProc) { $e.NewProcessId } else { $e.ProcessId }
     $inc = [pscustomobject][ordered]@{
         id = ''; key = $Key; severity = $Severity; kind = $Item.Type; mode = $Mode
         firstUtc = ConvertTo-STIso $e.TimeUtc; lastUtc = ConvertTo-STIso $e.TimeUtc; detectedUtc = [datetime]::UtcNow.ToString('o')
         process = [pscustomobject][ordered]@{
             pid = $pidv; image = $img
-            commandLine = $(if ($s) { $s.CommandLine } else { $null })
+            commandLine = $(if ($s -and $s.CommandLine) { $s.CommandLine } elseif ($newProc) { $e.CommandLine } else { $null })
             startedUtc = $(if ($s) { ConvertTo-STIso $s.CreatedUtc } else { $null })
             parentPid = $(if ($s) { $s.ParentPid } else { $null }); parentImage = $(if ($s) { $s.ParentImage } else { $null })
             parentCommandLine = $(if ($s) { $s.ParentCommandLine } else { $null })
@@ -232,7 +241,7 @@ function Add-STIncidentItem {
     $obj = if ($isRelaunch) { $e.NewProcessName } elseif ($d -and $d.ObjectName) { $d.ObjectName } else { $e.ObjectName }
     $evt = [pscustomobject][ordered]@{
         timeUtc = ConvertTo-STIso $e.TimeUtc; recordId = $e.RecordId; type = $Item.Type
-        pid = $(if ($isRelaunch) { $e.NewProcessId } else { $e.ProcessId }); object = $obj; app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
+        pid = $(if ($isRelaunch -or $Item.Type -eq 'session-copy') { $e.NewProcessId } else { $e.ProcessId }); object = $obj; app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
         reason = $Item.Message; live = $e.Live
     }
 
@@ -278,7 +287,8 @@ function Get-STPlannedActions {
     if ($Severity -eq 'low') {
         return [pscustomobject]@{ utc = $now; action = 'report only'; result = 'low severity: a validly signed browser read another browser''s data; no kill, no lockdown' }
     }
-    $what = "kill PID $($Item.Event.ProcessId) and its child processes, then block all network traffic"
+    $subject = if ($Item.Type -eq 'session-copy') { $Item.Event.NewProcessId } else { $Item.Event.ProcessId }
+    $what = "kill PID $subject and its child processes, then block all network traffic"
     if (-not $Item.Event.Live) {
         return [pscustomobject]@{ utc = $now; action = 'report only'; result = 'event replayed from the backlog (watcher was not running at the time); the process may be gone' }
     }
@@ -310,6 +320,14 @@ function Get-STVerdictLine {
             } else { 'No response was run.' }
     $rl = @($Incident.relaunches).Count
     if ($rl) { $tail += " Restarted $rl time(s) and stopped again." }
+    $ua = [int](Get-Prop $Incident 'lockdownUndoCount' 0)
+    if ($ua -ge $script:UndoRepeatThreshold) { $tail += " Something keeps trying to turn the network back on ($ua times): likely still active malware." }
+    elseif ($ua -gt 0) { $tail += " Something tried to turn the network back on ($ua time(s)); SpyCut blocked it again." }
+    if ((Get-Prop $Incident 'kind') -eq 'session-copy') {
+        $app = @(@($Incident.events) | ForEach-Object { $_.app } | Where-Object { $_ }) | Select-Object -First 1
+        $copy = @(@($Incident.events) | ForEach-Object { $_.object } | Where-Object { $_ }) | Select-Object -First 1
+        return "$sig process '$($p.image)' (PID $($p.pid)) was started on a COPY of your Telegram session ($app) in '$copy': whoever runs it is logged in as you. $tail"
+    }
     return "$sig process '$($p.image)' (PID $($p.pid)) read $what. $tail"
 }
 
@@ -579,6 +597,24 @@ function Format-STIncidentText {
     foreach ($q in @(Get-Prop $i 'quarantine' @())) {
         & $L "   quarantine: $($q.status) - $($q.originalPath)$(if ($q.reason) { " ($($q.reason))" })$(if ($q.quarantinePath) { " -> $($q.quarantinePath)" })"
     }
+    $ua = [int](Get-Prop $i 'lockdownUndoCount' 0)
+    if ($ua -gt 0) {
+        & $L ''
+        & $L "5a. ATTEMPTS TO TURN THE NETWORK BACK ON: $ua"
+        if ($ua -ge $script:UndoRepeatThreshold) {
+            & $L '   Something keeps trying to reconnect: this is likely still active malware. Keep the network off'
+            & $L '   until a Microsoft Defender Offline scan has found and removed it.'
+        }
+        & $L '   Each attempt was undone at once. Only the Restore shortcut, emergency-restore or uninstalling'
+        & $L '   SpyCut lift the lockdown. If it was you, use one of those.'
+        $list = @(Get-Prop $i 'lockdownUndo' @())
+        foreach ($x in $list) {
+            & $L "   $(& $loc $x.utc)  #$($x.number)  $((@($x.changes)) -join '; ')"
+            & $L "        $(if ($x.ok) { 're-applied' } else { 'REPAIR INCOMPLETE' }) after $($x.ms) ms: $((@($x.repairs) + @(@($x.failures) | ForEach-Object { "FAILED $_" })) -join '; ')"
+            foreach ($s in @(Get-Prop $x 'suspects' @())) { & $L "        started just before: PID $($s.pid)  $($s.image)  $($s.commandLine)" }
+        }
+        if ($ua -gt $list.Count) { & $L "   (first $($list.Count) of $ua listed)" }
+    }
     & $L ''
     & $L '6. WHAT TO DO NOW'
     if ($i.severity -eq 'low') {
@@ -586,7 +622,14 @@ function Format-STIncidentText {
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
         & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
-        if ($shared) {
+        if ((Get-Prop $i 'kind') -eq 'session-copy') {
+            $copy = @(@($i.events) | ForEach-Object { $_.object } | Where-Object { $_ }) | Select-Object -First 1
+            & $L "   - Delete the folder '$copy': it holds a copy of your Telegram login. If the program above is"
+            & $L '     your own Telegram, do not delete the program; it was only pointed at the copy.'
+            & $L '   - The copy is a clone of THIS PC''s Telegram session, so "terminate other sessions" does not end it.'
+            & $L '     On your phone: Settings > Devices, terminate the session of this PC (that ends the copy too).'
+            & $L '     Then log in again on this PC and terminate all other sessions.'
+        } elseif ($shared) {
             & $L "   - Do NOT delete $([IO.Path]::GetFileName([string]$p.image)): it is part of Windows or a script host that"
             & $L '     something else used. The command line and the parent process above show what ran it: remove'
             & $L '     that script or program, and the autostart entries that start it, not this file.'
@@ -605,9 +648,8 @@ function Format-STIncidentText {
             if ($script:RestoreShortcut) { & $L "     double-click the '$($script:RestoreShortcut)' shortcut on your Desktop (it asks for administrator rights)." }
             & $L '     If that shortcut is missing: double-click emergency-restore.cmd in the folder you installed'
             & $L '     SpyCut from (it asks for administrator rights). It also turns network adapters back on.'
-            if (-not @(@(Get-Prop $i 'actions' @()) | Where-Object { $_.action -eq 'disable adapters' -and [string]$_.result -like 'ok*' }).Count) {
-                & $L '     Without any files, from an elevated prompt: netsh advfirewall firewall set rule group="SpyCut" new enable=no'
-            }
+            & $L '     A copy is in %ProgramData%\SpyCut\app. Turning the firewall off, resetting it or re-enabling'
+            & $L '     adapters does NOT bring the network back: SpyCut blocks it again at once, whoever tries it.'
         }
     }
     & $L ''
@@ -735,6 +777,7 @@ function Get-STAlertText {
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
     $p = $Incident.process; $r = $Incident.response
     $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
+    $lead = if ((Get-Prop $Incident 'kind') -eq 'session-copy') { 'A program was started on a COPY of your Telegram session (whoever runs it is logged in as you):' } else { 'A program read your saved passwords or session data:' }
     $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in '$(Get-STReportFolderName)' (the shortcut on your Desktop):`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
     if ($Incident.severity -eq 'low') {
         return @{ Title = 'SpyCut: one browser read another browser''s saved data'
@@ -742,13 +785,13 @@ function Get-STAlertText {
     }
     if ($Incident.mode -ne 'Armed' -or -not $r -or -not $r.armed) {
         return @{ Title = 'SpyCut (Test mode): suspicious access to saved passwords'
-                  Text = "A program read your saved passwords or session data:`n  $($p.image)`n  $what`n`nTest mode: nothing was stopped. In Armed mode it would have been killed and the network blocked.`nRead $report." }
+                  Text = "$lead`n  $($p.image)`n  $what`n`nTest mode: nothing was stopped. In Armed mode it would have been killed and the network blocked.`nRead $report." }
     }
     $net = if (Test-STNetworkBlocked $Incident) { 'The network is now OFF to block the upload.' } else { 'WARNING: the network could not be blocked.' }
     $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { 'The program had already exited.' } else { 'The program could NOT be stopped.' }
     $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for administrator rights)' }
     return @{ Title = 'SpyCut: possible password theft stopped'
-              Text = "A program read your saved passwords or session data:`n  $($p.image)`n  $what`n`n$k $net`n`nRead $report.`nTo get the network back after reading it: $hint." }
+              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net`n`nRead $report.`nTo get the network back after reading it: $hint." }
 }
 
 function Send-STIncidentAlert {
@@ -792,10 +835,12 @@ function Save-STResponseState {
         if (-not $state) { $state = [pscustomobject]@{ schemaVersion = 1; armed = @() } }
         $lockedNow = $Response -and $Response.Armed -and ($Response.LockdownOk -or @($Adapters | Where-Object { $_.ok }).Count)
         if ($lockedNow) {
-            $method = if ($Response.LockdownOk) { 'firewall' } else { 'adapters' }
+            $method = if ($Response.LockdownOk -and $Response.Lockdown -and $Response.Lockdown.Method) { [string]$Response.Lockdown.Method }
+                      elseif ($Response.LockdownOk) { 'firewall' } else { 'adapters' }
             $rules = if ($Response.Lockdown) { [string[]]@($Response.Lockdown.RulesEnabled) } else { @() }
             $prof = if ($Response.Lockdown) { [int[]]@($Response.Lockdown.ProfilesTurnedOn) } else { @() }
-            [void](Set-STLockdownRecord -State $state -IncidentId $IncidentId -Method $method -Rules $rules -ProfilesTurnedOn $prof -Adapters $Adapters)
+            $wfp = [bool]($Response.LockdownOk -and $Response.Lockdown -and $Response.Lockdown.WfpOk)
+            [void](Set-STLockdownRecord -State $state -IncidentId $IncidentId -Method $method -Rules $rules -ProfilesTurnedOn $prof -Adapters $Adapters -Wfp:$wfp)
         }
         if ($Hotlist -and (Test-STLockdownActive $state)) {
             $state | Add-Member -NotePropertyName hotlist -NotePropertyValue @($Hotlist.Snapshot() | ForEach-Object { ConvertTo-STHotRecord $_ }) -Force
@@ -832,7 +877,10 @@ function Invoke-STIncidentPipeline {
             $ok = @($adapters | Where-Object { $_.ok })
             $inc.actions = @($inc.actions) + [pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); action = 'disable adapters'
                 result = $(if ($ok.Count) { "ok - $(($ok | ForEach-Object { $_.name }) -join ', ')" } else { "FAILED - $(($adapters | ForEach-Object { $_.error }) -join '; ')" }) }
-            if ($ok.Count) { $Pump.Responder.LockdownActive = $true }
+            if ($ok.Count) {
+                $Pump.Responder.LockdownActive = $true
+                if ($Pump.Responder.Guard) { $Pump.Responder.Guard.Arm($false, [string[]]@(), [string[]]@($ok | ForEach-Object { [string]$_.interfaceGuid })) }
+            }
         } catch { $inc.actions = @($inc.actions) + [pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); action = 'disable adapters'; result = "FAILED - $($_.Exception.Message)" } }
         $inc.verdict = Get-STVerdictLine $inc
     }
@@ -891,6 +939,66 @@ function Invoke-STIncidentPipeline {
     return $inc
 }
 
+function ConvertFrom-STGuardAttempt {
+    <# Plain, JSON-friendly view of a SpyCut.Core.GuardAttempt, with processes started in the 10 s before it. #>
+    param([Parameter(Mandatory)]$Attempt, $Pump)
+    $suspects = @()
+    if ($Pump) {
+        try {
+            foreach ($p in @($Pump.Map.StartedBetween($Attempt.Utc.AddSeconds(-10), $Attempt.Utc))) {
+                if ($p.Pid -eq $PID) { continue }
+                $suspects += [pscustomobject][ordered]@{ pid = $p.Pid; image = $p.Image; commandLine = $p.CommandLine; startedUtc = ConvertTo-STIso $p.CreatedUtc; parentImage = $p.ParentImage }
+            }
+        } catch { Write-STLog WARN "undo attempt: process list failed: $_" }
+    }
+    [pscustomobject][ordered]@{
+        utc = ConvertTo-STIso $Attempt.Utc; number = $Attempt.Number; trigger = $Attempt.Trigger
+        changes = @($Attempt.Changes); repairs = @($Attempt.Repairs); failures = @($Attempt.Failures); ok = $Attempt.Ok
+        ms = [math]::Round($Attempt.DetectToRepairMs, 1); messageBox = $Attempt.BoxSent; sessions = $Attempt.BoxSessions
+        sinceLastBox = $Attempt.AttemptsSinceLastBox
+        suspects = @($suspects | Select-Object -Last 10)
+    }
+}
+
+function Add-STLockdownAttempt {
+    <#
+        A lockdown-undo item from the guard (D51): counted and listed in the incident that started the
+        lockdown (the newest of state.lockdown.incidents); the 1-second report flush rewrites the report.
+        Application-log entry only for attempts the guard showed (or would show) a message box for, so a
+        loop of attempts cannot flood the log. Returns the incident, or $null if none is known.
+    #>
+    param([Parameter(Mandatory)]$Attempt, $Pump)
+    $rec = ConvertFrom-STGuardAttempt -Attempt $Attempt -Pump $Pump
+    $inc = $null
+    try {
+        $s = Read-STJson (Get-STPaths).State
+        $l = Get-Prop $s 'lockdown'
+        $ids = @(@(Get-Prop $l 'incidents' @()) + @(Get-Prop $l 'incidentId') | Where-Object { $_ })
+        for ($k = $ids.Count - 1; $k -ge 0 -and -not $inc; $k--) { $inc = Find-STIncidentById ([string]$ids[$k]) }
+    } catch { Write-STLog WARN "undo attempt: state read failed: $_" }
+    $what = (@($rec.changes) -join '; ')
+    Write-STLog ALERT ("lockdown undo attempt #{0} ({1}): {2} -> {3} in {4} ms" -f $rec.number, $rec.trigger, $what, $(if ($rec.ok) { 're-applied' } else { "INCOMPLETE: $((@($rec.failures)) -join '; ')" }), $rec.ms)
+    if ($inc) {
+        $n = [int](Get-Prop $inc 'lockdownUndoCount' 0) + 1
+        $inc | Add-Member -NotePropertyName lockdownUndoCount -NotePropertyValue $n -Force
+        $list = @(Get-Prop $inc 'lockdownUndo' @())
+        if ($list.Count -lt $script:MaxUndoListed) { $list += $rec }
+        $inc | Add-Member -NotePropertyName lockdownUndo -NotePropertyValue $list -Force
+        $inc.lastUtc = [datetime]::UtcNow.ToString('o')
+        $inc.verdict = Get-STVerdictLine $inc
+        $inc.dirty = $true
+    } elseif (-not $script:UndoNoIncidentAlerted) {
+        $script:UndoNoIncidentAlerted = $true
+        Write-STSystemAlert 'Something tried to turn the network back on during a SpyCut lockdown. SpyCut blocked it again.' (@($rec.changes) + @($rec.repairs) + @(@($rec.failures) | ForEach-Object { "FAILED $_" })) | Out-Null
+    }
+    if ($rec.messageBox) {
+        $more = if ([int]$rec.sinceLastBox -gt 0) { " ($($rec.sinceLastBox) more since the previous notice)" } else { '' }
+        Write-STEventLogEntry -Id 3110 -Type Error -Message ("Something tried to turn the network back on during a lockdown (attempt #$($rec.number)$more). SpyCut blocked it again.`r`n" +
+            "Changed: $what`r`nRe-applied: $((@($rec.repairs)) -join '; ')$(if (@($rec.failures).Count) { "`r`nFAILED: $((@($rec.failures)) -join '; ')" })")
+    }
+    return $inc
+}
+
 function Write-STSystemAlert {
     <# Alerts that are not about a process: tampering with the tool, audit policy, SACLs. #>
     param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @())
@@ -912,4 +1020,5 @@ Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-S
     Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine, Enable-STIncidentOutputs,
     ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
-    Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName
+    Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
+    ConvertFrom-STGuardAttempt, Add-STLockdownAttempt

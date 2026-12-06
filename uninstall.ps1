@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     In order: stops and deletes the scheduled tasks, resumes any process the watcher left
-    suspended, lifts an active network lockdown (adapters, firewall profiles) and removes the
+    suspended, lifts an active network lockdown (WFP filters, adapters, firewall profiles; the
+    lockdown is first marked ended by "uninstall") and removes the SpyCut WFP provider and the
     SpyCut firewall rules, removes the Restore shortcut from the Desktops (only links that
     start SpyCut's Restore.ps1), removes SpyCut's own audit ACEs (never ACEs that were there
     before), restores the audit settings (File System, Process Creation, command-line logging)
@@ -47,7 +48,21 @@ try {
     if ($n) { Write-Host "  resumed $n process(es)" }
 } catch { $problems.Add("ledger: $_") }
 
-Step 'Lifting any network lockdown and removing the SpyCut firewall rules'
+Step 'Lifting any network lockdown and removing the SpyCut WFP filters and firewall rules'
+if (Test-STLockdownActive $state) {
+    # Record the end first (D51): anything still guarding the lockdown stands down instead of re-applying it.
+    try {
+        Invoke-STLocked {
+            $s = Read-STJson $paths.State
+            if ($s) { [void](Set-STStateRestored -State $s -By 'uninstall'); Save-STJson -InputObject $s -Path $paths.State -Depth 12 }
+        }
+    } catch { $problems.Add("state.json: $_") }
+}
+try {
+    Import-STCore
+    $w = Remove-STWfpLockdown -Uninstall
+    if ($w.Ok) { Write-Host "  removed $($w.Removed) WFP filter(s), the SpyCut WFP sublayer and provider" } else { $problems.Add("WFP: $($w.Error)") }
+} catch { $problems.Add("WFP: $_") }
 try {
     if (Test-STLockdownActive $state) {
         foreach ($l in @(Restore-STAdapters -Records @($state.lockdown.disabledAdapters))) { Write-Host "  $l" }

@@ -32,6 +32,7 @@ namespace SpyCut.Core
         public ResponseResult Response;   // freeze/kill/lockdown result (alerts handled by the responder)
         public string IncidentKey;        // pid|createdTicks|image of the offender, shared by all its items
         public HotEntry Hot;              // relaunch: the hotlist entry that matched
+        public GuardAttempt Guard;        // lockdown-undo / lockdown-ended: what the lockdown guard saw and did
         public DateTime QueuedUtc = DateTime.UtcNow;
     }
 
@@ -91,6 +92,13 @@ namespace SpyCut.Core
 
         public long Received, Dropped, Allowed, Enqueued, Overflow, Errors, Verified, VerifyFailed, Suspends, LastRecordId;
         public long Received4663, Received4688, Relaunches, HashChecks;
+        public long SelfReads, SessionCopies;
+        // Audited reads by this very process are ours (the session-copy check hashes the real key_datas): dropped.
+        public int SelfPid = System.Diagnostics.Process.GetCurrentProcess().Id;     // tests that use their own process as an offender set -1
+        // Telegram started on a copy of the user's session (D52): checked per new process on its own thread.
+        public readonly SessionCopyWatch Sessions = new SessionCopyWatch();
+        readonly BlockingCollection<RawEvent> _sessionJobs = new BlockingCollection<RawEvent>(5000);
+        Thread _sessionThread;
         public DateTime StartedUtc;
         public bool SuspendOnVerify = true;
         public bool HoldOnVerifyFailure = false;     // Armed mode: a failed verification goes to the responder still suspended
@@ -106,6 +114,7 @@ namespace SpyCut.Core
             _filter = filter; _ledgerPath = ledgerPath; _systemRoot = systemRoot;
             StartedUtc = DateTime.UtcNow;
             Responder = new Responder(systemRoot, Map, Hot, () => _filter);
+            Sessions.SystemRoot = systemRoot;
         }
 
         public TargetFilter Filter { get { return _filter; } set { _filter = value; } }
@@ -171,6 +180,8 @@ namespace SpyCut.Core
             try { if (_watcher != null) { _watcher.Enabled = false; _watcher.Dispose(); _watcher = null; } } catch { }
             try { _verify.CompleteAdding(); } catch { }
             try { _respond.CompleteAdding(); } catch { }
+            try { _sessionJobs.CompleteAdding(); } catch { }
+            if (_sessionThread != null) _sessionThread.Join(5000);
             if (_responderThread != null) _responderThread.Join(15000);
             foreach (var kv in _pending) if (kv.Value.Suspended) ResumeTracked(kv.Key);
         }
@@ -279,6 +290,7 @@ namespace SpyCut.Core
             // Events replayed from the backlog (watcher was down) are reported but never acted on.
             e.Live = (DateTime.UtcNow - e.TimeUtc).TotalSeconds < 30;
             if (e.EventId == 4688) { ProcessCreated(e); return; }
+            if (e.ProcessId == SelfPid) { Interlocked.Increment(ref SelfReads); return; }
             Interlocked.Increment(ref Received4663);
             Decision d;
             try { d = _filter.Evaluate(e); }
@@ -304,6 +316,11 @@ namespace SpyCut.Core
                 Pid = e.NewProcessId, ParentPid = e.ProcessId, Image = img, ParentImage = PathNorm.Normalize(e.ParentProcessName),
                 CommandLine = e.CommandLine, CreatedUtc = e.TimeUtc, Source = "event", UserSid = e.SubjectSid, LogonId = e.LogonId
             });
+            if (e.Live && Sessions.Count > 0)
+            {
+                EnsureSessionThread();
+                if (!_sessionJobs.TryAdd(e)) { Interlocked.Increment(ref Overflow); LastError = "session-copy queue full"; }
+            }
             if (!e.Live || Hot.Count == 0) return;
             var hit = Hot.MatchExact(img, e.CommandLine);
             if (hit != null) { QueueRelaunch(e, hit, false); return; }
@@ -314,6 +331,43 @@ namespace SpyCut.Core
                 if (fi.Exists && Hot.SizeCandidate(fi.Length) && _filter.MatchProcess(img).Length == 0) QueueRelaunch(e, null, true);
             }
             catch { }
+        }
+
+        void EnsureSessionThread()
+        {
+            if (_sessionThread != null) return;
+            lock (_sessionJobs)
+            {
+                if (_sessionThread != null) return;
+                _sessionThread = new Thread(SessionLoop) { IsBackground = true, Name = "SpyCut.Sessions" };
+                _sessionThread.Start();
+            }
+        }
+
+        void SessionLoop()
+        {
+            foreach (var e in _sessionJobs.GetConsumingEnumerable())
+            {
+                try
+                {
+                    var hit = Sessions.Check(e.NewProcessName, e.CommandLine);
+                    if (hit == null) continue;
+                    Interlocked.Increment(ref SessionCopies);
+                    var d = new Decision
+                    {
+                        Verdict = Verdict.Alert, ObjectName = hit.CopyRoot, Image = PathNorm.Normalize(e.NewProcessName),
+                        Reason = "started on a copy of " + hit.AppName + "'s session (" + hit.How + "): " + hit.CopyRoot + " holds the same key_datas as " + hit.RealRoot,
+                        Target = new TargetHit { Path = hit.KeyFile, Kind = "dir", AppName = hit.AppName, Items = "copy of tdata at " + hit.CopyRoot }
+                    };
+                    if (RespondEnabled)
+                    {
+                        if (_respond.TryAdd(new RespondJob { Type = "session-copy", Event = e, Decision = d, Message = d.Reason })) continue;
+                        LastError = "response queue full (session-copy)";
+                    }
+                    TryEnqueue(new PumpItem { Type = "session-copy", Event = e, Decision = d, Message = d.Reason });
+                }
+                catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = "session-copy check: " + ex.Message; }
+            }
         }
 
         void QueueRelaunch(RawEvent e, HotEntry hit, bool hashCheck)
@@ -345,6 +399,16 @@ namespace SpyCut.Core
                 try
                 {
                     var e = job.Event;
+                    if (job.Type == "session-copy")
+                    {
+                        // The new process is the offender. It is often the user's own, signed Telegram.exe started with
+                        // -workdir: a later relaunch matches only this exact command line, never the program itself.
+                        string img = PathNorm.Normalize(e.NewProcessName);
+                        var rs = Responder.Respond("session-copy", e.NewProcessId, img, e.TimeUtc, false, true);
+                        StampDelivery(rs, e);
+                        TryEnqueue(new PumpItem { Type = "session-copy", Event = e, Decision = job.Decision, Snapshot = rs.Offender, Response = rs, IncidentKey = rs.Key, Message = job.Message });
+                        continue;
+                    }
                     if (job.Type == "relaunch")
                     {
                         HotEntry hit = job.Hot;

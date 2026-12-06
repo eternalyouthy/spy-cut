@@ -148,9 +148,9 @@ Double-click it and confirm the UAC prompt. The window lists the alerts (newest 
 the quarantined files (original path, SHA-256, signature). **Open report**, read it, then
 tick **"I have read the report"**. Only then do the buttons work:
 
-* **Restore network** reverts exactly what the lockdown changed: block rules, disabled
-  adapters, firewall profiles it turned on. It clears the relaunch watch list. Quarantined
-  files stay in quarantine.
+* **Restore network** reverts exactly what the lockdown changed: SpyCut's block filters and
+  rules, disabled adapters, firewall profiles it turned on. It clears the relaunch watch list.
+  Quarantined files stay in quarantine.
 * **False positive: restore and whitelist this program** puts the file back from quarantine
   (original location, permissions and Mark-of-the-Web), adds the program to the whitelist,
   and restores the network.
@@ -177,17 +177,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SpyCut\app
 ```
 
 It works offline and needs only administrator rights. It switches SpyCut to **Test
-mode** first (so the same false positive cannot lock you out again a second later), disables
-SpyCut's firewall block rules, re-enables network adapters the lockdown disabled, and
-notes what it did in `%ProgramData%\SpyCut\reports`. `-KeepProtection` keeps the
-current mode. Re-arm later with `install.ps1 -Mode Armed`.
+mode** first (so the same false positive cannot lock you out again a second later), records
+that the lockdown has ended, removes SpyCut's block filters, disables SpyCut's firewall block
+rules, re-enables network adapters the lockdown disabled, and notes what it did in
+`%ProgramData%\SpyCut\reports`. `-KeepProtection` keeps the current mode. Re-arm later with
+`install.ps1 -Mode Armed`. `uninstall.ps1` also lifts a lockdown completely.
 
-If even the scripts are gone, this one command from an elevated prompt lifts the firewall
-part of a lockdown:
-
-```powershell
-netsh advfirewall firewall set rule group="SpyCut" new enable=no
-```
+Turning Windows Firewall off, resetting it (`netsh advfirewall reset`) or re-enabling the
+network adapters does **not** bring the network back during a lockdown, whoever does it: see
+[A lockdown cannot be lifted by accident or by malware](#a-lockdown-cannot-be-lifted-by-accident-or-by-malware).
 
 When the elevated script runs, it uses the copy in the protected install folder if it can, not
 the one in your (user-writable) checkout. Like any admin action, it is only as trustworthy as
@@ -226,6 +224,10 @@ Nothing is hidden, and `uninstall.ps1` undoes all of it:
 * **Firewall block rules**, pre-created **disabled** in the group `SpyCut`. Only a detection
   in Armed mode enables them. With `-KeepRdpFromLan` they leave TCP/UDP 3389 from private
   address ranges open.
+* **Windows Filtering Platform (WFP) provider and sublayer** named `SpyCut`, persistent and
+  empty. Only a lockdown adds SpyCut's block filters to them (plus permits for loopback and,
+  with `-KeepRdpFromLan`, inbound RDP from private ranges); restore removes the filters,
+  uninstall removes the provider and sublayer too. `netsh wfp show filters` lists them.
 * **Event source** `SpyCut` in the Application log.
 * **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
   used only in Armed mode.
@@ -248,8 +250,9 @@ report says what Armed mode *would* have done.
    user-writable folder, started before the child, and is not a system process such as
    `explorer.exe` or `svchost.exe` (checked by path **and** Microsoft signature, never by
    name). `-MaxAncestorKill` sets how many levels (default 1, 0 = never).
-3. **Network lockdown**: the pre-created block rules are switched on (tens of ms). If the
-   firewall cannot be used, network adapters are disabled instead.
+3. **Network lockdown**: SpyCut adds its own block filters to the Windows Filtering Platform
+   and switches the pre-created firewall block rules on (tens of ms). Loopback keeps working.
+   If neither can be used, network adapters are disabled instead.
 4. **Relaunch watch.** If the killed program is started again (by its loader, a scheduled
    task, a service, a Run key), the new copy is killed and the report names who started it.
    Persistence entries are reported, not deleted.
@@ -267,6 +270,36 @@ run for a fraction of a second before it is killed. By then the network is alrea
 **Remote access warning.** A lockdown cuts off Remote Desktop unless you installed with
 `-KeepRdpFromLan` (LAN only). Tailscale, ZeroTier, RustDesk, AnyDesk, TeamViewer and Parsec
 are always cut off. If the adapter fallback is used, no exemption works at all.
+
+### A lockdown cannot be lifted by accident or by malware
+
+Malware often turns Windows Firewall off as routine preparation, without knowing anything
+about SpyCut. So the lockdown does not depend on the firewall:
+
+* **Its own filters.** The block filters live in the Windows Filtering Platform, the layer
+  underneath Windows Firewall. Turning the firewall off, `netsh advfirewall reset` or a
+  third-party firewall taking over leave them in place, and Windows re-applies them at boot
+  before any program runs. The firewall rules are a second layer.
+* **Every undo is undone at once.** While a lockdown is active, SpyCut watches for its
+  filters being deleted, its rules being disabled or deleted, firewall profiles being turned
+  off, the firewall or filtering services being stopped and disabled adapters being turned
+  back on, and blocks again within milliseconds (the watchdog does it every 5 minutes if the
+  watcher itself was stopped). There is no exception for "a person did it": from inside the
+  PC, you at the keyboard and malware running as administrator look the same.
+* **You are told every time.** A message box says: *"Something just tried to turn the
+  network back on: either you or a malicious program. SpyCut blocked it again."* and how to
+  restore properly. At most one box per 30 seconds; attempts in between are counted, so a
+  malware loop cannot flood your screen. Every attempt is listed in the report (what was
+  changed, which processes had just started), and repeated attempts are flagged: *"something
+  keeps trying to reconnect: likely still active malware"*.
+* **The only ways out** are the Restore shortcut (UAC), `emergency-restore`, and
+  `uninstall.ps1`. Each one records that the lockdown ended *before* it lifts anything, so
+  SpyCut stands down instead of fighting it.
+
+Honest limit: this stops generic "turn the network back on" steps and makes every attempt
+visible. An attacker with administrator rights who targets SpyCut specifically can still stop
+the watcher, add a higher-priority WFP permit of their own, or run SpyCut's own restore
+script. Nothing that runs on the same PC can be final against that (see the threat model).
 
 ### How detection works
 
@@ -312,6 +345,16 @@ The catalog is data-driven ([`src/targets.json`](src/targets.json), schema in
 * **Wallets:** Exodus, Electrum, Atomic, Armory, Bitcoin Core.
 * **Other:** Steam, FileZilla, OpenVPN and WireGuard configs.
 
+**Telegram started on a copy of your session.** A copied `tdata` folder logs whoever runs
+Telegram on it in as you. Thieves start a Telegram.exe on the copy with `-workdir <copy>`, or
+drop one next to the copied `tdata` (portable mode). For every new process SpyCut checks the
+folder Telegram would use: if it is not one of your real Telegram folders and its
+`tdata\key_datas` is byte-identical to yours, that is a copy of your session. It gets the same
+response as a stolen password (Armed mode: the process is stopped, the network blocked), and
+the report names the folder to delete. A separate Telegram of your own (another portable install,
+another account) has a different key and is left alone. Starting a Telegram.exe from an
+unexpected folder on your *real* `tdata` is already caught as a read of your session.
+
 Discovery runs for every local profile. It resolves each user's real folders from that
 user's registry, so OneDrive and GPO redirection work, and it never uses a hardcoded drive
 or name. It verifies every legitimate executable offline (embedded or catalog signature)
@@ -328,6 +371,7 @@ not measured yet.
 | Read → block rules on (median / p95) | 84–121 ms / 154–296 ms ¹ | `tests/e2e/Invoke-E2E.ps1` |
 | Event written → event reaches the watcher (median) | 26–69 ms with the flush; 891–893 ms without ¹ | `tests/e2e/Invoke-E2E.ps1` (stage breakdown) |
 | Freeze → kill, tree of 5 processes | ~12 ms | Pester (`Response.Tests.ps1`) |
+| Lockdown undone (filter deleted, rules off, firewall off / reset) → blocked again | – ² | `tests/e2e/Invoke-E2E.ps1` |
 | Bytes uploaded after the read (median / max) | – | `tests/sim/sim-exfil-race.ps1` |
 | Child holding the socket stopped with the tree | – | `sim-exfil-race.ps1 -Mode Child` |
 | Established connection of another process cut by the block | – | `sim-exfil-race.ps1 -Mode Stream` |
@@ -345,7 +389,10 @@ earlier). Numbers on a busy desktop will be higher: the field test measures them
 prints its own numbers as notices on the run page. Without the Security-log flush
 ([D31](docs/DECISIONS.md)) the same test gave 900–941 ms / 971–1101 ms to the kill. Almost
 all of the time left is Windows delivering the event; freezing and killing take a few
-milliseconds, switching the block rules on a few dozen.
+milliseconds, switching the block rules on a few dozen. These runs predate the WFP filters
+(milestone 3b), which are added just before the rules are switched on.
+
+² Printed as a notice by every CI run; not yet collected here.
 
 ## Roadmap
 
@@ -355,9 +402,82 @@ milliseconds, switching the block rules on a few dozen.
 | 1 | Discovery, signature cache, `config.json`, install summary | done |
 | 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
 | 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | **done** (CI end-to-end; desktop-only parts not yet tested on a VM) |
+| 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; reboot during a lockdown and real traffic not yet tested on a VM) |
 | 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
 | 5 | Full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
+| v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
+
+### Planned before v1.0: if SpyCut itself is stopped
+
+A healthy PC has no reason to stop SpyCut. If something kills it, freezes it or quietly
+blinds it, the most likely explanation is malware that knows about SpyCut. That is worth
+knowing at once, even if the malware got away with something: you can then clean the PC
+(Microsoft Defender Offline scan, or reinstall Windows) and change your passwords from
+another device. Today the watchdog only restarts a stopped watcher and logs it. Planned:
+
+* **Stopped or frozen = alert.** SpyCut records a reason whenever it stops for its own
+  reasons (planned restart, update, shutdown, sleep, its own crash). Any other stop or freeze
+  shows a message and writes a report. If it happens again soon, or together with other
+  tampering, the network is cut too.
+* **Self-tests.** Every 10–20 minutes SpyCut makes a harmless file read, process start and
+  local network request of its own and checks that it saw all three. A program that leaves
+  SpyCut running but cuts off what it can see (for example by stopping the Windows event log
+  from recording) is caught this way.
+* **Settings guarded.** A change to SpyCut's settings or allow-list that was not made through
+  SpyCut itself is reported and undone.
+* **An honest status line.** SpyCut never says "no threats" or "your PC is clean". It says
+  when its sensors were last verified: "Protection verified 14:32 — file reads ✓, process
+  starts ✓, network ✓", and warns when that is old or something failed.
+
+Limit: no program running on Windows can be made unbeatable by malware with administrator
+rights. A program written specifically against SpyCut could still freeze it and fake its
+signs of life. This makes the generic ways loud, not every way impossible.
+
+### Planned: install recording (v1.2)
+
+You pick an installer (or any program), press Start, and SpyCut records what that program
+and every process it starts do, until the installed app has opened: files and DLLs it
+writes, registry changes, autostart entries, scheduled tasks and services it creates,
+Defender / firewall / audit-policy changes, the commands it runs, and where it connects
+(bytes, addresses, domain names; never contents). It records only that program's process
+tree, not the whole PC, and repeated actions are counted instead of logged one by one, so
+a recording stays small (measured sizes will be listed here). It stops when you press Stop,
+when the program and everything it started have exited and stayed quiet for a few minutes,
+or after 60 minutes (you can pick 15 minutes to 2 hours). You get a short summary with a
+verdict, plus the raw data if you want to dig in yourself or ask an AI assistant about it.
+It uses Windows' own event tracing (ETW), not Procmon, and it sends nothing anywhere.
+
+Read these limits before you rely on it:
+
+* **It is not a sandbox.** The program really installs and runs. If it is a stealer, it
+  steals while you record. SpyCut's tripwire keeps working in parallel, but to test a file
+  you don't trust, use Windows Sandbox or a virtual machine.
+* **Malware often waits.** Many loaders sleep for minutes or hours, or wait for the next
+  reboot. Nothing after the recording window is seen. The recording can still show the
+  autostart entry it created to run later.
+* **"Nothing suspicious seen" does not mean "clean".** Malware that suspects it is being
+  watched can stay quiet.
+* **A program running as administrator can notice the recording.** It can list the system's
+  event-tracing sessions. Programs without admin rights cannot. The recording does not attach
+  to or modify the watched program, so there is nothing to see from inside it.
+* **The raw data is a map of your PC:** your user name, folders, file names, programs. Share
+  only the anonymized copy, never the raw files, and never post them publicly.
+* **Only the chosen time window is recorded,** and large installers can make the PC slightly
+  slower while recording. A program that floods activity on purpose (for example, writing
+  endless files with random names) makes SpyCut stop the recording to protect your disk; the
+  summary reports that as suspicious.
+* **Blind spots:** kernel drivers the installer loads, and work done through a service that was
+  already running, may not be attributed to it.
+* **An AI reading the raw files is a second opinion.** It can miss things or make them up. The
+  built-in summary uses fixed rules and gives the same result every time.
+
+Planned fixes:
+
+* **Telegram advice in the report.** A stolen `tdata` is a clone of *this PC's* session, not
+  an "other" session, so "Settings > Devices > terminate other sessions" leaves the thief logged
+  in. The report will say: log out of Telegram Desktop on this PC (or end this PC's session from
+  your phone), log in again, then terminate the other sessions.
 
 Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md).
 

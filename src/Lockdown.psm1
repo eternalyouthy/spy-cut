@@ -9,6 +9,11 @@
       a third-party firewall): disable every network adapter that is up, and remember which.
     * RDP safety: -KeepRdpFromLan splits the rules so TCP/UDP 3389 from private address ranges is not
       covered. A block rule beats an allow rule in Windows Firewall, so an extra allow rule would not work.
+    * Primary layer since D51: our own persistent WFP filters (SpyCut.Core.Wfp), independent of Windows
+      Firewall. Install creates only the provider + sublayer; the filters exist only during a lockdown.
+      The firewall rules above stay as the second layer. While a lockdown is active the watcher's
+      LockdownGuard re-applies both on every undo; only our own restore paths end it, and they record
+      lockdown.endedBy in state.json before touching anything.
 #>
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
@@ -29,11 +34,16 @@ function Get-STFirewallRuleSpecs {
         to/from private ranges, so an RDP session from the LAN survives a lockdown.
         Direction: 1 = in, 2 = out. Protocol: 256 = any, 6 = TCP, 17 = UDP.
     #>
-    param([switch]$KeepRdpFromLan)
+    param([switch]$KeepRdpFromLan, [switch]$TestNetOnly)
     function S([string]$Name, [int]$Dir, [int]$Proto, [string]$Ports, [string]$Remote, [string]$Desc) {
         [pscustomobject][ordered]@{ Name = $Name; Direction = $Dir; Protocol = $Proto; LocalPorts = $Ports; RemoteAddresses = $Remote; Description = $Desc }
     }
     $d = 'SpyCut network lockdown (enabled only after a detection; lift it with the Restore shortcut or emergency-restore).'
+    if ($TestNetOnly) {
+        # End-to-end tests (config response.lockdownTestNetOnly): same names, TEST-NET-1 only, the machine stays online.
+        $t = 'SpyCut E2E test rule: blocks TEST-NET-1 only'
+        return @((S 'SpyCut block outbound' 2 256 $null '192.0.2.0/24' $t), (S 'SpyCut block inbound' 1 256 $null '192.0.2.0/24' $t))
+    }
     if (-not $KeepRdpFromLan) {
         return @(
             (S 'SpyCut block outbound' 2 256 $null $null $d),
@@ -127,6 +137,45 @@ function Test-STFirewallUsable {
     return $why
 }
 
+# ------------------------------------------------------------------ WFP filters (primary layer, D51)
+function New-STWfpOptions {
+    <# SpyCut.Core.WfpOptions from the response options (Get-STResponseOptions). #>
+    param($Options)
+    $o = New-Object SpyCut.Core.WfpOptions
+    if ($Options) { $o.KeepRdpFromLan = [bool]$Options.keepRdpFromLan; $o.TestNetOnly = [bool]$Options.lockdownTestNetOnly }
+    return $o
+}
+
+function ConvertTo-STRuleSpecArray {
+    <# PowerShell rule specs (Get-STFirewallRuleSpecs) -> SpyCut.Core.FirewallRuleSpec[] for the guard. #>
+    param([object[]]$Specs = @())
+    $out = New-Object 'System.Collections.Generic.List[SpyCut.Core.FirewallRuleSpec]'
+    foreach ($s in $Specs) {
+        $c = New-Object SpyCut.Core.FirewallRuleSpec
+        $c.Name = [string]$s.Name; $c.Description = [string]$s.Description; $c.Direction = [int]$s.Direction; $c.Protocol = [int]$s.Protocol
+        $c.LocalPorts = [string]$s.LocalPorts; $c.RemoteAddresses = [string]$s.RemoteAddresses
+        $out.Add($c)
+    }
+    return , $out.ToArray()
+}
+
+function Get-STRuleSpecsFor {
+    <# The rule specs matching the response options (RDP split, or the E2E TEST-NET rules). #>
+    param($Options)
+    return @(Get-STFirewallRuleSpecs -KeepRdpFromLan:([bool]$Options.keepRdpFromLan) -TestNetOnly:([bool]$Options.lockdownTestNetOnly))
+}
+
+function Install-STWfpBase {
+    <# Creates our persistent WFP provider + sublayer (no filters, nothing blocked). Returns the WfpResult. #>
+    return [SpyCut.Core.Wfp]::InstallBase()
+}
+
+function Remove-STWfpLockdown {
+    <# Deletes every SpyCut WFP filter key (lifts the WFP layer); -Uninstall also removes sublayer and provider. #>
+    param([switch]$Uninstall)
+    return [SpyCut.Core.Wfp]::Remove([bool]$Uninstall)
+}
+
 # ------------------------------------------------------------------ adapter fallback
 function Invoke-STAdapterLockdown {
     <# Disables every adapter that is up. Returns [{ name, interfaceGuid, ok, error }]. Slow (CIM): fallback only. #>
@@ -214,20 +263,23 @@ function Get-STRemoteAccessTools {
 function Set-STLockdownRecord {
     <#
         Writes/extends state.lockdown after a response (contract D19: active, startedUtc, incidentId,
-        disabledAdapters [{name, interfaceGuid}], profilesTurnedOn [int]). An active record is extended,
-        never restarted, so restore reverts everything any incident changed.
+        disabledAdapters [{name, interfaceGuid}], profilesTurnedOn [int]; D51 adds wfp = our WFP filters
+        are part of it). An active record is extended, never restarted, so restore reverts everything any
+        incident changed.
     #>
-    param([Parameter(Mandatory)]$State, [string]$IncidentId, [string]$Method, [string[]]$Rules = @(), [int[]]$ProfilesTurnedOn = @(), [object[]]$Adapters = @())
+    param([Parameter(Mandatory)]$State, [string]$IncidentId, [string]$Method, [string[]]$Rules = @(), [int[]]$ProfilesTurnedOn = @(), [object[]]$Adapters = @(), [switch]$Wfp)
     $l = if ($State.PSObject.Properties['lockdown']) { $State.lockdown } else { $null }
     $active = $l -and $l.PSObject.Properties['active'] -and [bool]$l.active
     if (-not $active) {
         $l = [pscustomobject][ordered]@{
             active = $true; startedUtc = [datetime]::UtcNow.ToString('o'); incidentId = $IncidentId; incidents = @()
-            method = $Method; rules = @(); disabledAdapters = @(); profilesTurnedOn = @(); endedUtc = $null; endedBy = $null
+            method = $Method; wfp = $false; rules = @(); disabledAdapters = @(); profilesTurnedOn = @(); undoAttempts = 0; endedUtc = $null; endedBy = $null
         }
         $State | Add-Member -NotePropertyName lockdown -NotePropertyValue $l -Force
     }
     foreach ($n in 'incidents', 'rules', 'disabledAdapters', 'profilesTurnedOn') { if (-not $l.PSObject.Properties[$n]) { $l | Add-Member -NotePropertyName $n -NotePropertyValue @() } }
+    if (-not $l.PSObject.Properties['wfp']) { $l | Add-Member -NotePropertyName wfp -NotePropertyValue $false }
+    if ($Wfp) { $l.wfp = $true }
     if ($IncidentId -and @($l.incidents) -notcontains $IncidentId) { $l.incidents = @($l.incidents) + $IncidentId }
     foreach ($r in $Rules) { if (@($l.rules) -notcontains $r) { $l.rules = @($l.rules) + $r } }
     foreach ($p in $ProfilesTurnedOn) { if (@($l.profilesTurnedOn) -notcontains $p) { $l.profilesTurnedOn = @($l.profilesTurnedOn) + $p } }
@@ -237,8 +289,23 @@ function Set-STLockdownRecord {
             $l.disabledAdapters = @($l.disabledAdapters) + [pscustomobject]@{ name = $a.name; interfaceGuid = $a.interfaceGuid }
         }
     }
-    if ($Method -and $l.method -ne $Method -and $l.method) { $l.method = "$($l.method)+$Method" } elseif ($Method) { $l.method = $Method }
+    if ($Method) {
+        $parts = @(([string]$l.method -split '\+') + ($Method -split '\+') | Where-Object { $_ } | Select-Object -Unique)
+        $l.method = $parts -join '+'
+    }
     return $l
+}
+
+function Get-STGuardArming {
+    <# What the guard must keep in place for a lockdown record: { Wfp; Rules[]; AdapterGuids[] }. #>
+    param($Record)
+    $m = [string]$(if ($Record -and $Record.PSObject.Properties['method']) { $Record.method } else { '' })
+    $w = [bool]($Record -and $Record.PSObject.Properties['wfp'] -and $Record.wfp) -or ($m -split '\+') -contains 'wfp'
+    [pscustomobject]@{
+        Wfp = $w
+        Rules = [string[]]@($(if ($Record -and $Record.PSObject.Properties['rules']) { @($Record.rules) | Where-Object { $_ } }))
+        AdapterGuids = [string[]]@($(if ($Record -and $Record.PSObject.Properties['disabledAdapters']) { @($Record.disabledAdapters) | ForEach-Object { [string]$_.interfaceGuid } | Where-Object { $_ } }))
+    }
 }
 
 function Test-STLockdownActive {
@@ -248,4 +315,5 @@ function Test-STLockdownActive {
 
 Export-ModuleMember -Function Get-STFirewallGroup, Get-STFirewallRuleSpecs, Install-STFirewallRules, Get-STFirewallRules, Remove-STFirewallRules,
     Set-STFirewallRulesEnabled, Test-STFirewallUsable, Invoke-STAdapterLockdown, Restore-STAdapters, Restore-STFirewallProfiles,
-    Get-STRdpStatus, Get-STRemoteAccessTools, Set-STLockdownRecord, Test-STLockdownActive
+    Get-STRdpStatus, Get-STRemoteAccessTools, Set-STLockdownRecord, Test-STLockdownActive,
+    New-STWfpOptions, ConvertTo-STRuleSpecArray, Get-STRuleSpecsFor, Install-STWfpBase, Remove-STWfpLockdown, Get-STGuardArming

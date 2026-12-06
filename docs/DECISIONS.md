@@ -15,8 +15,9 @@ How to read it:
 * Open questions are collected at the end, under [Open items](#open-items).
 
 If you read only a few: D2 (what makes a program trusted), D21 and D22 (how a process is stopped
-safely), D24 (quarantine), D11 and D19 (why restore needs a human), D44 (learning without trusting
-a stealer), D47 (the leak verdict), D49 (when one app may read another app's data).
+safely), D24 (quarantine), D11 and D19 (why restore needs a human), D51 (why turning the firewall
+off does not lift a lockdown), D44 (learning without trusting a stealer), D47 (the leak verdict),
+D49 (when one app may read another app's data).
 
 ## Index by topic
 
@@ -41,6 +42,7 @@ a stealer), D47 (the leak verdict), D49 (when one app may read another app's dat
 * [D32](#d32--hard-links-and-unlisted-audited-files) Hard links and unlisted audited files
 * [D36](#d36--the-live-subscription-never-carries-the-backlog-bounds) The live subscription never carries the backlog bounds
 * [D49](#d49--only-a-browser-reading-another-browsers-data-is-a-low-severity-cross-app-read) Only a browser reading another browser's data is a low-severity cross-app read
+* [D52](#d52--telegram-started-on-a-copy-of-the-users-session) Telegram started on a copy of the user's session
 
 **How it responds**
 
@@ -59,6 +61,7 @@ a stealer), D47 (the leak verdict), D49 (when one app may read another app's dat
 * [D27](#d27--restore-window-read-first-revert-exactly-what-was-changed) Restore window: read first, revert exactly what was changed
 * [D29](#d29--restore-from-quarantine) Restore from quarantine
 * [D40](#d40--the-restore-shortcut-is-called-spycut-chromes-moved-metrics-files) The Restore shortcut is called "SpyCut"; Chrome's moved metrics files
+* [D51](#d51--a-lockdown-that-firewall-off-does-not-lift-and-no-silent-unlock) A lockdown that "firewall off" does not lift, and no silent unlock
 
 **Legitimate readers and false positives**
 
@@ -344,6 +347,9 @@ runs its slow signature checks outside the lock and merges the cache inside it.
   logged-on user's Desktop and a message box.
 
 ## D19 — Emergency network restore that needs no generated file
+
+*Status: extended by D51. The lockdown record is written ended before anything is lifted, our WFP
+filters are deleted too, and the `netsh` rule command alone no longer lifts a lockdown.*
 
 The Restore shortcut is generated at install (milestone 4), so it can be missing: the install
 failed half-way, the user deleted it, or the milestone isn't there yet. A false-positive
@@ -1088,6 +1094,109 @@ Considered and rejected:
   breaks legitimate unsigned software (games, mods, developer tools).
 * **Continuous monitoring of "who overloads the CPU".** That is antivirus work, outside a tripwire's
   scope, with constant false positives from compilers, games and rendering.
+
+## D51 — A lockdown that "firewall off" does not lift, and no silent unlock
+
+Turning Windows Firewall off is routine malware preparation. Before this decision a single
+`netsh advfirewall set allprofiles state off` (or `reset`, or disabling our rules) lifted a lockdown,
+and the watcher and watchdog only logged it ("lifted by hand, left as it is"). Now:
+
+* **Our own WFP filters are the primary layer.** Install creates a persistent WFP provider and sublayer
+  (`SpyCut.Core.Wfp`, fixed keys in `WfpIds`), with no filters. A lockdown adds, in one transaction,
+  persistent block filters at the ALE connect (outbound) and receive-accept (inbound) layers, IPv4 and
+  IPv6, with higher-weight permits for loopback and, with `-KeepRdpFromLan`, inbound TCP/UDP 3389 from
+  private and link-local ranges. In our own sublayer the highest-weight match decides, so these permits
+  work (unlike an allow rule against a block rule in Windows Firewall). The filters do not depend on
+  Windows Firewall: turning profiles off, resetting the firewall or a third-party firewall taking over
+  leave them in place, and BFE re-applies persistent filters at boot. The firewall rules (D19 contract)
+  stay as the second layer; disabling adapters stays the fallback when neither layer works.
+* **No exception for "a human did it".** From inside the PC a person at the keyboard and malware
+  running as administrator look the same. While a lockdown is active, the watcher's `LockdownGuard`
+  re-applies any undo: our filters, sublayer or provider deleted (WFP change subscription, plus a check
+  every second), our rules disabled or deleted and firewall profiles turned off (the firewall's
+  operational log, plus the same check), BFE or the firewall service stopped (checked every 250 ms;
+  started again, switched back to automatic if it was disabled), disabled adapters turned back on
+  (IP interface notifications; disabled again). The re-apply never backs off. The watchdog does the
+  same every 5 minutes as the backstop when the watcher itself was stopped, and alerts.
+* **The deliberate ways out write the end first.** The Restore window, `emergency-restore` and
+  `uninstall.ps1` set `lockdown.active = false`, `endedUtc` and `endedBy` in `state.json` before they
+  touch anything. On every change it sees, the guard reads that record and stands down only if it says
+  the lockdown ended at or after the guard was armed. A missing or unreadable record, or an older
+  restore, keeps the lockdown (the record of a brand-new lockdown may not be written yet). Every
+  successful lockdown re-arms the guard with a new "armed since" time. This extends the D19 contract:
+  the record may also carry `wfp = true`, and `netsh advfirewall firewall set rule group="SpyCut" new
+  enable=no` alone no longer lifts a lockdown; `emergency-restore` deletes the filters by their fixed
+  keys with a few lines of P/Invoke of its own, so it still needs no generated file and no DLL.
+* **Tell the user every time.** Each attempt is listed in the incident's report (what changed, what was
+  re-applied and how fast, processes started in the 10 s before it); from the third, the verdict says
+  something keeps trying to reconnect and is likely still active malware. A message box in every
+  session at most once per 30 s, saying how many attempts happened since the last one, so a loop
+  cannot flood the screen or stall the watcher. Application-log entries follow the same rate.
+* **End-to-end tests stay online.** `config.response.lockdownTestNetOnly` (set only by the test
+  harness after install, removed by every install, announced at watcher start) scopes the block filters
+  and rules to TEST-NET addresses; the harness refuses to run a trial until the watcher confirms it.
+
+Measured on the developer machine without elevation: the marshaled structs have the SDK sizes (200 /
+40 bytes on x64), and opening the engine and reading filters work for a standard user.
+
+Not verified yet (VM / CI): no unblocked window at boot with an active lockdown; what stopping BFE does
+to filters already in the kernel; whether a policy change re-authorizes established connections at
+the ALE layers on current builds (the exfiltration-race test measures it).
+
+Considered and rejected:
+
+* **Deleting adapters or drivers, or "encrypting" the network configuration.** No gain against an
+  administrator, and a real risk of leaving the user permanently offline.
+* **A restore password.** An administrator attacker never goes through our window; UAC on the secure
+  desktop already gates humans.
+* **Restore by unplugging and replugging the cable.** Users replug by reflex without reading the
+  report, Wi-Fi has no cable, and an administrator can bounce the link in software.
+* **Letting a manual undo stand.** It cannot be told apart from malware, and a silent unlock is the
+  worst outcome of all: the user believes the network is still blocked.
+
+Honest limit: an attacker with administrator rights who targets SpyCut can still stop the watcher, add
+a hard permit filter of their own in a higher-weight sublayer, or run our restore script. This closes
+the generic steps and makes every attempt visible; it is not final against a targeted administrator.
+
+## D52 — Telegram started on a copy of the user's session
+
+A copied `tdata` folder logs whoever runs Telegram Desktop on it in as the user. Reading the real `tdata`
+is already an alert, but the start on the copy can come later, after the copy has left the audited
+folders. Telegram takes its data folder from `-workdir <path>` or, without it, from its own folder when
+a `tdata` sits next to it (portable mode). So, for every new process (4688, on a worker thread, never in
+the event callback), SpyCut looks at both candidate folders (the program's own folder only outside
+`%SystemRoot%`):
+
+* **A copy, not just "another Telegram".** A folder counts only if it is not one of the discovered real
+  Telegram folders and its `tdata\key_datas` is byte-identical (SHA-256) to a real one. A separate
+  portable Telegram or another account has its own key and is left alone, so a new portable install
+  does not raise an alert before the next rediscovery. Program names are not used: a renamed program
+  next to the copy is caught the same way.
+* **A copy taken for a portable install.** A copy left where the portable-app search looks (for example
+  `%TEMP%\x`) is claimed by the next rediscovery as a real folder. Among known folders with the same key,
+  the one whose key file was created first is the real session; a start in any other is still a hit.
+* **Same response as a credential read**, with the new process as the offender (its launcher only under
+  the usual ancestor rules). Because that process is often the user's own, signed Telegram.exe pointed
+  at the copy with `-workdir`, a relaunch is matched by its exact command line only, never by the program,
+  and a signed program is never quarantined. The report names the copied folder to delete and gives the
+  advice that fits a clone of *this* PC's session: terminate this PC's session from the phone (that ends
+  the copy too), log in again, then terminate the others.
+* **The watcher's own reads are dropped.** Comparing means hashing the real `key_datas`, which carries an
+  audit SACL. Audited reads by the watcher's own process ID are counted (`selfReads` in the heartbeat) and
+  never evaluated. The hashes are cached by size and write time.
+
+Considered and rejected:
+
+* **Alerting on any `Telegram.exe` outside its install folder, or any `-workdir`.** Legitimate portable
+  installs and second accounts would alert; a renamed program would not.
+* **Matching by file metadata only (size, write time).** A copy made by reading and writing bytes gets
+  new times; only the content is reliable.
+* **Starting the real Telegram in the simulator or the end-to-end test.** It would go online with the
+  copied session. The tests use a harmless program named Telegram.exe and a dummy key file.
+
+Not covered: a copy used on another PC (nothing local can see that), and a thief who rewrites the copy's
+`key_datas` (for example re-encrypting the same local key) so its bytes differ. In both cases the read
+of the real `tdata` that made the copy is still the alert.
 
 ## Open items
 

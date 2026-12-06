@@ -30,6 +30,17 @@ try {
     $rules = @(Get-STFirewallRules)
     Write-Host ("  lockdown firewall rules: {0} ({1} enabled)" -f $rules.Count, @($rules | Where-Object { $_.Enabled }).Count)
 } catch { Write-Host "  lockdown firewall rules: cannot read ($($_.Exception.Message))" -ForegroundColor Yellow }
+try {
+    $wq = [SpyCut.Core.Wfp]::Query((New-STWfpOptions (Get-STResponseOptions $cfg)))
+    if ($wq.Ok) {
+        Write-Host ("  lockdown WFP filters: base {0}, {1} block/permit filter(s) present{2}" -f $(if ($wq.ProviderPresent -and $wq.SubLayerPresent) { 'in place' } else { 'MISSING (reinstall)' }),
+            [SpyCut.Core.Wfp]::CountPresent(), $(if ((Get-STResponseOptions $cfg).wfp) { '' } else { ' (WFP layer off: install could not create it)' }))
+    } else { Write-Host "  lockdown WFP filters: cannot read ($($wq.Error))" -ForegroundColor Yellow }
+} catch { Write-Host "  lockdown WFP filters: cannot read ($($_.Exception.Message))" -ForegroundColor Yellow }
+if ($hb -and $hb.PSObject.Properties['lockdownGuard'] -and $hb.lockdownGuard) {
+    $g = $hb.lockdownGuard
+    Write-Host ("  lockdown guard: {0}, {1}; undo attempts blocked since watcher start: {2}" -f $(if ($g.running) { 'running' } else { 'NOT running' }), $(if ($g.armed) { 'guarding a lockdown' } else { 'idle' }), $g.undoAttempts)
+}
 if (Test-STLockdownActive $state) {
     Write-Host ("  NETWORK LOCKDOWN ACTIVE since {0} (method {1}, incident {2})" -f $state.lockdown.startedUtc, $state.lockdown.method, $state.lockdown.incidentId) -ForegroundColor Red
     if ($state.PSObject.Properties['hotlist']) { foreach ($h in @($state.hotlist)) { Write-Host "    hotlisted: $($h.image) (relaunches: $($h.relaunches))" } }

@@ -75,26 +75,26 @@ function Save-DirtySignatures($Pump) {
 }
 
 function Sync-LockdownState($Pump, [switch]$Startup) {
-    <# Lockdown + hotlist from state.json. A restore (Restore UI or emergency-restore) ends the lockdown: forget the hotlist. #>
+    <#
+        Lockdown + hotlist from state.json. A restore (Restore UI, emergency-restore, uninstall) ends the
+        lockdown: forget the hotlist and stand the guard down. An active record at start arms the guard,
+        which re-applies whatever was undone while the watcher was not running (D51: no "human override"
+        exception; only our own restore paths end a lockdown).
+    #>
     $state = Read-STJson $paths.State
     $active = Test-STLockdownActive $state
     if ($active -and $Startup) {
         $Pump.Responder.LockdownActive = $true
         $hot = if ($state.PSObject.Properties['hotlist']) { @($state.hotlist) } else { @() }
         foreach ($h in $hot) { if ($h -and $h.image) { $Pump.Hot.Add((ConvertTo-STHotEntry $h)) } }
-        Write-Out WARN "network lockdown is active (since $($state.lockdown.startedUtc)); $($Pump.Hot.Count) hotlisted image(s) loaded"
-        try {
-            $rules = @($state.lockdown.rules)
-            if ($rules.Count -and [string]$state.lockdown.method -like 'firewall*') {
-                $q = [SpyCut.Core.FirewallLockdown]::Query([string[]]$rules)
-                $off = @($rules | Where-Object { -not $q[$_] })
-                if ($off.Count) { Write-Out WARN "lockdown record is active but these rules are not enabled (lifted by hand?): $($off -join ', '). Not re-enabled: a human override wins." }
-            }
-        } catch { Write-STLog WARN "could not check lockdown rules: $_" }
-    } elseif (-not $active -and $Pump.Responder.LockdownActive) {
+        $g = Get-STGuardArming $state.lockdown
+        $Pump.Responder.Guard.Arm([bool]$g.Wfp, [string[]]@($g.Rules), [string[]]@($g.AdapterGuids))
+        Write-Out WARN "network lockdown is active (since $($state.lockdown.startedUtc)); $($Pump.Hot.Count) hotlisted image(s) loaded; guarding $(@(@(if ($g.Wfp) { 'WFP filters' }) + @(if (@($g.Rules).Count) { "$(@($g.Rules).Count) firewall rule(s)" }) + @(if (@($g.AdapterGuids).Count) { "$(@($g.AdapterGuids).Count) disabled adapter(s)" })) -join ', ')"
+    } elseif (-not $active -and ($Pump.Responder.LockdownActive -or $Pump.Responder.Guard.Armed)) {
         $Pump.Responder.LockdownActive = $false
+        $Pump.Responder.Guard.Disarm()
         $n = $Pump.Hot.Count; $Pump.Hot.Clear(); $Pump.ClearKeys()
-        Write-Out INFO "lockdown ended (restored); relaunch hotlist cleared ($n entr$(if ($n -eq 1) { 'y' } else { 'ies' }))"
+        Write-Out INFO "lockdown ended (restored); relaunch hotlist cleared ($n entr$(if ($n -eq 1) { 'y' } else { 'ies' })); lockdown guard stood down"
     }
 }
 
@@ -103,7 +103,14 @@ $filter = New-Filter
 $ledger = Join-Path $paths.Data 'suspended.txt'
 $sysRoot = (Get-STMachineFolders).SystemRoot
 $pump = New-Object SpyCut.Core.Pump($filter, $ledger, $sysRoot)
+$guard = New-Object SpyCut.Core.LockdownGuard($pump)
+$guard.StatePath = $paths.State
+$guard.MessageBoxes = $true             # D25: only this process shows message boxes
+$pump.Responder.Guard = $guard
 $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
+$guard.Start()
+foreach ($w in @($guard.SubscriptionError, $guard.FirewallLogError, $guard.InterfaceError) | Where-Object { $_ }) { Write-Out WARN "lockdown guard: $w (it still checks every second)" }
+if ($options.lockdownTestNetOnly) { Write-Out WARN 'config response.lockdownTestNetOnly is set: a lockdown blocks only TEST-NET addresses (end-to-end tests). Reinstall to protect this PC.' }
 $resumed = $pump.ResumeFromLedger()
 if ($resumed -gt 0) { Write-Out WARN "resumed $resumed process(es) left suspended by a previous watcher run" }
 $seeded = $pump.Map.Seed()
@@ -163,6 +170,8 @@ try {
                 switch ($item.Type) {
                     'verified' { Write-Out INFO "verified + resumed: $($item.Decision.Image) (PID $($item.Event.ProcessId)) -> $($item.Decision.MatchedPrincipal)" }
                     'error'    { Write-Out WARN "pump: $($item.Message)" }
+                    'lockdown-undo' { [void](Add-STLockdownAttempt -Attempt $item.Guard -Pump $pump); if ($Console) { Write-Host "    lockdown undo #$($item.Guard.Number): $($item.Message)" } }
+                    'lockdown-ended' { Write-Out INFO "lockdown guard stood down: the lockdown was ended by $($item.Guard.Disarmed) ($($item.Message))" }
                     default {
                         if ($item.Response) {
                             $r = $item.Response
@@ -228,7 +237,7 @@ try {
             $nextBeat = $now.AddSeconds(60)
             try {
                 Save-DirtySignatures $pump
-                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher) -Path $hbPath
+                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher -Guard $guard) -Path $hbPath
             } catch { Write-STLog ERROR "heartbeat failed: $_" }
         }
 
@@ -237,6 +246,7 @@ try {
 } finally {
     try { $warmer.Dispose() } catch { }
     try { $flusher.Dispose() } catch { }
+    try { $guard.Dispose() } catch { }
     try { $pump.Dispose() } catch { }
     try { Sync-STIncidentReports } catch { }
     try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started -Flusher $flusher) -Path $hbPath } catch { }

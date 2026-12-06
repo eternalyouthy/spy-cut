@@ -12,6 +12,7 @@
         and adds audit SACLs to the discovered files
       * offers to enlarge the Security log (only with your consent; restored on uninstall)
       * pre-creates the network lockdown firewall rules (DISABLED until a detection in Armed mode)
+      * creates the WFP provider + sublayer for the lockdown filters (no filters until a lockdown)
       * registers the event source "SpyCut" in the Application log
       * puts a "SpyCut" Restore shortcut on every user's Desktop (it opens the elevated Restore
         window after a lockdown; -RandomRestoreShortcut gives it a random innocuous name instead)
@@ -241,6 +242,25 @@ try {
     Write-STLog WARN "firewall rules not created: $_"
 }
 
+Write-Step 'Preparing the lockdown filters (Windows Filtering Platform; nothing is blocked now)'
+# The end-to-end test switch is never carried over by an install.
+if ($resp.PSObject.Properties['lockdownTestNetOnly']) { $resp.PSObject.Properties.Remove('lockdownTestNetOnly') }
+try {
+    $b = Install-STWfpBase
+    if (-not $b.Ok) { throw $b.Error }
+    $resp | Add-Member -NotePropertyName wfp -NotePropertyValue $true -Force
+    Write-Host '  WFP provider and sublayer in place. During a lockdown SpyCut adds its own block filters there: turning'
+    Write-Host '  Windows Firewall off or resetting it does not lift them, and SpyCut blocks again any other undo.'
+    if ($lockActive) {
+        $w = [SpyCut.Core.Wfp]::Apply((New-STWfpOptions (Get-STResponseOptions $cfg)))
+        Write-Host "  A lockdown is active: WFP block filters $(if ($w.Ok) { 'in place' } else { "could NOT be added ($($w.Error))" })."
+    }
+} catch {
+    $resp | Add-Member -NotePropertyName wfp -NotePropertyValue $false -Force
+    Write-Warn "could not prepare the WFP lockdown filters ($($_.Exception.Message)). A lockdown uses only the firewall rules, which turning the firewall off would lift."
+    Write-STLog WARN "WFP base not created: $_"
+}
+
 Write-Step 'Event log source'
 $sourceCreated = $false
 try {
@@ -362,4 +382,4 @@ if (@($shortcuts | Where-Object { $_.ok }).Count) {
 }
 Write-Host 'EMERGENCY (false positive, no Restore shortcut): double-click emergency-restore.cmd in this folder,' -ForegroundColor Yellow
 Write-Host "or from an elevated prompt: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $paths.App 'emergency-restore.ps1')`"" -ForegroundColor Yellow
-Write-Host '(no files at all: netsh advfirewall firewall set rule group="SpyCut" new enable=no)' -ForegroundColor Yellow
+Write-Host '(Turning the firewall off or resetting it does not lift a lockdown: SpyCut blocks again at once. Only these ways do.)' -ForegroundColor Yellow

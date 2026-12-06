@@ -5,6 +5,7 @@
 #>
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Lockdown.psm1') -DisableNameChecking
 
 function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
 
@@ -133,7 +134,38 @@ function Get-STResponseOptions {
         restoreShortcut = [string](Get-Prop $r 'restoreShortcut' '')
         # ms between forced flushes of the Security log's ETW session (0 = off; see SecurityLogFlusher)
         securityLogFlushMs = [math]::Max(0, [math]::Min(1000, [int](Get-Prop $r 'securityLogFlushMs' 100)))
+        # our own WFP filters as the primary lockdown layer (D51); install sets false only if WFP is unusable
+        wfp = [bool](Get-Prop $r 'wfp' $true)
+        # end-to-end tests only: block TEST-NET-1 / 2001:db8::/32 instead of everything (never written by install)
+        lockdownTestNetOnly = [bool](Get-Prop $r 'lockdownTestNetOnly' $false)
     }
+}
+
+function Set-STSessionCopyRoots {
+    <#
+        The real Telegram Desktop data folders (the folders holding tdata) from discovery: a new process
+        whose data folder holds a byte-identical key_datas elsewhere was started on a copy of the session (D52).
+    #>
+    param([Parameter(Mandatory)]$Watch, [Parameter(Mandatory)]$Config)
+    $Watch.Clear()
+    $disc = Get-Prop $Config 'discovery'
+    foreach ($a in @(Get-Prop $disc 'apps' @())) {
+        if (-not $a -or [string](Get-Prop $a 'status' '') -ne 'ready' -or [string](Get-Prop $a 'id' '') -notlike 'telegram*') { continue }
+        $acct = Get-Prop $a 'account'
+        $name = if ($acct) { "$($a.name) ($acct)" } else { [string]$a.name }
+        foreach ($r in @(Get-Prop $a 'roots' @())) { if ($r) { $Watch.AddRoot($name, [string]$r) } }
+    }
+    return $Watch.Count
+}
+
+function Set-STGuardOptions {
+    <# Applies the response options to the lockdown guard (start-up and config reload). #>
+    param([Parameter(Mandatory)]$Guard, [Parameter(Mandatory)]$Options)
+    $Guard.UseWfp = [bool]$Options.wfp
+    $Guard.Wfp = New-STWfpOptions $Options
+    $Guard.RuleSpecs = ConvertTo-STRuleSpecArray (Get-STRuleSpecsFor $Options)
+    $Guard.RestoreHint = if ($Options.restoreShortcut) { "double-click the '$($Options.restoreShortcut)' shortcut on your Desktop" }
+                         else { 'run emergency-restore.cmd from the SpyCut folder' }
 }
 
 function Set-STPumpOptions {
@@ -147,9 +179,15 @@ function Set-STPumpOptions {
     $rs.MaxAncestorKill = [math]::Max(0, [math]::Min(3, $o.maxAncestorKill))
     $fw = New-Object SpyCut.Core.FirewallLockdown
     $fw.RuleNames = [string[]]@($o.firewallRules)
-    $rs.Lockdown = $fw
-    # Always attempt: without pre-created rules Apply() fails explicitly and the pipeline falls back to
-    # disabling the network adapters (an empty rule list used to skip the lockdown altogether).
+    $layered = New-Object SpyCut.Core.LayeredLockdown
+    $layered.UseWfp = [bool]$o.wfp
+    $layered.Wfp = New-STWfpOptions $o
+    $layered.Firewall = $fw
+    $rs.Lockdown = $layered
+    if ($rs.Guard) { Set-STGuardOptions -Guard $rs.Guard -Options $o }
+    Set-STSessionCopyRoots -Watch $Pump.Sessions -Config $Config
+    # Always attempt: if neither WFP nor the pre-created rules hold, Apply() fails explicitly and the
+    # pipeline falls back to disabling the network adapters.
     $rs.LockdownEnabled = $true
     $m = Get-STMachineFolders
     $rs.ProtectedRoots = [string[]]@(@($m.SystemRoot, $m.ProgramFiles, $m.ProgramFilesX86) | Where-Object { $_ } | Select-Object -Unique)
@@ -160,7 +198,7 @@ function Set-STPumpOptions {
 function Get-STHeartbeatPath { Join-Path (Get-STPaths).Data 'heartbeat.json' }
 
 function New-STHeartbeat {
-    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher)
+    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher, $Guard)
     $p = [Diagnostics.Process]::GetCurrentProcess()
     [pscustomobject][ordered]@{
         pid = $PID; mode = $Mode
@@ -177,10 +215,16 @@ function New-STHeartbeat {
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
         backlogReplayed = $Pump.BacklogReplayed; backlogError = $Pump.BacklogError
+        selfReads = $Pump.SelfReads
+        sessionCopy = [pscustomobject][ordered]@{ roots = $Pump.Sessions.Count; checks = $Pump.Sessions.Checks; candidates = $Pump.Sessions.Candidates; hits = $Pump.Sessions.Hits; lastError = $Pump.Sessions.LastError }
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
                                                                           failures = $Flusher.Failures; stopped = $Flusher.StoppedReason; eventsLost = $Flusher.EventsLost; realTimeBuffersLost = $Flusher.RealTimeBuffersLost } } else { $null })
+        lockdownGuard = $(if ($Guard) { [pscustomobject][ordered]@{ running = $Guard.Running; armed = $Guard.Armed; checks = $Guard.Checks; signals = $Guard.Signals
+                                                                     wfp = $Guard.UseWfp; testNetOnly = $Guard.Wfp.TestNetOnly
+                                                                     undoAttempts = $Guard.Attempts; lastError = $Guard.LastError; subscriptionError = $Guard.SubscriptionError
+                                                                     firewallLogError = $Guard.FirewallLogError; interfaceError = $Guard.InterfaceError } } else { $null })
     }
 }
 
 Export-ModuleMember -Function New-STFilter, Get-STXPathExclusions, New-STWatcherXPath, New-STWatcherQuery, Get-STHeartbeatPath, New-STHeartbeat,
-    Get-STResponseOptions, Set-STPumpOptions
+    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots

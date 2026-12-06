@@ -32,8 +32,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e\Invoke-E2E.ps1 -
 It refuses to run if SpyCut is installed. What it does:
 
 * installs in Armed mode;
-* swaps the lockdown rules for same-named rules that block only TEST-NET-1, so the machine
-  stays online;
+* swaps the lockdown rules for same-named rules that block only TEST-NET-1 and sets
+  `response.lockdownTestNetOnly`, so the WFP block filters cover only TEST-NET as well and the
+  machine stays online (it runs no trial until the watcher confirms that scope);
 * lets a freshly built unsigned test program read Chrome's `Login Data` (a dummy profile is
   created if there is none) and checks kill, lockdown, report and quarantine;
 * restores the network through the Restore window's code, then tests the false-positive
@@ -44,7 +45,15 @@ It refuses to run if SpyCut is installed. What it does:
   next run cannot start the quarantined file;
 * a file held open by another process: Deny Execute in place plus a move at the next
   restart, both undone by the false-positive restore;
-* uninstalls and checks that nothing is left.
+* Telegram started on a copy of a dummy session (random key bytes, copy made before install):
+  stopped, reported as a session copy;
+* undoing a lockdown: deletes one WFP filter, disables the rules with `netsh`, runs
+  `netsh advfirewall set allprofiles state off` and `netsh advfirewall reset`, tries to stop
+  the firewall service, then 30 rule disables in 3 s. Each must be blocked again (time printed),
+  the WFP filters must stay throughout, the report must count the attempts with at most one
+  message box per 30 s, and the restore afterwards must lift everything without the guard
+  putting it back;
+* uninstalls and checks that nothing is left (also no WFP provider, sublayer or filter).
 
 It prints median and p95 for **read → kill** and **read → block**, the median of each stage
 (event log delivery, queue, freeze, kill, block), and writes JSON to
@@ -78,6 +87,45 @@ That is what test 4 measures.
 6. `install.ps1 -NewRestoreShortcut`: the `SpyCut` shortcuts disappear, randomly named ones
    appear; `install.ps1` without it brings `SpyCut` back.
    `uninstall.ps1`: all shortcuts are gone.
+
+## 3b. A lockdown that cannot be undone by accident (manual, clean VM)
+
+CI runs these steps with a TEST-NET-only scope. On a VM, check that real traffic stays blocked.
+Trigger a lockdown as in §3 step 2, then, from an elevated prompt, one at a time, each time
+checking with `curl.exe -m 5 https://example.com` (must fail) and `ping 127.0.0.1` (must work):
+
+1. `netsh advfirewall set allprofiles state off`. Expected: a message box *"Something just tried
+   to turn the network back on ..."*; the profiles are on again within a second.
+2. `netsh advfirewall reset`. Expected: the network stays blocked; the SpyCut rules are back.
+3. `netsh advfirewall firewall set rule group="SpyCut" new enable=no` 20 times in a loop.
+   Expected: blocked throughout, **one** message box (the next one, after 30 s, says how many
+   attempts happened meanwhile), all attempts listed in the report under "5a.".
+4. `netsh wfp show filters` writes `filters.xml`: it contains the `SpyCut block ...` filters.
+5. `sc.exe stop bfe` / `sc.exe stop mpssvc`. Record whether Windows allows it, and if it does,
+   whether traffic stays blocked and the services come back.
+6. Reboot during the lockdown. Expected: blocked from the first second after logon (start the
+   `curl` loop from a Startup-folder script to catch an early window); the guard's heartbeat
+   in `status.ps1` shows *guarding a lockdown*.
+7. Stop the watcher task, run step 1 again, wait for the watchdog (≤ 5 min). Expected: the
+   profiles are on again and a tamper report explains it.
+8. **Restore network** in the Restore window, then `emergency-restore` after a new lockdown,
+   then `uninstall.ps1` after a third. Each must bring the network back at the first try, with
+   no message box and nothing re-blocked.
+
+## 3c. Telegram started on a copy of the session (manual, Test mode)
+
+With Telegram Desktop logged in and SpyCut in **Test** mode, as your normal user:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-telegram-copy.ps1
+powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-telegram-copy.ps1 -Workdir
+```
+
+It copies only `key_datas` into a temp folder, starts a harmless program named Telegram.exe
+on the copy (next to it, or with `-workdir`), and deletes the folder. Expected per run: a report
+"powershell.exe read Telegram Desktop ..." (the copy step) and one "... was started on a COPY of
+your Telegram session ..." naming the temp folder. Starting your real Telegram, also with
+`-workdir` pointing at its real folder, must raise nothing. CI runs the same with a dummy session.
 
 ## 4. Exfiltration race
 

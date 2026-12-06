@@ -7,8 +7,8 @@
       * install folder ACL, core DLL hash
       * audit policy: File System, Process Creation, command-line logging (re-enabled + alert)
       * SACLs on every armed target (re-armed; losses counted per path, alert on mass removal)
-      * the pre-created lockdown firewall rules (recreated + alert if deleted; never re-enabled:
-        a lockdown lifted by hand is a human decision)
+      * the pre-created lockdown firewall rules and the WFP base (recreated + alert if deleted); during a
+        lockdown, whatever was undone is re-applied + alert (D51: only our restore paths end a lockdown)
       * scheduled tasks (re-registered + alert if deleted)
       * watcher liveness (heartbeat older than 3 min -> restart) and planned restart every 24 h
 #>
@@ -95,24 +95,65 @@ try {
     }
 } catch { Note "audit policy check failed: $_" }
 
-# 3b. lockdown firewall rules
+# 3b. lockdown layers: the pre-created firewall rules and our WFP provider/sublayer exist; while a lockdown is
+#     active, everything it applied is in place again (D51: no "lifted by hand, left as it is" any more; only our
+#     own restore paths end a lockdown, and they mark it ended in state.json first). The watcher's guard does this
+#     within milliseconds; this is the backstop for a watcher that was stopped.
 try {
     $opt = Get-STResponseOptions $cfg
+    if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore }
+    $state0 = Read-STJson $paths.State
+    $active = Test-STLockdownActive $state0
     if (@($opt.firewallRules).Count) {
-        if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore }
-        $q =[SpyCut.Core.FirewallLockdown]::Query([string[]]@($opt.firewallRules))
+        $q = [SpyCut.Core.FirewallLockdown]::Query([string[]]@($opt.firewallRules))
         $missing = @($opt.firewallRules | Where-Object { -not $q.ContainsKey($_) })
-        $state0 = Read-STJson $paths.State
-        $active = Test-STLockdownActive $state0
         if ($missing.Count) {
-            [void](Install-STFirewallRules -Specs (Get-STFirewallRuleSpecs -KeepRdpFromLan:([bool]$opt.keepRdpFromLan)) -Enabled:$active)
+            [void](Install-STFirewallRules -Specs (Get-STRuleSpecsFor $opt) -Enabled:$active)
             Write-STSystemAlert "SpyCut lockdown firewall rule(s) were deleted: $($missing -join ', '). They have been recreated$(if ($active) { ' (enabled: a lockdown is active)' } else { ' (disabled)' })." @() | Out-Null
-        } elseif ($active -and [string]$state0.lockdown.method -like 'firewall*') {
-            $off = @($opt.firewallRules | Where-Object { $q.ContainsKey($_) -and -not $q[$_] })
-            if ($off.Count) { Write-STLog WARN "watchdog: lockdown recorded as active but $($off.Count) rule(s) are disabled (lifted by hand); left as they are" }
         }
     }
-} catch { Note "firewall rule check failed: $_" }
+    if ($opt.wfp -and -not $active) {
+        $wq = [SpyCut.Core.Wfp]::Query((New-STWfpOptions $opt))
+        if ($wq.Ok -and (-not $wq.ProviderPresent -or -not $wq.SubLayerPresent)) {
+            $b = Install-STWfpBase
+            Write-STSystemAlert "SpyCut's network-lockdown filter base (WFP provider / sublayer) was deleted. $(if ($b.Ok) { 'It has been recreated.' } else { "It could not be recreated: $($b.Error)" })" @('Nothing was blocked: the filters themselves exist only during a lockdown.') | Out-Null
+        }
+    }
+    if ($active) {
+        $g = Get-STGuardArming $state0.lockdown
+        $changed = New-Object Collections.Generic.List[string]; $fixed = New-Object Collections.Generic.List[string]
+        if ($g.Wfp -and $opt.wfp) {
+            $wo = New-STWfpOptions $opt
+            $wq = [SpyCut.Core.Wfp]::Query($wo)
+            if (-not $wq.Ok -or $wq.Missing.Count -or -not $wq.SubLayerPresent -or -not $wq.ProviderPresent) {
+                $changed.Add($(if ($wq.Ok) { "WFP filter(s) missing: $($wq.Missing -join ', ')" } else { "WFP unreadable: $($wq.Error)" }))
+                if ([SpyCut.Core.Svc]::State('BFE') -ne 4) { $e = [SpyCut.Core.Svc]::Start('BFE', 10000); $fixed.Add($(if ($e) { "BFE: $e" } else { 'BFE service started again' })) }
+                $w = [SpyCut.Core.Wfp]::Apply($wo)
+                $fixed.Add($(if ($w.Ok) { "WFP filters re-applied ($($w.Added) added)" } else { "WFP FAILED: $($w.Error)" }))
+            }
+        }
+        if (@($g.Rules).Count) {
+            $fi = [SpyCut.Core.FirewallRules]::Inspect([string[]]@($g.Rules), $true)
+            if ($fi.Error -or $fi.Missing.Count -or $fi.Disabled.Count -or $fi.ProfilesOff.Count) {
+                $changed.Add("firewall: missing $($fi.Missing.Count), disabled $($fi.Disabled.Count), profiles off $($fi.ProfilesOff.Count)$(if ($fi.Error) { " ($($fi.Error))" })")
+                if ($fi.Missing.Count) { [void](Install-STFirewallRules -Specs (Get-STRuleSpecsFor $opt) -Enabled) }
+                $fw = New-Object SpyCut.Core.FirewallLockdown
+                $fw.RuleNames = [string[]]@($g.Rules)
+                $lr = $fw.Apply()
+                $fixed.Add($(if ($lr.Ok) { 'firewall rules enabled, profiles on' } else { "firewall FAILED: $($lr.Error)" }))
+            }
+        }
+        foreach ($guid in @($g.AdapterGuids)) {
+            $a = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { [string]$_.InterfaceGuid -eq $guid -and [string]$_.AdminStatus -ne 'Down' }) | Select-Object -First 1
+            if (-not $a) { continue }
+            $changed.Add("adapter enabled again: $($a.Name)")
+            try { Disable-NetAdapter -InputObject $a -Confirm:$false -ErrorAction Stop; $fixed.Add("adapter disabled again: $($a.Name)") } catch { $fixed.Add("adapter $($a.Name) FAILED: $($_.Exception.Message)") }
+        }
+        if ($changed.Count) {
+            Write-STSystemAlert 'Something lifted (part of) the SpyCut network lockdown while the watcher was not guarding it. It has been blocked again.' (@($changed) + @($fixed) + @('To get the network back, use the Restore shortcut (or uninstall SpyCut); the network is not returned any other way.')) | Out-Null
+        }
+    }
+} catch { Note "lockdown check failed: $_" }
 
 # 4. SACLs (under the data lock: rediscover may be updating state at the same time)
 try {

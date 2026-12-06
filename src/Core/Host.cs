@@ -544,11 +544,16 @@ namespace SpyCut.Core
     public sealed class LockdownResult
     {
         public bool Ok;
-        public string Method;              // firewall
+        public string Method;              // wfp+firewall | wfp | firewall
         public List<string> RulesEnabled = new List<string>();
         public List<int> ProfilesTurnedOn = new List<int>();
-        public string Error;
+        public string Error;               // set when the lockdown failed (no layer holds)
+        public string Warning;             // set when one layer failed but another holds
         public double Ms;
+        public bool WfpAttempted, WfpOk, FirewallOk;
+        public int WfpFilters;
+        public double WfpMs;
+        public string WfpError, FirewallError;
     }
 
     public interface ILockdown { LockdownResult Apply(); }

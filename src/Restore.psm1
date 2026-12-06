@@ -2,9 +2,10 @@
 <#
     SpyCut - logic behind the Restore UI (milestone 4) and the Restore shortcut.
 
-    * Restore network: revert exactly what the lockdown changed (rules, adapters, firewall
-      profiles), mark the lockdown ended in state.json (contract D19, endedBy = restore-ui) and
-      clear the relaunch hotlist. The running watcher notices within ~10 s.
+    * Restore network: mark the lockdown ended in state.json FIRST (contract D19, endedBy =
+      restore-ui; the watcher's lockdown guard re-applies any undo it sees until that record says
+      otherwise, D51), then revert exactly what the lockdown changed (our WFP filters, rules,
+      adapters, firewall profiles) and clear the relaunch hotlist.
     * False positive: whitelist the image (path + signer; unsigned images only in the exact
       version the user confirmed, see the "pin") and, if it was quarantined, put it back with its
       original ACL and Mark-of-the-Web.
@@ -513,17 +514,36 @@ function Add-STReportDecision {
 # ------------------------------------------------------------------ network restore
 function Invoke-STNetworkRestore {
     <#
-        Reverts the lockdown: disables every enabled SpyCut block rule (the recorded ones and any other
-        of the group), re-enables the adapters the lockdown disabled, turns firewall profiles off that
-        the lockdown turned on, then marks the lockdown ended in state.json and clears the hotlist.
-        Returns { Done[]; Problems[] }.
+        Reverts the lockdown. First marks it ended in state.json and clears the hotlist (so the
+        watcher's lockdown guard stands down instead of re-applying what this undoes), then removes
+        our WFP filters, disables every enabled SpyCut block rule (the recorded ones and any other of
+        the group), re-enables the adapters the lockdown disabled and turns firewall profiles off that
+        the lockdown turned on. Returns { Done[]; Problems[] }.
     #>
-    param([string]$IncidentId)
+    param([string]$IncidentId, [string]$By = 'restore-ui')
     $paths = Get-STPaths
     $done = New-Object Collections.Generic.List[string]; $problems = New-Object Collections.Generic.List[string]
     $state = $null
-    try { $state = Read-STJson $paths.State } catch { $problems.Add("state.json unreadable ($($_.Exception.Message)); restoring the rules only") }
+    $ended = $false
+    try {
+        $state = Invoke-STLocked {
+            $s = Read-STJson $paths.State
+            if ($s) { [void](Set-STStateRestored -State $s -By $By); Save-STJson -InputObject $s -Path $paths.State -Depth 12 }
+            $s
+        }
+        $ended = $true
+        $done.Add('lockdown marked as ended; relaunch watch list cleared')
+    } catch {
+        $problems.Add("state.json could not be updated ($($_.Exception.Message)): the watcher may block the network again; use emergency-restore if it does")
+        try { $state = Read-STJson $paths.State } catch { }
+    }
     $l = Get-Prop $state 'lockdown'
+
+    try {
+        $w = Remove-STWfpLockdown
+        if ($w.Ok) { $done.Add($(if ($w.Removed) { "WFP block filters removed: $($w.Removed)" } else { 'no SpyCut WFP filter was present' })) }
+        else { $problems.Add("WFP filters: $($w.Error)") }
+    } catch { $problems.Add("WFP filters: $($_.Exception.Message)") }
 
     try {
         $names = @(@(Get-STFirewallRules | Where-Object { $_.Enabled -and $_.Action -eq 0 } | ForEach-Object { $_.Name }) + @(Get-Prop $l 'rules' @()) | Where-Object { $_ } | Select-Object -Unique)
@@ -549,12 +569,12 @@ function Invoke-STNetworkRestore {
     try {
         Invoke-STLocked {
             $s = Read-STJson $paths.State
-            if ($s -and (Set-STStateRestored -State $s -By 'restore-ui')) {
+            if ($s) {
+                if (-not $ended) { [void](Set-STStateRestored -State $s -By $By) }
                 Add-STRestoreDecision -State $s -Decision (New-STRestoreDecision -Action 'restore network' -IncidentId $IncidentId -Details @($done))
                 Save-STJson -InputObject $s -Path $paths.State -Depth 12
             }
         }
-        $done.Add('lockdown marked as ended; relaunch watch list cleared')
     } catch { $problems.Add("state.json: $($_.Exception.Message)") }
     return [pscustomobject]@{ Done = @($done); Problems = @($problems) }
 }

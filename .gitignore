@@ -35,3 +35,6 @@ CLAUDE.md
 # locally built sandbox installer
 dist/
 test.rar
+
+# private idea notes (not part of the repo)
+/!*

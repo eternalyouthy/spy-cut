@@ -294,6 +294,7 @@ Describe 'Pump (synthetic events)' {
     $ledger = "$TestDrive\suspended.txt"
     $pump = New-Object SpyCut.Core.Pump($f, $ledger, [Environment]::GetFolderPath('Windows'))
     $pump.Responder.KillAncestors = $false      # Test mode responder (default): snapshot only; no parent signature checks here
+    $pump.SelfPid = -1                          # these tests use this very process as the offender
     $pump.StartVerifier()
     $pump.StartResponder()
 

@@ -177,6 +177,7 @@ namespace SpyCut.Core
         public bool LockdownEnabled = true;
         public bool LockdownActive;                   // set after a successful lockdown, or from state.json at start
         public ILockdown Lockdown = new FirewallLockdown();
+        public LockdownGuard Guard;                   // armed after every successful lockdown (D51)
         public readonly ProcMap Map;
         public readonly Hotlist Hot;
         public long Responses, Kills, LockdownsApplied;
@@ -239,21 +240,34 @@ namespace SpyCut.Core
         /// </summary>
         public ResponseResult Respond(string trigger, int pid, string expectedImage, DateTime eventUtc, bool alreadySuspended)
         {
+            return Respond(trigger, pid, expectedImage, eventUtc, alreadySuspended, false);
+        }
+
+        /// <summary>
+        /// hotlistByCommandLine: the offender's image is hotlisted for its exact command line only, as for an
+        /// interpreter (a Telegram.exe started on a copied session may be the user's own program, D52).
+        /// </summary>
+        public ResponseResult Respond(string trigger, int pid, string expectedImage, DateTime eventUtc, bool alreadySuspended, bool hotlistByCommandLine)
+        {
             lock (_lock)
             {
                 var r = new ResponseResult { Trigger = trigger, Armed = Armed, EventUtc = eventUtc, StartUtc = DateTime.UtcNow };
                 Responses++;
                 var held = new List<Held>();
+                _hotlistByCmd = hotlistByCommandLine;
                 try { Run(r, pid, expectedImage, eventUtc, alreadySuspended, held); }
                 catch (Exception ex) { r.Act("error", null, false, ex.GetType().Name + ": " + ex.Message); }
                 finally
                 {
+                    _hotlistByCmd = false;
                     foreach (var h in held) h.Dispose();
                     r.EndUtc = DateTime.UtcNow;
                 }
                 return r;
             }
         }
+
+        bool _hotlistByCmd;
 
         void Run(ResponseResult r, int pid, string expectedImage, DateTime eventUtc, bool alreadySuspended, List<Held> held)
         {
@@ -410,10 +424,22 @@ namespace SpyCut.Core
             r.Lockdown = lr;
             r.LockdownOk = lr.Ok;
             r.EventToLockdownMs = (DateTime.UtcNow - r.EventUtc).TotalMilliseconds;
-            if (lr.Ok) { LockdownActive = true; LockdownsApplied++; }
-            r.Act("lock down network", lr.Method, lr.Ok,
-                lr.Ok ? "block rules enabled: " + string.Join(", ", lr.RulesEnabled.ToArray()) + (lr.ProfilesTurnedOn.Count > 0 ? "; firewall profiles turned on: " + string.Join(",", lr.ProfilesTurnedOn.ConvertAll(x => x.ToString()).ToArray()) : "")
-                      : lr.Error);
+            if (lr.Ok)
+            {
+                LockdownActive = true; LockdownsApplied++;
+                if (Guard != null) { try { Guard.ArmFrom(lr); } catch { } }
+            }
+            r.Act("lock down network", lr.Method, lr.Ok, lr.Ok ? Describe(lr) : lr.Error);
+        }
+
+        static string Describe(LockdownResult lr)
+        {
+            var parts = new List<string>();
+            if (lr.WfpOk) parts.Add("WFP block filters in place (" + lr.WfpFilters + ")");
+            if (lr.RulesEnabled.Count > 0) parts.Add("firewall block rules enabled: " + string.Join(", ", lr.RulesEnabled.ToArray()));
+            if (lr.ProfilesTurnedOn.Count > 0) parts.Add("firewall profiles turned on: " + string.Join(",", lr.ProfilesTurnedOn.ConvertAll(x => x.ToString()).ToArray()));
+            if (lr.Warning != null) parts.Add("but " + lr.Warning);
+            return string.Join("; ", parts.ToArray());
         }
 
         Member AddMember(ResponseResult r, Held h, string role, int depth)
@@ -497,7 +523,7 @@ namespace SpyCut.Core
         {
             try
             {
-                bool exact = Policy.IsInterpreter(image) || Policy.IsUnder(image, _systemRoot);
+                bool exact = Policy.IsInterpreter(image) || Policy.IsUnder(image, _systemRoot) || _hotlistByCmd;
                 string cmd = known != null ? known.CommandLine : null;
                 if (exact && string.IsNullOrEmpty(cmd)) return;
                 var fi = new FileInfo(image);
@@ -519,7 +545,7 @@ namespace SpyCut.Core
             try
             {
                 var fi = new FileInfo(h.Image);
-                bool exact = Policy.IsInterpreter(h.Image) || Policy.IsUnder(h.Image, _systemRoot);
+                bool exact = Policy.IsInterpreter(h.Image) || Policy.IsUnder(h.Image, _systemRoot) || (_hotlistByCmd && r.Offender != null && r.Offender.Pid == h.Pid);
                 var e = new HotEntry
                 {
                     Image = h.Image, Size = fi.Exists ? fi.Length : 0, MatchCommandLine = exact,

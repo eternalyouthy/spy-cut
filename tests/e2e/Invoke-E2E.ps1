@@ -105,6 +105,26 @@ if (-not (Test-Path -LiteralPath $target)) { throw "No Login Data at the Chrome 
 $before.saclTarget = Get-ExplicitAuditCount $target
 $before.saclRoot = Get-ExplicitAuditCount $ud -Dir
 
+# Dummy Telegram session + a byte-identical copy, both made BEFORE install (afterwards, copying the armed key would
+# itself be an alert). The copy sits deeper than the portable-app search looks. A real Telegram profile is never copied.
+$tgKey = Join-Path $env:APPDATA 'Telegram Desktop\tdata\key_datas'
+$tgCopy = $null; $tgTop = $null
+if (Test-Path -LiteralPath $tgKey) { Step 'A real Telegram profile exists: the session-copy scenario is skipped (it never copies a real session)' }
+else {
+    $d = $env:APPDATA
+    foreach ($part in 'Telegram Desktop', 'tdata') {
+        $d = Join-Path $d $part
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null; $createdDirs.Add($d) }
+    }
+    $kb = New-Object byte[] 324; (New-Object Random).NextBytes($kb)
+    [IO.File]::WriteAllBytes($tgKey, $kb); $createdFiles.Add($tgKey)
+    $tgTop = Join-Path ([IO.Path]::GetTempPath()) ('st-e2e-tg-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $tgCopy = Join-Path $tgTop 'nested\copy'
+    New-Item -ItemType Directory -Path (Join-Path $tgCopy 'tdata') -Force | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $tgCopy 'tdata\key_datas'), $kb)
+    Step 'Dummy Telegram session (random bytes) and a copy of it in a temp folder (deleted at the end)'
+}
+
 $results = @()
 $temps = New-Object Collections.Generic.List[string]
 $shortcutPaths = @()
@@ -132,21 +152,32 @@ try {
     $shortcutPaths = @(@($state.restoreShortcuts) | Where-Object { $_ } | ForEach-Object { [string]$_.path })
     Check (@($shortcutPaths | Where-Object { Test-STOurShortcut $_ }).Count -ge 1) 'restore shortcut on at least one Desktop'
 
-    Step 'Swapping the lockdown rules for same-named TEST-NET-only rules (keeps this machine online)'
+    Step 'TEST-NET scope for the lockdown: same-named TEST-NET-only rules, WFP filters scoped by config (keeps this machine online)'
     $names = [string[]]@($cfg.response.firewallRules)
     Check ($names.Count -ge 2) "$($names.Count) lockdown rule names in config"
-    $specs = @($names | ForEach-Object {
-        [pscustomobject]@{ Name = $_; Direction = $(if ($_ -match 'inbound') { 1 } else { 2 }); Protocol = 256; LocalPorts = $null; RemoteAddresses = '192.0.2.0/24'
-                           Description = 'SpyCut E2E test rule: blocks TEST-NET-1 only' } })
+    $specs = @(Get-STFirewallRuleSpecs -TestNetOnly)
+    Check ((($specs | ForEach-Object { $_.Name }) -join ',') -eq ($names -join ',')) 'TEST-NET rules have the real names'
     [void](Install-STFirewallRules -Specs $specs)
     $fw = New-Object -ComObject HNetCfg.FwPolicy2
     Check (-not (Test-RuleEnabled $fw $names)) 'test rules in place, disabled'
+    Check ([bool]$cfg.response.wfp) 'install prepared the WFP lockdown layer'
+    Invoke-STLocked {
+        $c = Read-STJson $paths.Config
+        $c.response | Add-Member -NotePropertyName lockdownTestNetOnly -NotePropertyValue $true -Force
+        Save-STJson -InputObject $c -Path $paths.Config -Depth 12
+    }
+    $wo = New-Object SpyCut.Core.WfpOptions; $wo.TestNetOnly = $true
 
-    Step 'Waiting for the watcher'
+    Step 'Waiting for the watcher (Armed, targets loaded, lockdown scoped to TEST-NET)'
     $hbPath = Join-Path $paths.Data 'heartbeat.json'
     $ok = $false
-    for ($i = 0; $i -lt 120 -and -not $ok; $i++) { Start-Sleep -Milliseconds 500; try { $hb = Read-STJson $hbPath; $ok = $hb -and $hb.mode -eq 'Armed' -and $hb.targets -gt 0 } catch { } }
-    Check $ok 'watcher heartbeat (Armed, targets loaded)'
+    for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
+        Start-Sleep -Milliseconds 500
+        try { $hb = Read-STJson $hbPath; $ok = $hb -and $hb.mode -eq 'Armed' -and $hb.targets -gt 0 -and $hb.lockdownGuard -and [bool]$hb.lockdownGuard.testNetOnly -and [bool]$hb.lockdownGuard.running } catch { }
+    }
+    Check $ok 'watcher heartbeat (Armed, targets loaded, guard running, TEST-NET scope)'
+    # Never run a trial with an unscoped lockdown: real WFP filters would cut this machine off.
+    if (-not $ok) { throw 'the watcher did not confirm the TEST-NET lockdown scope; no trial is run' }
     Start-Sleep -Seconds 3
 
     # ------------------------------------------------------------------ 4./5. trials
@@ -203,8 +234,10 @@ try {
         $r = Invoke-STNetworkRestore -IncidentId $null
         Check ($r.Problems.Count -eq 0) "network restore without problems $(if ($r.Problems.Count) { '(' + ($r.Problems -join '; ') + ')' })"
         Check (-not (Test-RuleEnabled $fw $names)) 'block rules disabled again'
+        Check ([SpyCut.Core.Wfp]::CountPresent() -eq 0) 'WFP block filters removed'
         Check (-not (Test-STLockdownActive (Read-STJson $paths.State))) 'state.json: lockdown ended'
         Start-Sleep -Seconds 12              # the watcher syncs the ended lockdown every 10 s
+        Check (-not (Test-RuleEnabled $fw $names) -and [SpyCut.Core.Wfp]::CountPresent() -eq 0) 'the guard did not fight the restore'
     }
 
     for ($n = 1; $n -le $Trials; $n++) {
@@ -216,6 +249,7 @@ try {
         Check $t.read "trial ${n}: the read happened"
         Check $t.killed "trial ${n}: process killed ($($t.killMs) ms after the read)"
         Check $t.blocked "trial ${n}: lockdown rules enabled ($($t.blockMs) ms after the read)"
+        Check (([SpyCut.Core.Wfp]::Query($wo)).Missing.Count -eq 0) "trial ${n}: WFP block filters in place (TEST-NET scope)"
         $q = Wait-Quarantine $exe
         $rep = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $exe, 'OrdinalIgnoreCase') })
         Check ($rep.Count -ge 1 -and $rep[0].armed) "trial ${n}: report written (Armed)"
@@ -265,6 +299,68 @@ try {
         $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
         try { $v = $k.GetValue('PendingFileRenameOperations', $null) } finally { $k.Close() }
         return [bool](@($v) | Where-Object { $_ -and $_.EndsWith($Path, [StringComparison]::OrdinalIgnoreCase) })
+    }
+
+    Step 'Undoing a lockdown: every undo is blocked again at once, and only our restore lifts it'
+    $dir = New-SimDir
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+    $t = Invoke-Trial -N 98 -Exe $exe
+    Check ($t.killed -and $t.blocked) 'undo: a lockdown is in place'
+    [void](Wait-Quarantine $exe)
+    $undoStart = [datetime]::UtcNow
+    $wfpBack = { ([SpyCut.Core.Wfp]::Query($wo)).Missing.Count -eq 0 }
+    $rulesBack = { $f = New-Object -ComObject HNetCfg.FwPolicy2; $all = $true; foreach ($n in $names) { try { if (-not $f.Rules.Item($n).Enabled) { $all = $false } } catch { $all = $false } }; $all }
+    $profilesBack = { $f = New-Object -ComObject HNetCfg.FwPolicy2; $f.FirewallEnabled(1) -and $f.FirewallEnabled(2) -and $f.FirewallEnabled(4) }
+    $undoTimes = [ordered]@{}
+    function Test-Undo([string]$What, [scriptblock]$Undo, [scriptblock]$IsBack) {
+        $ErrorActionPreference = 'Continue'
+        $o = & $Undo 2>&1
+        $ErrorActionPreference = 'Stop'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt 10000 -and -not (& $IsBack)) { Start-Sleep -Milliseconds 5 }
+        $back = [bool](& $IsBack); $ms = $sw.ElapsedMilliseconds
+        $undoTimes[$What] = $ms
+        Check $back "undo: $What -> blocked again ($ms ms after the command returned)$(if (-not $back) { " [$o]" })"
+        Check (& $wfpBack) "undo: $What -> WFP filters still in place"
+    }
+    Test-Undo 'WFP filter deleted' { [SpyCut.Core.Wfp]::DeleteFilter([SpyCut.Core.WfpIds]::BlockOutV4) } $wfpBack
+    Test-Undo 'our firewall rules disabled (netsh)' { & netsh.exe advfirewall firewall set rule "group=$(Get-STFirewallGroup)" new enable=no } $rulesBack
+    Test-Undo 'firewall turned off (netsh advfirewall set allprofiles state off)' { & netsh.exe advfirewall set allprofiles state off } $profilesBack
+    Test-Undo 'firewall reset (netsh advfirewall reset)' { & netsh.exe advfirewall reset } { (& $rulesBack) -and (& $profilesBack) }
+    $ErrorActionPreference = 'Continue'; $stopOut = & sc.exe stop mpssvc 2>&1; $stopCode = $LASTEXITCODE; $ErrorActionPreference = 'Stop'
+    if ($stopCode -eq 0) {
+        Check (Wait-For { [SpyCut.Core.Svc]::State('MpsSvc') -eq 4 } 15000) 'undo: firewall service stopped -> running again'
+        Check (Wait-For { & $rulesBack } 15000) 'undo: firewall service stopped -> rules enabled again'
+    } else { Check $true "undo: Windows refused to stop the firewall service (exit $stopCode); nothing to undo" }
+    Step 'Undo loop: 30 attempts in a few seconds -> still blocked, attempts counted, message box rate-limited'
+    for ($i = 0; $i -lt 30; $i++) { & netsh.exe advfirewall firewall set rule "group=$(Get-STFirewallGroup)" new enable=no | Out-Null; Start-Sleep -Milliseconds 100 }
+    Check (Wait-For { & $rulesBack } 10000) 'undo loop: rules enabled again'
+    Check (& $wfpBack) 'undo loop: WFP filters in place throughout'
+    Start-Sleep -Seconds 3              # the watcher writes the report once per second
+    $script:j = Get-ReportJson $exe
+    $undo = if ($script:j -and $script:j.PSObject.Properties['lockdownUndoCount']) { [int]$script:j.lockdownUndoCount } else { 0 }
+    $boxes = if ($script:j -and $script:j.PSObject.Properties['lockdownUndo']) { @($script:j.lockdownUndo | Where-Object { $_.messageBox }).Count } else { 0 }
+    $allowed = [math]::Floor(([datetime]::UtcNow - $undoStart).TotalSeconds / 30) + 1
+    Check ($undo -ge 5) "undo: the report counts the attempts ($undo)"
+    Check ($boxes -ge 1 -and $boxes -le $allowed) "undo: message boxes rate-limited ($boxes for $undo attempts, at most $allowed allowed)"
+    Check ([string]$script:j.verdict -match 'keeps trying to turn the network back on') 'undo: verdict says something keeps trying'
+    if ($ci) { Write-Host ('::notice::E2E lockdown undo -> blocked again (ms): ' + (($undoTimes.Keys | ForEach-Object { "$_ $($undoTimes[$_])" }) -join '; ') + "; attempts counted $undo, message boxes $boxes") }
+    Restore-Network
+
+    if ($tgCopy) {
+        Step 'Telegram started on a copy of the session (a program next to a copied tdata, portable mode)'
+        $tgApp = @($cfg.discovery.apps | Where-Object { $_.id -eq 'telegram' -and $_.status -eq 'ready' })
+        Check ($tgApp.Count -ge 1) 'session copy: the dummy Telegram session was discovered'
+        $dir = New-SimDir
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+        $tgExe = Join-Path $tgCopy 'Telegram.exe'
+        Copy-Item -LiteralPath $exe -Destination $tgExe
+        $tp = Start-Sim $tgExe 'sleep 30'
+        Check (Wait-For { $tp.HasExited } 15000) 'session copy: the program was stopped'
+        $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $tgExe; $script:j })
+        Check ($script:j -and $script:j.kind -eq 'session-copy') "session copy: reported as a start on a copied session ($(if ($script:j) { $script:j.kind } else { 'no report' }))"
+        Check ($script:j -and [string]$script:j.verdict -match 'COPY of your Telegram session') 'session copy: the verdict says so'
+        Restore-Network
     }
 
     Step 'Watcher restart with a remembered record (planned 24 h restart, reboot, reinstall): reads must still be seen'
@@ -416,6 +512,8 @@ try {
     $taskFolder = $true; try { [void]$svc.GetFolder('\SpyCut') } catch { $taskFolder = $false }
     Check (-not $taskFolder) 'scheduled task folder removed'
     Check (@(Get-STFirewallRules).Count -eq 0) 'no SpyCut firewall rules left'
+    try { $wq = [SpyCut.Core.Wfp]::Query((New-Object SpyCut.Core.WfpOptions)); Check ($wq.Ok -and -not $wq.ProviderPresent -and -not $wq.SubLayerPresent -and [SpyCut.Core.Wfp]::CountPresent() -eq 0) 'no SpyCut WFP provider, sublayer or filters left' }
+    catch { Check $false "WFP check after uninstall: $($_.Exception.Message)" }
     Check ((Get-ExplicitAuditCount $target) -eq $before.saclTarget) 'Login Data: audit SACL as before'
     Check ((Get-ExplicitAuditCount $ud -Dir) -eq $before.saclRoot) 'User Data folder: audit SACL as before'
     $a = Get-STAuditStatus
@@ -426,6 +524,7 @@ try {
 
     foreach ($tn in $simTasks) { try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction Stop } catch { } }
     foreach ($d in $temps) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+    if ($tgTop -and (Test-Path -LiteralPath $tgTop)) { Remove-Item -LiteralPath $tgTop -Recurse -Force -ErrorAction SilentlyContinue }
     foreach ($f in $createdFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) { Remove-Item -LiteralPath $createdDirs[$i] -Recurse -Force -ErrorAction SilentlyContinue }
 }

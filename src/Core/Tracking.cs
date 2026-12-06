@@ -60,6 +60,15 @@ namespace SpyCut.Core
             return p;
         }
 
+        /// <summary>Processes recorded as started in [fromUtc, toUtc], oldest first (context for a lockdown-undo attempt).</summary>
+        public List<ProcInfo> StartedBetween(DateTime fromUtc, DateTime toUtc)
+        {
+            var l = new List<ProcInfo>();
+            foreach (var kv in _map) { var p = kv.Value; if (p.CreatedUtc >= fromUtc && p.CreatedUtc <= toUtc) l.Add(p); }
+            l.Sort((a, b) => a.CreatedUtc.CompareTo(b.CreatedUtc));
+            return l;
+        }
+
         /// <summary>Children recorded for a parent, started after it (so a reused parent PID never matches).</summary>
         public List<ProcInfo> ChildrenOf(int pid, DateTime? parentCreatedUtc)
         {

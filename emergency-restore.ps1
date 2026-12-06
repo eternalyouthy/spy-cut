@@ -12,20 +12,24 @@
     In order, it:
       1. switches SpyCut to Test mode (report only), so the same false positive cannot
          lock the network again a second later. -KeepProtection skips this;
-      2. disables every SpyCut firewall block rule (group "SpyCut"). Disabling a
+      2. marks the lockdown as ended in state.json and clears the relaunch hotlist. This comes
+         BEFORE anything is lifted: while a lockdown is recorded as active, SpyCut blocks again
+         every undo it sees, whoever makes it;
+      3. deletes SpyCut's own WFP block filters (fixed keys, see the contract below);
+      4. disables every SpyCut firewall block rule (group "SpyCut"). Disabling a
          block rule never opens anything that Windows would otherwise block;
-      3. re-enables the network adapters a lockdown disabled (from the lockdown record in
+      5. re-enables the network adapters a lockdown disabled (from the lockdown record in
          state.json; without a record it lists disabled adapters and asks);
-      4. turns firewall profiles back off only if the lockdown record says the lockdown
+      6. turns firewall profiles back off only if the lockdown record says the lockdown
          turned them on (leaving them on never blocks the internet);
-      5. marks the lockdown as ended in state.json and clears the relaunch hotlist;
-      6. writes a line to the SpyCut log and a note to the reports folder.
+      7. writes a line to the SpyCut log and a note to the reports folder.
 
     It never deletes reports, quarantined files, SACLs or tasks. To re-arm afterwards:
         powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Armed
 
-    If even this file is gone, the same core step works from any elevated prompt:
-        netsh advfirewall firewall set rule group="SpyCut" new enable=no
+    Turning Windows Firewall off or resetting it does NOT lift a SpyCut lockdown: the block
+    filters live in the Windows Filtering Platform, not in the firewall rules. A copy of this
+    file is in %ProgramData%\SpyCut\app; uninstall.ps1 also lifts the lockdown.
 
 .PARAMETER KeepProtection
     Do not switch to Test mode. The next detection will lock the network again.
@@ -50,6 +54,12 @@ $script:Product = 'SpyCut'
 $script:FirewallGroup = 'SpyCut'           # Grouping of every lockdown firewall rule
 $script:MutexName = 'Global\SpyCut.Data'  # same lock as Invoke-STLocked in Common.psm1
 $script:ProfileNames = @{ 1 = 'Domain'; 2 = 'Private'; 4 = 'Public' }   # NET_FW_PROFILE2_*
+# Keys of every WFP filter SpyCut may add (SpyCut.Core.WfpIds.AllFilters, src/Core/Wfp.cs; D51).
+$script:WfpFilterKeys = @(
+    'b598a35e-96c1-40b1-bc51-1048f136bb28', '00850aa9-9b47-4eac-bf66-3ee29c52309a', '988d9cc3-dab4-4798-b244-33ede0e66baa',
+    '2a717d7e-b874-448d-b2c4-255f711dccf2', 'f9147690-125f-4d57-835d-64033bf073d7', '2ab9e426-a4b2-4d31-8d5e-3b43cfc78ab0',
+    '4872b225-19b8-4415-ab81-c3c93e11350a', 'd191c274-72bd-4dfe-a22f-d1ef1c599a87', '9eb61f44-6395-418b-81f7-44844a02c80a',
+    'd16f0fc4-01bb-4e11-a5bd-51db6fef3e76')
 
 # ------------------------------------------------------------------------------------- helpers
 function Get-ERPaths {
@@ -166,6 +176,45 @@ function Set-ERStateRestored {
     return $changed
 }
 
+function Remove-ERWfpFilters {
+    <#
+        Deletes SpyCut's WFP filters by key with a few lines of P/Invoke compiled here (no SpyCut DLL
+        needed). Returns lines 'removed:<key>', 'absent:<key>' or 'error:...'.
+    #>
+    if (-not ('SpyCutEmergencyWfp' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class SpyCutEmergencyWfp
+{
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineOpen0(IntPtr server, uint authn, IntPtr identity, IntPtr session, out IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmEngineClose0(IntPtr engine);
+    [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+    public static string[] Delete(string[] keys)
+    {
+        var res = new List<string>();
+        IntPtr h;
+        uint rc = FwpmEngineOpen0(IntPtr.Zero, 10, IntPtr.Zero, IntPtr.Zero, out h);
+        if (rc != 0) { res.Add("error:cannot open the filtering engine (0x" + rc.ToString("X8") + ")"); return res.ToArray(); }
+        try
+        {
+            foreach (var k in keys)
+            {
+                var g = new Guid(k);
+                rc = FwpmFilterDeleteByKey0(h, ref g);
+                res.Add(rc == 0 ? "removed:" + k : rc == 0x80320003 ? "absent:" + k : "error:" + k + " (0x" + rc.ToString("X8") + ")");
+            }
+        }
+        finally { FwpmEngineClose0(h); }
+        return res.ToArray();
+    }
+}
+'@
+    }
+    return [SpyCutEmergencyWfp]::Delete([string[]]$script:WfpFilterKeys)
+}
+
 function Set-ERConfigTestMode {
     <# Returns the previous mode, or $null if the config has no mode. #>
     param($Config)
@@ -226,7 +275,32 @@ function Invoke-EmergencyRestore {
         Write-Host '==> Keeping the current mode (-KeepProtection): a new detection will lock the network again.' -ForegroundColor Yellow
     }
 
-    # ---- 2. firewall block rules
+    # ---- 2. state first: while the record says "active", the watcher blocks every undo again
+    if ($installed -and $state) {
+        Step 'Marking the lockdown as ended (first, so SpyCut does not block the network again)'
+        try {
+            Invoke-ERLocked {
+                $s = Read-ERJson $paths.State        # re-read under the lock
+                if ($s -and (Set-ERStateRestored -State $s -Utc $utc)) {
+                    if ($PSCmdlet.ShouldProcess($paths.State, 'mark lockdown ended, clear hotlist')) { Save-ERJson $s $paths.State }
+                }
+            }
+            Ok 'state.json updated.'
+        } catch { Bad "state.json: $($_.Exception.Message) (SpyCut may block the network again; run this once more)" }
+    }
+
+    # ---- 3. WFP filters
+    Step 'Removing SpyCut''s WFP block filters'
+    if ($PSCmdlet.ShouldProcess('SpyCut WFP filters', 'delete')) {
+        try {
+            $res = @(Remove-ERWfpFilters)
+            $removed = @($res | Where-Object { $_ -like 'removed:*' }).Count
+            foreach ($e in @($res | Where-Object { $_ -like 'error:*' })) { Bad "WFP: $($e.Substring(6))" }
+            if (-not @($res | Where-Object { $_ -like 'error:*' }).Count) { Ok $(if ($removed) { "removed $removed WFP filter(s)." } else { 'no SpyCut WFP filter found.' }) }
+        } catch { Bad "WFP: $($_.Exception.Message)" }
+    }
+
+    # ---- 4. firewall block rules
     Step "Disabling SpyCut firewall block rules (group '$script:FirewallGroup')"
     $fw = $null
     try {
@@ -245,7 +319,7 @@ function Invoke-EmergencyRestore {
         }
     }
 
-    # ---- 3. adapters
+    # ---- 5. adapters
     Step 'Network adapters'
     try {
         $all = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
@@ -281,7 +355,7 @@ function Invoke-EmergencyRestore {
         }
     } catch { Bad "adapter step failed: $($_.Exception.Message)" }
 
-    # ---- 4. firewall profiles (only what the lockdown itself turned on)
+    # ---- 6. firewall profiles (only what the lockdown itself turned on)
     if ($record -and @($record.ProfilesTurnedOn).Count) {
         Step 'Firewall profiles the lockdown had turned on'
         foreach ($p in $record.ProfilesTurnedOn) {
@@ -296,21 +370,7 @@ function Invoke-EmergencyRestore {
         }
     }
 
-    # ---- 5. state
-    if ($installed -and $state) {
-        Step 'Marking the lockdown as ended'
-        try {
-            Invoke-ERLocked {
-                $s = Read-ERJson $paths.State        # re-read under the lock
-                if ($s -and (Set-ERStateRestored -State $s -Utc $utc)) {
-                    if ($PSCmdlet.ShouldProcess($paths.State, 'mark lockdown ended, clear hotlist')) { Save-ERJson $s $paths.State }
-                }
-            }
-            Ok 'state.json updated.'
-        } catch { Bad "state.json: $($_.Exception.Message)" }
-    }
-
-    # ---- 6. second pass: a lockdown that fired before the watcher saw Test mode
+    # ---- second pass: a lockdown that fired before the watcher saw Test mode
     if ($modeSwitched -and -not $WhatIfPreference) {
         Step 'Waiting for the watcher to confirm Test mode (up to 25 s)'
         $confirmed = $false
@@ -318,7 +378,18 @@ function Invoke-EmergencyRestore {
             try { $hb = Read-ERJson $paths.Heartbeat; if ($hb -and [string](Get-ERProp $hb 'mode') -eq 'Test') { $confirmed = $true; break } } catch { }
             Start-Sleep -Milliseconds 500
         }
-        if ($confirmed) { Ok 'watcher is in Test mode.' } else { Write-Host '    no confirmation (watcher not running or slow); checking the rules once more.' }
+        if ($confirmed) { Ok 'watcher is in Test mode.' } else { Write-Host '    no confirmation (watcher not running or slow); checking once more.' }
+        try {
+            Invoke-ERLocked {
+                $s = Read-ERJson $paths.State
+                $l = Get-ERProp $s 'lockdown'
+                if ($l -and $l -isnot [string] -and [bool](Get-ERProp $l 'active' $false) -and (Set-ERStateRestored -State $s -Utc ([datetime]::UtcNow.ToString('o')))) {
+                    Save-ERJson $s $paths.State
+                    Ok 'a new lockdown had started meanwhile: marked as ended too.'
+                }
+            }
+        } catch { }
+        try { foreach ($r in @(Remove-ERWfpFilters | Where-Object { $_ -like 'removed:*' })) { Ok "WFP filter removed again: $($r.Substring(8))" } } catch { }
         try {
             $again = @(Select-ERLockdownRules (New-Object -ComObject HNetCfg.FwPolicy2).Rules)
             foreach ($rule in $again) { $rule.Enabled = $false; Ok "disabled again: $($rule.Name)" }
@@ -348,8 +419,8 @@ function Invoke-EmergencyRestore {
     if ($problems.Count) {
         Write-Host 'Finished WITH PROBLEMS:' -ForegroundColor Yellow
         $problems | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
-        Write-Host 'Last resort, from an elevated prompt:' -ForegroundColor Yellow
-        Write-Host "  netsh advfirewall firewall set rule group=`"$script:FirewallGroup`" new enable=no" -ForegroundColor Yellow
+        Write-Host 'Run this file once more. If it keeps failing, uninstall SpyCut (uninstall.ps1, elevated):' -ForegroundColor Yellow
+        Write-Host 'it removes the lockdown filters and rules completely.' -ForegroundColor Yellow
     } else {
         Write-Host 'Network restored.' -ForegroundColor Green
     }
