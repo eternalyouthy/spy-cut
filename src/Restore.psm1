@@ -329,12 +329,17 @@ function Get-STAlertHistory {
     param([string]$ReportsDir = (Get-STPaths).Reports, [int]$Max = 100)
     if (-not (Test-Path -LiteralPath $ReportsDir)) { return @() }
     $out = @()
-    $all = @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*.*' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.json', '.txt' })
-    $json = @{}; foreach ($f in $all) { if ($f.Extension -eq '.json') { $json[$f.BaseName] = 1 } }
-    $files = @($all | Where-Object { $_.Extension -eq '.json' -or -not $json.ContainsKey($_.BaseName) } | Sort-Object BaseName -Descending | Select-Object -First $Max)
-    foreach ($f in $files) {
-        $id = $f.BaseName
-        if ($f.Extension -eq '.txt') {
+    # The watcher may be rewriting a report right now: its .json is then missing from the listing for a moment.
+    # So the listing only gives the names; whether there is a .json is decided by reading it.
+    $ids = @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*' -File -ErrorAction SilentlyContinue |
+             ForEach-Object { if ($_.Name -match '^(SpyCut_ALERT_.+?)\.(json|txt)(\.tmp)?$') { $Matches[1] } } | Sort-Object -Unique -Descending | Select-Object -First $Max)
+    foreach ($id in $ids) {
+        $jsonPath = Join-Path $ReportsDir "$id.json"
+        $text = $null; $readError = $null
+        try { $text = Read-STText $jsonPath } catch { $readError = $_.Exception.Message }
+        if ($null -eq $text -and -not $readError) {
+            $f = New-Object IO.FileInfo (Join-Path $ReportsDir "$id.txt")
+            if (-not $f.Exists) { continue }
             $title = ''
             try { $title = [string](@((Read-STText $f.FullName) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Skip 2 -First 1)[0]) } catch { }
             $out += [pscustomobject][ordered]@{ id = $id; utc = $f.CreationTimeUtc.ToString('o'); severity = 'tamper'; mode = ''; kind = 'tamper'; verdict = $(if ($title) { $title } else { 'SpyCut system alert (see the report)' })
@@ -343,9 +348,10 @@ function Get-STAlertHistory {
         }
         $txt = Join-Path $ReportsDir "$id.txt"
         $rec = [ordered]@{ id = $id; utc = $null; severity = $null; mode = $null; kind = $null; verdict = $null; image = $null; signature = $null
-                           sha256 = $null; armed = $false; quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $f.FullName; error = $null }
+                           sha256 = $null; armed = $false; quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $jsonPath; error = $null }
         try {
-            $j = Read-STText $f.FullName | ConvertFrom-Json
+            if ($readError) { throw $readError }
+            $j = $text | ConvertFrom-Json
             $p = Get-Prop $j 'process'
             $rec.utc = [string](Get-Prop $j 'firstUtc' (Get-Prop $j 'detectedUtc'))
             $rec.severity = [string](Get-Prop $j 'severity'); $rec.mode = [string](Get-Prop $j 'mode'); $rec.kind = [string](Get-Prop $j 'kind')

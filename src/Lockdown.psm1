@@ -337,7 +337,8 @@ function Repair-STState {
     return (Invoke-STLocked {
         $p = (Get-STPaths).State
         $old = $null
-        if ([IO.File]::Exists($p)) { $t = Read-STText $p; try { $old = $t | ConvertFrom-Json } catch { } }
+        $t = Read-STText $p
+        if ($t) { try { $old = $t | ConvertFrom-Json } catch { } }
         if ($old -is [Management.Automation.PSCustomObject]) { return $null }
         $s = Open-STState
         $wfp = $false; try { $wfp = [SpyCut.Core.Wfp]::CountPresent() -gt 0 } catch { }

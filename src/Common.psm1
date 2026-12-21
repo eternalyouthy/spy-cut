@@ -155,16 +155,25 @@ function Read-STText {
     <#
         Reads a runtime file that another process may be replacing right now (Save-STJson). Opens it
         with ReadWrite + Delete sharing, so it never blocks the writer's replace, and retries the
-        short window in which the replace itself holds the file. $null if the file does not exist.
+        short window in which the replace itself holds the file, or in which the name is gone because the
+        new file (<name>.tmp) has not taken it yet. $null if the file does not exist.
     #>
     param([Parameter(Mandatory)][string]$Path)
+    $absent = 0
     for ($i = 1; ; $i++) {
-        if (-not [IO.File]::Exists($Path)) { return $null }
+        if (-not [IO.File]::Exists($Path)) {
+            # Really missing: absent twice in a row, with no new version waiting next to it.
+            if ([IO.File]::Exists("$Path.tmp")) { $absent = 0 } else { $absent++ }
+            if ($absent -ge 2 -or $i -ge 40) { return $null }
+            Start-Sleep -Milliseconds 5
+            continue
+        }
+        $absent = 0
         try {
             $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
             try { $sr = New-Object IO.StreamReader($fs, (New-Object Text.UTF8Encoding($false)), $true); return $sr.ReadToEnd() }
             finally { $fs.Dispose() }
-        } catch [IO.FileNotFoundException] { return $null }
+        } catch [IO.FileNotFoundException] { $absent = 1; Start-Sleep -Milliseconds 5; continue }     # gone since the check above
           catch [IO.IOException] { if ($i -ge 40) { throw } }
           catch [UnauthorizedAccessException] { if ($i -ge 40) { throw } }
         Start-Sleep -Milliseconds 25
@@ -236,9 +245,9 @@ function Open-STState {
     #>
     $p = (Get-STPaths).State
     $why = $null; $s = $null
-    if (-not [IO.File]::Exists($p)) { $why = 'missing' }
+    $t = Read-STText $p
+    if ($null -eq $t) { $why = 'missing' }
     else {
-        $t = Read-STText $p
         try { $s = $t | ConvertFrom-Json } catch { $s = $null }
         if ($null -eq $s -or $s -isnot [Management.Automation.PSCustomObject]) {
             $why = 'damaged'; $s = $null

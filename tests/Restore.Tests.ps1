@@ -187,6 +187,19 @@ Describe 'Alert history and quarantine list' {
         $h[0].image | Should BeNullOrEmpty; $h[0].txt | Should Match '103000\.txt$'
         $h[1].kind | Should Not Be 'tamper'
     }
+    It 'finds a report whose .json is just being replaced' {
+        $r3 = Join-Path $TestDrive 'reports3'
+        New-File "$r3\SpyCut_ALERT_20261201-100000.txt" 'report'
+        New-File "$r3\SpyCut_ALERT_20261201-100000.json.tmp" '{ "severity": "high", "process": { "image": "X:\\a.exe" } }'
+        $ps = [PowerShell]::Create()
+        try {
+            [void]$ps.AddScript({ param($p) Start-Sleep -Milliseconds 60; [IO.File]::Move("$p.tmp", $p) }).AddArgument("$r3\SpyCut_ALERT_20261201-100000.json")
+            $a = $ps.BeginInvoke()
+            $h = @(Get-STAlertHistory -ReportsDir $r3)
+            [void]$ps.EndInvoke($a)
+        } finally { $ps.Dispose() }
+        $h.Count | Should Be 1; $h[0].kind | Should Not Be 'tamper'; $h[0].image | Should Be 'X:\a.exe'
+    }
     It 'cleans untrusted text for display' {
         ConvertTo-STDisplayText "a`0b$([char]27)[31mc`r`nd" | Should Be "a?b?[31mc`r`nd"
         (ConvertTo-STDisplayText ('x' * 50) -Max 10).Length | Should Be 16

@@ -1280,6 +1280,10 @@ create such files all day); hashing the image at every event (a 150 MB file take
   after the block), so a new lockdown could lose its guard. The guard now compares the end time in the file with the
   time it was armed. For the same reason, a response that is still being written does not reopen a lockdown the
   user has just ended.
+* **Readers wait out a rewrite.** Files in `data\` and `reports\` are replaced atomically, but for a moment the old name is
+  gone and the new one is not there yet. A reader then saw "no file": the alert list missed a report that
+  was just being updated. A file now counts as missing only if it is absent twice in a row with no new
+  version next to it.
 * **A partial lockdown is recorded and guarded**, so what did switch on is also switched off again.
 
 Considered and rejected: keeping the mutex and checking its owner (still lets a program deny it); a backup copy
