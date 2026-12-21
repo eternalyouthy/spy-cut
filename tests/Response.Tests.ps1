@@ -567,6 +567,59 @@ Describe 'Incident pipeline (Test mode, no Desktop / event log)' {
         $m.Text | Should Match 'network is now OFF'
         $m.Text | Should Match 'double-click the X shortcut'
     }
+    It 'never claims more in the box than what was done' {
+        function Box($Resp, $Mode = 'Armed') {
+            Get-STAlertText -Incident ([pscustomobject]@{ severity = 'high'; mode = $Mode; targets = @('t'); reportBase = 'X:\r\SpyCut_ALERT_1'; desktopCopies = @(); process = [pscustomobject]@{ image = 'X:\t\a.exe' }; response = $Resp })
+        }
+        $m = Box $null
+        $m.Title | Should Match 'NOT stopped'; $m.Text | Should Not Match 'Test mode'
+        (Box $null 'Test').Text | Should Match 'Test mode'
+        $m = Box ([pscustomobject]@{ armed = $true; killed = $true; offenderGone = $false; lockdownOk = $false; lockdownAlreadyActive = $false })
+        $m.Title | Should Match 'NOT blocked'; $m.Text | Should Not Match 'To get the network back'
+        $m = Box ([pscustomobject]@{ armed = $true; killed = $false; offenderGone = $false; offenderProtected = $true; lockdownOk = $true; lockdownAlreadyActive = $false })
+        $m.Title | Should Not Match 'stopped'; $m.Text | Should Match 'part of Windows'
+    }
+    It 'counts only the relaunches that were really stopped' {
+        $i = [pscustomobject]@{ kind = 'alert'; severity = 'high'; mode = 'Armed'; targets = @('t'); actions = @(); events = @(); process = [pscustomobject]@{ image = 'X:\a.exe'; pid = 1; signature = 'NotSigned' }
+                                response = [pscustomobject]@{ armed = $true; killed = $true; offenderGone = $false; offenderProtected = $false; lockdownOk = $true; lockdownAlreadyActive = $false; lockdownAttempted = $true }
+                                relaunches = @([pscustomobject]@{ killed = $true }, [pscustomobject]@{ killed = $true }) }
+        Get-STVerdictLine $i | Should Match 'Restarted 2 time\(s\) and stopped again\.'
+        $i.relaunches[1].killed = $false
+        Get-STVerdictLine $i | Should Match 'stopped again 1 time\(s\); the others were NOT stopped'
+        $i.relaunches[0].killed = $false
+        Get-STVerdictLine $i | Should Match 'NOT stopped again'
+    }
+    It 'writes the report even when the data lock cannot be had, and a tamper alert at most one box per kind and hour' {
+        $data = (Get-STPaths).Data; New-Item -ItemType Directory -Path $data -Force | Out-Null
+        $t = [datetime]::UtcNow
+        Test-STSystemBoxDue -Title 'Audit settings were missing on 5 of 9 files' -Now $t | Should Be $true
+        Test-STSystemBoxDue -Title 'Audit settings were missing on 7 of 9 files' -Now $t.AddMinutes(5) | Should Be $false
+        Test-STSystemBoxDue -Title 'Tasks were deleted' -Now $t.AddMinutes(5) | Should Be $true
+        Test-STSystemBoxDue -Title 'Audit settings were missing on 7 of 9 files' -Now $t.AddMinutes(61) | Should Be $true
+    }
+    It 'does not reopen a lockdown record that a restore closed while the response was still being written' {
+        $state = (Get-STPaths).State
+        $r = New-Object SpyCut.Core.ResponseResult
+        $r.Armed = $true; $r.EventUtc = [datetime]::UtcNow.AddSeconds(-10); $r.EventToLockdownMs = 100; $r.LockdownOk = $true
+        $r.Lockdown = New-Object SpyCut.Core.LockdownResult; $r.Lockdown.Ok = $true; $r.Lockdown.Method = 'wfp'; $r.Lockdown.WfpOk = $true
+        Save-STJson -InputObject ([pscustomobject]@{ armed = @(); lockdown = [pscustomobject]@{ active = $false; endedUtc = [datetime]::UtcNow.AddSeconds(-5).ToString('o') } }) -Path $state
+        Save-STResponseState -IncidentId 'SpyCut_ALERT_1' -Response $r
+        (Read-STJson $state).lockdown.active | Should Be $false
+        # a restore from before this lockdown does not count; a damaged file is replaced
+        Save-STJson -InputObject ([pscustomobject]@{ armed = @(); lockdown = [pscustomobject]@{ active = $false; endedUtc = [datetime]::UtcNow.AddMinutes(-5).ToString('o') } }) -Path $state
+        Save-STResponseState -IncidentId 'SpyCut_ALERT_1' -Response $r
+        (Read-STJson $state).lockdown.active | Should Be $true
+        [IO.File]::WriteAllText($state, '{ broken')
+        Save-STResponseState -IncidentId 'SpyCut_ALERT_1' -Response $r
+        (Read-STJson $state).lockdown.active | Should Be $true
+        # one rule on, the rest failed: recorded, so a restore undoes it
+        [IO.File]::Delete($state)
+        $r.LockdownOk = $false; $r.Lockdown = New-Object SpyCut.Core.LockdownResult; $r.Lockdown.RulesEnabled.Add('SpyCut block outbound')
+        Save-STResponseState -IncidentId 'SpyCut_ALERT_1' -Response $r
+        $s = Read-STJson $state
+        $s.lockdown.active | Should Be $true; @($s.lockdown.rules) | Should Be @('SpyCut block outbound'); $s.lockdown.method | Should Be 'firewall'
+        [IO.File]::Delete($state)
+    }
     It 'tells the user which Desktop folder holds the report' {
         $inc = [pscustomobject]@{ severity = 'low'; mode = 'Test'; targets = @('Google Chrome: Local State'); reportBase = 'X:\r\SpyCut_ALERT_1'
                                   desktopCopies = @([pscustomobject]@{ ok = $true; path = 'X:\Users\alice\Desktop\SpyCut reports\SpyCut_ALERT_1.txt' })

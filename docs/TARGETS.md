@@ -68,7 +68,10 @@ re-arms lost SACLs and counts them, which shows when an entry needs to change.
 ## Readers
 
 `systemReaders` (Defender, Windows Search, OneDrive) are always whitelisted, by path **and**
-signature. `thirdPartyReaders` (antivirus, backup, sync) are proposed at install when their
+signature. A reader may have `folders` (same placeholders as paths, `*` within one path segment): it is
+then trusted only inside them. OneDrive has it, for the Desktop, Documents and OneDrive folders. List the
+exact executables of a reader that lives in a user-writable folder, never `*.exe`: its publisher signs
+script hosts too. `thirdPartyReaders` (antivirus, backup, sync) are proposed at install when their
 `detect` regex matches an installed program's `DisplayName`; the user confirms each one.
 
 An app's own `readers` list is narrower: those executables (path **and** signer, as always) may

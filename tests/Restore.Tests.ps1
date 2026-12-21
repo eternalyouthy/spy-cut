@@ -89,12 +89,29 @@ Describe 'Shortcut install never replaces a file of the user''s own' {
         $l = $sh.CreateShortcut($other); $l.TargetPath = "$env:SystemRoot\notepad.exe"; $l.Save()
         $r = @(Install-STReportShortcuts -Targets @([pscustomobject]@{ userSid = $sid; user = 'TESTPC\alice'; path = $other; skip = $null }))
         $r[0].ok | Should Be $false
-        @(Remove-STReportShortcuts -Records @([pscustomobject]@{ path = $lnk }, [pscustomobject]@{ path = $other })).Count | Should Be 1
+        # -Targets @(): without it the real Desktops of this PC are searched, and the shortcut of an installed SpyCut is deleted
+        @(Remove-STReportShortcuts -Records @([pscustomobject]@{ path = $lnk }, [pscustomobject]@{ path = $other }) -Targets @()).Count | Should Be 1
         Test-Path -LiteralPath $lnk | Should Be $false
         Test-Path -LiteralPath $other | Should Be $true
         } finally { if ([IO.Directory]::Exists($dir)) { & icacls.exe $dir /grant "*${me}:(OI)(CI)F" | Out-Null } }      # TestDrive cleanup
     }
     Set-STInstallRootOverride $null
+}
+
+Describe 'Unit tests stay away from the real Desktops' {
+    It 'no test calls a shortcut function that searches the user profiles by default' {
+        $bad = @()
+        foreach ($f in Get-ChildItem (Join-Path $repo 'tests') -Filter '*.Tests.ps1') {
+            $ast = [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$null)
+            foreach ($c in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true)) {
+                $n = $c.GetCommandName(); $p = @($c.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] } | ForEach-Object { $_.ParameterName })
+                if ($n -in 'Remove-STReportShortcuts', 'Install-STReportShortcuts', 'Install-STRestoreShortcuts' -and $p -notcontains 'Targets') { $bad += "$($f.Name):$($c.Extent.StartLineNumber) $n" }
+                if ($n -eq 'Remove-STRestoreShortcuts' -and $p -contains 'Name') { $bad += "$($f.Name):$($c.Extent.StartLineNumber) $n -Name" }
+                if ($n -eq 'Get-STShortcutTargets') { $bad += "$($f.Name):$($c.Extent.StartLineNumber) $n" }
+            }
+        }
+        $bad -join '; ' | Should BeNullOrEmpty
+    }
 }
 
 Describe 'Shortcut file' {
@@ -160,6 +177,16 @@ Describe 'Alert history and quarantine list' {
         $h[1].armed | Should Be $true
         $h[1].txt | Should Be "$rep\SpyCut_ALERT_20261201-100000.txt"
     }
+    It 'lists tamper / health alerts (a .txt without a .json)' {
+        $r2 = Join-Path $TestDrive 'reports2'
+        New-File "$r2\SpyCut_ALERT_20261201-100000.json" '{ "severity": "high" }'; New-File "$r2\SpyCut_ALERT_20261201-100000.txt" 'report'
+        New-File "$r2\SpyCut_ALERT_20261201-103000.txt" "SpyCut ALERT  (tamper / health)`r`n=====`r`n`r`nFile System auditing was turned off.`r`n"
+        $h = @(Get-STAlertHistory -ReportsDir $r2)
+        $h.Count | Should Be 2
+        $h[0].kind | Should Be 'tamper'; $h[0].verdict | Should Be 'File System auditing was turned off.'
+        $h[0].image | Should BeNullOrEmpty; $h[0].txt | Should Match '103000\.txt$'
+        $h[1].kind | Should Not Be 'tamper'
+    }
     It 'cleans untrusted text for display' {
         ConvertTo-STDisplayText "a`0b$([char]27)[31mc`r`nd" | Should Be "a?b?[31mc`r`nd"
         (ConvertTo-STDisplayText ('x' * 50) -Max 10).Length | Should Be 16
@@ -197,6 +224,19 @@ Describe 'False-positive rules' {
         (Get-STFalsePositivePolicy -SigStatus Valid -Signer $null -UserWritable $false).Allowed | Should Be $false
         (Get-STFalsePositivePolicy -SigStatus Valid -Signer 'X' -UserWritable $false -FileMissing $true).Allowed | Should Be $false
     }
+    It 'refuses interpreters, LOLBins and copy tools whatever their signature, also renamed' {
+        $p = Get-STFalsePositivePolicy -SigStatus Valid -Signer 'Microsoft Windows' -UserWritable $false -RunsAnything $true
+        $p.Allowed | Should Be $false; $p.Reason | Should Match 'does whatever it is told'
+        foreach ($n in 'powershell.exe', 'pwsh.exe', 'python.exe', 'rundll32.exe', 'esentutl.exe', 'robocopy.exe', 'curl.exe') { Test-STRunsAnything -Image "$TestDrive\none\$n" | Should Be $true }
+        Test-STRunsAnything -Image "$TestDrive\none\backup.exe" | Should Be $false
+        $ps = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+        Test-STRunsAnything -Image "$TestDrive\none\backup.exe" -File $ps | Should Be $true
+        { Add-STFalsePositiveWhitelist -Image $ps -Confirmed } | Should Throw 'not whitelisted'
+    }
+    It 'always asks for the word when the file changed since the alert' {
+        $p = Get-STFalsePositivePolicy -SigStatus Valid -Signer 'Contoso Ltd' -UserWritable $false -Changed $true
+        $p.Allowed | Should Be $true; $p.NeedsConfirmation | Should Be $true; $p.Warning | Should Match 'CHANGED'
+    }
     It 'accepts only the exact confirmation word' {
         Test-STConfirmationWord (Get-STConfirmWord) | Should Be $true
         Test-STConfirmationWord "  $(Get-STConfirmWord) " | Should Be $true
@@ -225,7 +265,7 @@ Describe 'False-positive rules' {
         $e = New-STUserWhitelistEntry -Image $fi.FullName -Method pin -LastWriteTicks $fi.LastWriteTimeUtc.Ticks -Length $fi.Length
         $cfg = [pscustomobject]@{ discovery = [pscustomobject]@{ apps = @(); readers = @() }; whitelist = [pscustomobject]@{ acceptedReaders = @(); user = @($e) } }
         $cfg = $cfg | ConvertTo-Json -Depth 8 | ConvertFrom-Json        # as read back from config.json
-        $sig = @{ $fi.FullName.ToLowerInvariant() = [pscustomobject]@{ path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = 'NotSigned'; signer = $null; userWritable = $true } }
+        $sig = @{ $fi.FullName.ToLowerInvariant() = [pscustomobject]@{ path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = 'NotSigned'; signer = $null; userWritable = $true; stamp = [SpyCut.Core.FileStamp]::Get($fi.FullName) } }
         $f = New-STFilter -Config $cfg -SigCache $sig
         $f.AddFileTarget($login, 0, 'user:0', 'Login Data')
         $ev = New-Object SpyCut.Core.RawEvent
@@ -362,6 +402,10 @@ Describe 'False-positive whitelist into config.json' {
     $img = "$TestDrive\tools\mytool.exe"; New-File $img 'not a real program'
     It 'requires the typed confirmation for an unsigned file' {
         { Add-STFalsePositiveWhitelist -Image $img -IncidentId 'SpyCut_ALERT_20261201-100000' } | Should Throw
+        @((Read-STJson $paths.Config).whitelist.user).Count | Should Be 0
+    }
+    It 'refuses a file that is not the one the user was asked about' {
+        { Add-STFalsePositiveWhitelist -Image $img -Confirmed -ExpectedSha256 ('0' * 64) } | Should Throw 'replaced'
         @((Read-STJson $paths.Config).whitelist.user).Count | Should Be 0
     }
     It 'writes a pinned entry and the matching signature-cache entry' {

@@ -720,13 +720,29 @@ namespace SpyCut.Core
 
         public void ArmFrom(LockdownResult r)
         {
-            if (r == null || !r.Ok) return;
+            if (r == null || (!r.Ok && !r.WfpOk && r.RulesEnabled.Count == 0)) return;
             Arm(r.WfpOk, r.RulesEnabled.ToArray(), null);
         }
 
         public void Disarm()
         {
             lock (_lock) { _armed = false; _guardWfp = false; _rules = new string[0]; _adapters.Clear(); _sinceBox = 0; _lastBoxUtc = DateTime.MinValue; }
+        }
+
+        /// <summary>
+        /// Stands the guard down if this state.json text says the lockdown ended after it was armed; checked and
+        /// disarmed under the lock, so a lockdown that starts meanwhile keeps its guard. True = it is not armed (any more).
+        /// </summary>
+        public bool StandDownIfEnded(string stateJson, out string endedBy)
+        {
+            endedBy = null;
+            lock (_lock)
+            {
+                if (!_armed) return true;
+                if (stateJson == null || Wanted(stateJson, _armedUtc, out endedBy)) return false;
+                Disarm();
+                return true;
+            }
         }
 
         public void Signal(string trigger) { Interlocked.Increment(ref Signals); _trigger = trigger; _signal.Set(); }

@@ -57,11 +57,19 @@ not replace it.
 * New App-Bound Encryption bypasses keep appearing in commodity stealers. The tool raises
   the cost of stealing; it is not airtight.
 * Known gaps of the current design:
-  * **Whitelisted files are recognised by path, timestamp and size** between signature checks
-    (the check itself is too slow for the event path). A program in a user-writable folder
-    (Telegram, Discord, a pinned false positive) could in principle be overwritten by a
-    same-size file with a forged timestamp. SpyCut watches those folders and re-checks
-    changed files, which narrows the gap; it does not close it.
+  * **A program swapped and put back.** Between signature checks SpyCut recognises a trusted
+    file by path, timestamp, size, file ID and the NTFS change number, so an overwritten
+    program is checked again. (On a drive without a change journal there is no such number.) But if malware swaps an app in a user-writable folder (Telegram,
+    Discord), starts it and puts the original back before the read, SpyCut checks the original.
+  * **Late events are only reported.** If the watcher was not running (it was killed; the
+    watchdog restarts it within 5 minutes), reads from that time, and any event older than 30
+    seconds, get a report and a message box, but no kill and no lockdown.
+  * **New profiles and apps** (a new browser profile, a newly installed messenger) are watched
+    only after the next rediscovery: at logon, daily, or when you run `rediscover.ps1`.
+  * **A false positive you whitelist may read every protected app,** not only the one it was
+    reported for. Limiting it to one app comes with learning mode.
+  * **Data folders behind a junction or symbolic link are not watched.** Discovery lists them
+    with a warning.
   * **Apps without a known signer:** for a catalog app whose builds are unsigned (some
     Chromium and Gecko forks), an unsigned program in its install folder is trusted by path.
     A stealer running as administrator could drop a copy there. Apps with a known signer
@@ -107,6 +115,9 @@ blocked:
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
+
+Or double-click **`install.cmd`** and confirm the Windows (UAC) prompt. Installing over an
+existing copy updates it and keeps its mode, whitelist and reports.
 
 Check that it works. Run the simulator as your **normal** user (it copies Chrome's
 `Login Data` to a temporary folder from `powershell.exe` and deletes the copy again):
@@ -193,7 +204,9 @@ the prompt you start it from.
 
 ### What install changes on your system
 
-Nothing is hidden, and `uninstall.ps1` undoes all of it:
+Nothing is hidden, and `uninstall.ps1` undoes all of it. Two exceptions: if SpyCut's `state.json`
+was lost, the audit settings from before SpyCut are unknown and stay on (uninstall says so), and a
+suspicious file that is still in use stays blocked where it is (uninstall names it):
 
 * **Install folder.** `%ProgramData%\SpyCut`. Only SYSTEM and Administrators can change
   anything in it (the watcher runs code from it as SYSTEM). Users can read the code
@@ -313,9 +326,12 @@ script. Nothing that runs on the same PC can be final against that (see the thre
    inside the callback in microseconds:
    * the owning app (path **and** a valid signature from the expected publisher, checked
      against a cache) is dropped;
-   * so are Defender, Windows Search, OneDrive and backup/AV tools you confirmed at install;
+   * so are Defender, Windows Search and backup/AV tools you confirmed at install, and OneDrive
+     in the folders it syncs;
+   * a file with an unknown name in a watched folder is looked at: a password database under
+     another name is still a password database;
    * everything else is an alert.
-3. **App updated?** A whitelisted path whose binary changed (new timestamp or size) has no
+3. **App updated?** A whitelisted path whose binary changed (new timestamp, size or change number) has no
    valid cache entry yet. SpyCut **suspends** that process, verifies its signature
    offline within 10 s, then resumes it, so updates don't raise false alerts. If the
    signature is wrong or the check times out, it reports. A file-system watcher also
@@ -329,7 +345,8 @@ script. Nothing that runs on the same PC can be final against that (see the thre
    * SACLs that apps drop when they rewrite a file;
    * the audit policy and the tasks.
 
-   It writes a tamper report when something was removed, and restarts the watcher if its
+   It writes a tamper report and shows a message box (at most one per kind and hour) when
+   something was removed, and restarts the watcher if its
    heartbeat stops. It also restarts the watcher every 24 h as a precaution.
 
 ### What it looks for
@@ -344,6 +361,9 @@ The catalog is data-driven ([`src/targets.json`](src/targets.json), schema in
 * **Messengers:** Telegram (installer, portable, Store), WhatsApp, Discord, Signal.
 * **Wallets:** Exodus, Electrum, Atomic, Armory, Bitcoin Core.
 * **Other:** Steam, FileZilla, OpenVPN and WireGuard configs.
+
+Not every entry has been checked against a real installation yet. Those are marked
+`"verified": false` in the catalog; their paths or publisher names may be incomplete.
 
 **Telegram started on a copy of your session.** A copied `tdata` folder logs whoever runs
 Telegram on it in as you. Thieves start a Telegram.exe on the copy with `-workdir <copy>`, or
@@ -401,10 +421,10 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 0 | Repo skeleton, privacy leak guard, CI | done |
 | 1 | Discovery, signature cache, `config.json`, install summary | done |
 | 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
-| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, Desktop report, alert message box | **done** (CI end-to-end; desktop-only parts not yet tested on a VM) |
+| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, report per user, alert message box | **done** (CI end-to-end; desktop-only parts not yet tested on a VM) |
 | 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; reboot during a lockdown and real traffic not yet tested on a VM) |
 | 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
-| 5 | Full test suite, measurements table, demo GIF, `v1.0` | next |
+| 5 | Learning mode, "did anything leak?" network accounting, [alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
 
@@ -471,13 +491,6 @@ Read these limits before you rely on it:
   already running, may not be attributed to it.
 * **An AI reading the raw files is a second opinion.** It can miss things or make them up. The
   built-in summary uses fixed rules and gives the same result every time.
-
-Planned fixes:
-
-* **Telegram advice in the report.** A stolen `tdata` is a clone of *this PC's* session, not
-  an "other" session, so "Settings > Devices > terminate other sessions" leaves the thief logged
-  in. The report will say: log out of Telegram Desktop on this PC (or end this PC's session from
-  your phone), log in again, then terminate the other sessions.
 
 Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md).
 

@@ -14,7 +14,8 @@ if (-not (Test-STAdmin)) { throw 'status.ps1 needs an elevated prompt.' }
 $paths = Get-STPaths
 $cfg = Read-STJson $paths.Config
 if (-not $cfg) { Write-Host 'SpyCut is not installed.'; return }
-$state = Read-STJson $paths.State
+$state = $null
+try { $state = Read-STJson $paths.State } catch { Write-Host "state.json is damaged ($($_.Exception.Message)); the watchdog replaces it within 5 minutes." -ForegroundColor Yellow }
 $hb = Read-STJson (Get-STHeartbeatPath)
 
 Write-Host "SpyCut $($cfg.version)  mode: $($cfg.mode)  core: $($cfg.core.loadMode)" -ForegroundColor Cyan

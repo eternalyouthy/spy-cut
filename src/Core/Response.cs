@@ -36,6 +36,30 @@ namespace SpyCut.Core
             "javaw.exe", "msiexec.exe", "wmic.exe", "bash.exe", "wsl.exe", "msbuild.exe", "installutil.exe", "regasm.exe",
             "regsvcs.exe", "cmstp.exe", "certutil.exe", "bitsadmin.exe", "forfiles.exe", "conhost.exe", "dotnet.exe" };
 
+        /// <summary>Programs that copy or run whatever they are told; like the interpreters, never a trustworthy reader.</summary>
+        public static readonly string[] GenericTools = {
+            "robocopy.exe", "xcopy.exe", "esentutl.exe", "curl.exe", "tar.exe", "expand.exe", "extrac32.exe", "makecab.exe", "replace.exe",
+            "findstr.exe", "find.exe", "more.com", "print.exe", "diskshadow.exe", "wbadmin.exe", "hh.exe", "odbcconf.exe", "ieexec.exe", "schtasks.exe",
+            "sh.exe", "perl.exe", "ruby.exe", "php.exe", "lua.exe", "deno.exe", "bun.exe", "busybox.exe", "cp.exe", "cat.exe", "dd.exe",
+            "autoit3.exe", "autohotkey.exe", "autohotkey32.exe", "autohotkey64.exe", "autohotkeyu64.exe" };
+
+        /// <summary>
+        /// Whitelisting this program would whitelist everything that can start it (a stealer needs one command line).
+        /// originalFilename (version resource, may end in ".MUI") catches a renamed copy.
+        /// </summary>
+        public static bool RunsAnything(string image, string originalFilename)
+        {
+            foreach (var raw in new[] { string.IsNullOrEmpty(image) ? null : Path.GetFileName(image), originalFilename })
+            {
+                if (string.IsNullOrEmpty(raw)) continue;
+                string n = raw.Trim();
+                if (n.EndsWith(".mui", StringComparison.OrdinalIgnoreCase)) n = n.Substring(0, n.Length - 4);
+                if (IsInterpreter(n)) return true;
+                foreach (var g in GenericTools) if (string.Equals(g, n, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
         public static bool IsUnder(string path, string folder)
         {
             if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(folder)) return false;
@@ -424,11 +448,10 @@ namespace SpyCut.Core
             r.Lockdown = lr;
             r.LockdownOk = lr.Ok;
             r.EventToLockdownMs = (DateTime.UtcNow - r.EventUtc).TotalMilliseconds;
-            if (lr.Ok)
-            {
-                LockdownActive = true; LockdownsApplied++;
-                if (Guard != null) { try { Guard.ArmFrom(lr); } catch { } }
-            }
+            // Guard first, flag second: the watcher's periodic state check must never see the flag of a lockdown
+            // whose guard is not armed yet. A partial result (one rule on, the rest failed) is guarded too.
+            if (Guard != null) { try { Guard.ArmFrom(lr); } catch { } }
+            if (lr.Ok) { LockdownActive = true; LockdownsApplied++; }
             r.Act("lock down network", lr.Method, lr.Ok, lr.Ok ? Describe(lr) : lr.Error);
         }
 

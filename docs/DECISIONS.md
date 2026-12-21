@@ -29,6 +29,7 @@ D49 (when one app may read another app's data).
 * [D14](#d14--suspend--verify--resume-with-a-crash-ledger) Suspend → verify → resume, with a crash ledger
 * [D28](#d28--false-positive-whitelisting-signer-or-a-pinned-version) False-positive whitelisting: signer, or a pinned version
 * [D33](#d33--registry-hints-from-a-users-hive-do-not-widen-the-whitelist) Registry hints from a user's hive do not widen the whitelist
+* [D53](#d53--a-renamed-store-a-swapped-program-and-readers-that-could-read-everything) A renamed store, a swapped program, and readers that could read everything
 
 **What it watches**
 
@@ -87,6 +88,8 @@ D49 (when one app may read another app's data).
 * [D18](#d18--watcher-restarts-crash-hang-and-a-planned-one-every-24-h) Watcher restarts: crash, hang, and a planned one every 24 h
 * [D25](#d25--outputs-outside-the-install-folder-are-opt-in-per-process) Outputs outside the install folder are opt-in per process
 * [D45](#d45--a-reinstall-never-leaves-the-pc-unwatched) A reinstall never leaves the PC unwatched
+* [D54](#d54--a-held-lock-or-a-lost-state-file-never-disables-the-response) A held lock or a lost state file never disables the response
+* [D55](#d55--alerts-say-what-happened-and-lost-protection-is-visible) Alerts say what happened, and lost protection is visible
 
 **Reports and the Restore window**
 
@@ -133,8 +136,10 @@ with write, delete, change-permissions or take-ownership rights for a principal 
 SYSTEM, Administrators, TrustedInstaller, LocalService or NetworkService counts. A
 non-privileged owner also counts. Deny ACEs are ignored, which errs on the safe side.
 
+*Status: the "none / admin-only" row no longer applies to apps with known signers (D46).*
+
 If none of an app's executables can be trusted, the app is marked `unverifiable` and is
-not armed. Arming it would make the app's own reads raise alerts. An unknown signer is
+not armed (unless it was armed before, D55). Arming it would make the app's own reads raise alerts. An unknown signer is
 never auto-accepted. Discovery flags it, and the fix is to add the signer to the catalog.
 On the test machine this caught Steam's real signer CN, `Valve`, which the catalog lacked.
 
@@ -154,6 +159,8 @@ effective ACE, browsing a folder in Explorer never produces an event; only readi
 contents does.
 
 ## D4 — Install folder layout and ACL
+
+*Status: users may now read the code, not the data (D42); `user-reports\` was added (D41).*
 
 ```
 %ProgramData%\SpyCut\
@@ -229,7 +236,8 @@ just the same. Only the test on a clean install with SAC on will tell.
 
 ## D10 — Default mode is `Test` until v1.0
 
-*Status: in force for now. Once learning mode (D44) lands, a fresh install defaults to Learn.*
+*Status: in force for now. Once learning mode (D44) lands, a fresh install defaults to Learn. The
+Desktop gets a shortcut to the reports, not the reports themselves (D41).*
 
 Until v1.0 is stabilized, a plain `install.ps1` installs in Test mode: every detection gets a
 report (install folder and Desktop) and a message box, but nothing is killed, blocked or
@@ -331,12 +339,16 @@ unknown, the event is an alert unless a trusted principal made the read. This cl
 
 ## D17 — One machine-wide lock for config/state/cache
 
+*Status: the mutex was replaced by a lock file in `data\` (D54).*
+
 Install, rediscover (SYSTEM task), the watchdog (SYSTEM task) and the watcher all
 read-modify-write files in `data\`. They serialize on the named mutex
 `Global\SpyCut.Data`, whose ACL allows only SYSTEM and Administrators. Rediscovery
 runs its slow signature checks outside the lock and merges the cache inside it.
 
 ## D18 — Watcher restarts: crash, hang, and a planned one every 24 h
+
+*Status: report copies are no longer written to the Desktop itself (D41).*
 
 * The `Watcher` task restarts on failure.
 * The watchdog restarts the watcher when its heartbeat is older than 3 minutes, and also
@@ -455,6 +467,8 @@ a reboot too. Any restore clears it.
 
 ## D24 — Auto-quarantine in Armed mode, on by default
 
+*Status: there is no move at the next reboot; the watchdog retries the move instead (D34).*
+
 A quarantined file cannot be started by any task, service, Run key or watchdog. The image
 qualifies only if **all** hold:
 
@@ -477,6 +491,9 @@ Signed offenders are never quarantined; they rely on kill + relaunch watch.
   malicious DLL, the exe is not eligible, so quarantining stops nothing there.
 
 ## D25 — Outputs outside the install folder are opt-in per process
+
+*Status: the watchdog (and rediscovery, when it runs as SYSTEM) now also shows boxes and writes
+per-user copies, for system alerts only (D55).*
 
 The response module writes Desktop copies, Application-log entries and **message boxes**
 only after the caller turns them on (`Enable-STIncidentOutputs -Desktop -EventLog
@@ -509,6 +526,9 @@ of install, and changed with `install.ps1 -NewRestoreShortcut`.
   the link really starts SpyCut's `Restore.ps1`.
 
 ## D27 — Restore window: read first, revert exactly what was changed
+
+*Status: extended by D51 (the record is written ended first, and the WFP filters are removed) and D54
+(restore works without a usable record).*
 
 The elevated WinForms window lists alert reports and quarantined files. Every action button
 stays disabled until "I have read the report" is ticked.
@@ -547,6 +567,8 @@ file as it is now (or the quarantined copy), never what the report says:
   data lock, so the watcher trusts the file without a suspend-verify cycle after its reload.
 
 ## D29 — Restore from quarantine
+
+*Status: since D34 there is no reboot-time move to cancel; a "locked" file only gets its original ACL back.*
 
 "False positive" first puts a quarantined file back, then whitelists it, so the pin is taken
 from the restored file. A plain network restore leaves quarantine alone.
@@ -1052,7 +1074,8 @@ the code it runs is not the vendor's.
 
 Risk of false positives: an import feature in a non-browser app (a password manager importing from a
 browser) is not in the catalog as an app and was never covered by cross-app; it goes through the
-user whitelist with an app scope, as before.
+user whitelist. (User whitelist entries have no app scope yet: that comes with learning mode, D44.
+Until then an entry may read every protected app, and the Restore window says so.)
 
 ## D50 — Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
 
@@ -1198,7 +1221,94 @@ Not covered: a copy used on another PC (nothing local can see that), and a thief
 `key_datas` (for example re-encrypting the same local key) so its bytes differ. In both cases the read
 of the real `tdata` that made the copy is still the alert.
 
+## D53 — A renamed store, a swapped program, and readers that could read everything
+
+An outside review found four ways around the whitelist. All were real:
+
+* **A credential store under another name.** In an armed folder, a file whose name is not on the list was
+  dropped unless it had a second hard link. But a plain rename keeps the audit entry and the file has one
+  name: rename `Login Data` to `x.tmp`, read it, rename it back. Now only readers with a **verified**
+  signature that may read that folder are dropped without a look. For anyone else SpyCut looks at the
+  content: a SQLite database with a credential table, a Chromium key file, a Firefox login file,
+  Telegram or LevelDB data and similar make it a read of protected data. So does a file that is gone by
+  then, or one its reader keeps locked. The check reads at most 1 MB, and only for the rare events that get
+  this far.
+* **A program swapped in place.** The signature cache compared timestamp and size, both of which any program
+  can set. It now also compares the file ID and the last USN (the NTFS change number), which only NTFS
+  itself moves forward. An entry without that stamp (from an older version) is never fresh, so the process
+  is suspended and verified as after an update. On a volume without a change journal only the file ID is
+  added.
+  The pin of an unsigned program (D28) also stores its SHA-256.
+* **OneDrive could read everything.** The rule was "any program in OneDrive's folder signed by Microsoft", in
+  a user-writable folder. Any Microsoft-signed tool copied there (a script host, a debugger) was
+  trusted for every app. The catalog now names the exact executables, and `folders` limits them to what
+  OneDrive syncs: Desktop, Documents and the OneDrive folders. A reader whose folder list turns out
+  empty reads nothing.
+* **Whitelisting a tool that runs anything.** "False positive" accepted `powershell.exe`, `python.exe` or
+  `robocopy.exe`, which are validly signed. That trusts every script. The Restore window refuses, and an
+  existing entry is ignored with a warning in the log. The original file name in the version resource
+  counts too, so a renamed copy is still recognised.
+
+Not closed: a program that is started from a swapped file which is put back **before** the read is verified
+as the original. Only the running image would show it. Mapping process images is not worth the hot-path
+cost for v1.0; the swap needs write access to the app's folder and is in the README's known gaps.
+
+Considered and rejected: alerting on every unknown name in an armed folder (browsers and their helpers
+create such files all day); hashing the image at every event (a 150 MB file takes too long).
+
+## D54 — A held lock or a lost state file never disables the response
+
+* **The lock is a file, not a mutex.** Any program may create `Global\SpyCut.Data` before SpyCut and hold it:
+  the report, the state record and the quarantine then failed one after the other. The lock is now
+  `data\.lock`, opened without sharing. Only SYSTEM and Administrators can reach that folder, and Windows
+  releases it when the holder exits. The emergency restore uses the same file, and carries on without it after
+  10 seconds.
+* **A report never waits for the lock for good.** If the lock cannot be had, the report is written without it. If
+  writing fails, the incident stays marked as unsaved and is retried every second, while the message box,
+  the event-log entry and the quarantine go on.
+* **A damaged or missing `state.json` is replaced, not fatal.** The damaged file is kept as
+  `state.damaged-<time>.json`. The new one is marked `recoveredUtc`, and if SpyCut's block is in place it gets an
+  active lockdown record, so the block stays guarded and can be restored. This raises a system alert.
+  The list of audit entries that existed before SpyCut is lost with the file: after a recovery, an
+  entry identical to ours counts as ours, so uninstall removes it, and uninstall says that the original
+  audit settings are unknown.
+* **Restore works without a record.** The Restore window offers the restore whenever the block itself is in place.
+  Every restore path writes an *ended* record even if there was none, because the lockdown guard (D51)
+  treats a missing record as "still wanted".
+* **Only the guard decides that a lockdown is over.** The watcher used to stand the guard down as soon as the file had
+  no active record. For a moment after a detection that is the normal state (the record is written
+  after the block), so a new lockdown could lose its guard. The guard now compares the end time in the file with the
+  time it was armed. For the same reason, a response that is still being written does not reopen a lockdown the
+  user has just ended.
+* **A partial lockdown is recorded and guarded**, so what did switch on is also switched off again.
+
+Considered and rejected: keeping the mutex and checking its owner (still lets a program deny it); a backup copy
+of `state.json` (the same program that damages one damages both).
+
+## D55 — Alerts say what happened, and lost protection is visible
+
+* **System alerts are shown.** Turned-off auditing, deleted tasks or missing audit entries only produced a file in a
+  folder that users cannot open. The alert now also goes to each logged-on user's report folder and to a message
+  box, at most one per kind and hour across processes (`data\alert-boxes.json`). The Restore window lists these alerts
+  too. Changes that weaken protection without a sign of tampering are worded as such.
+* **The texts match the result.** "Theft stopped" appears only if the program was stopped **and** the network blocked.
+  In Armed mode, an event that got no response (it happened before the watcher started) says that nothing was
+  stopped, not "Test mode". "Stopped again" counts only relaunches that were really killed. If the network
+  could not be blocked, the box says to unplug it.
+* **Rediscovery does not disarm silently.** A search that runs out of time, or an unsigned file placed over an app's
+  program, turned a protected app into "not installed" or "unverifiable", and its audit entries were
+  removed. An app that was protected now stays protected while its data is on disk. The summary and the log say
+  so, and an app that became unverifiable raises an alert. The price: after an update by a new, unlisted
+  publisher the app's own reads are alerts until the catalog is updated.
+* **The Telegram advice was wrong.** A stolen `tdata` is a copy of *this PC's* session, so "terminate other
+  sessions" leaves the thief logged in. The report now says: end this PC's session from the phone, log in
+  again, then end the others.
+
 ## Open items
+
+* **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses
+  its address, and with it a Remote Desktop session kept by `-KeepRdpFromLan`. This follows from the
+  filter list and has not been tested on a real network yet.
 
 * **License.** The repository is AGPL-3.0 (see `LICENSE`). Whether to switch to MIT is the
   owner's call; nothing was changed.

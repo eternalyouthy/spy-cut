@@ -125,9 +125,10 @@ function Sync-STSacls {
     <#
         Makes the system match the config: arms new targets, re-arms lost SACLs (counting losses
         per path), disarms targets that disappeared from the config. Returns the new 'armed' list
-        and statistics. $Armed is the previous state.armed list.
+        and statistics. $Armed is the previous state.armed list. -Recovered: that list was lost once, so an
+        entry identical to ours that is not on it is ours (and uninstall removes it), not one from before us.
     #>
-    param([Parameter(Mandatory)]$Config, [object[]]$Armed = @(), [hashtable]$Losses = @{})
+    param([Parameter(Mandatory)]$Config, [object[]]$Armed = @(), [hashtable]$Losses = @{}, [bool]$Recovered)
     Enable-STSecurityPrivilege
     $prev = @{}; foreach ($a in @($Armed)) { if ($a) { $prev["$($a.path)|$($a.inherit)".ToLowerInvariant()] = $a } }
     $want = Get-STDesiredTargets $Config
@@ -142,7 +143,7 @@ function Sync-STSacls {
         if ($present -eq $true) {
             $stats.already++
             $new.Add([pscustomobject]@{ path = $t.path; kind = $t.kind; inherit = $t.inherit; app = $t.app
-                     preexisting = $(if ($had) { [bool]$had.preexisting } else { $true }) })
+                     preexisting = $(if ($had) { [bool]$had.preexisting } else { -not $Recovered }) })
             continue
         }
         $r = Set-STTargetSacl $t

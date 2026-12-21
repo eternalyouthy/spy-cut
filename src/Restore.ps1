@@ -78,7 +78,7 @@ $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 Write-STLog INFO "restore window opened by $who"
 
 # ------------------------------------------------------------------ data
-$script:Alerts = @(); $script:Quarantine = @(); $script:State = $null
+$script:Alerts = @(); $script:Quarantine = @(); $script:State = $null; $script:LockActive = $false
 
 function Get-Selected {
     if ($lvAlerts.SelectedItems.Count -eq 0) { return $null }
@@ -109,9 +109,13 @@ function Update-Data {
     try { $script:State = Read-STJson $paths.State } catch { Write-STLog WARN "restore window: state.json unreadable: $_" }
     $script:Alerts = @(Get-STAlertHistory)
     $script:Quarantine = @(Get-STQuarantineList -State $script:State)
+    $script:LockActive = Test-STLockdownInPlace $script:State      # also without a usable record
     $active = Test-STLockdownActive $script:State
 
-    if ($active) {
+    if (-not $active -and $script:LockActive) {
+        $lblStatus.Text = 'NETWORK IS OFF: SpyCut''s network block is in place, but its record is missing. Read the newest report before you turn the network back on.'
+        $lblStatus.ForeColor = [Drawing.Color]::DarkRed
+    } elseif ($active) {
         $l = $script:State.lockdown
         $lblStatus.Text = "NETWORK IS OFF: SpyCut lockdown active since $(Format-Local ([string]$l.startedUtc)) ($(@($l.incidents).Count) incident(s)). Read the report before you turn it back on."
         $lblStatus.ForeColor = [Drawing.Color]::DarkRed
@@ -135,7 +139,7 @@ function Update-Data {
         $it = New-Object Windows.Forms.ListViewItem (ConvertTo-STDisplayText $q.originalPath 400)
         [void]$it.SubItems.Add((ConvertTo-STDisplayText $q.sha256 80))
         [void]$it.SubItems.Add((ConvertTo-STDisplayText $q.signature 120))
-        [void]$it.SubItems.Add($(if ($q.inQuarantine) { "in quarantine ($($q.status))" } elseif ($q.stillInPlace) { 'blocked in place, moves at restart' } else { 'missing' }))
+        [void]$it.SubItems.Add($(if ($q.inQuarantine) { "in quarantine ($($q.status))" } elseif ($q.stillInPlace) { 'blocked in place, move is retried' } else { 'missing' }))
         [void]$lvQ.Items.Add($it)
     }
     $lvQ.EndUpdate()
@@ -150,7 +154,7 @@ function Update-Details {
                "Signature: $(ConvertTo-STDisplayText $a.signature 200)", "SHA-256:   $(ConvertTo-STDisplayText $a.sha256 80)",
                "Mode:      $(ConvertTo-STDisplayText $a.mode 20)   Severity: $(ConvertTo-STDisplayText $a.severity 20)", "Report:    $(ConvertTo-STDisplayText $a.txt 400)")
     $q = Get-QuarantineFor $a
-    if ($q) { $lines += "Quarantine: $(if ($q.inQuarantine) { 'the file is in quarantine' } else { 'blocked in place (move at next restart)' })" }
+    if ($q) { $lines += "Quarantine: $(if ($q.inQuarantine) { 'the file is in quarantine' } else { 'blocked in place (the move is retried every 5 minutes)' })" }
     if ($a.error) { $lines += ConvertTo-STDisplayText $a.error 300 }
     $txtDetails.Text = $lines -join "`r`n"
 }
@@ -158,8 +162,7 @@ function Update-Details {
 function Update-Buttons {
     $a = Get-Selected
     $read = $chkRead.Checked
-    $active = Test-STLockdownActive $script:State
-    $btnRestore.Enabled = $read -and $active
+    $btnRestore.Enabled = $read -and $script:LockActive
     Set-PrimaryLook $btnRestore
     $btnFalse.Enabled = $read -and $a -and $a.image -and -not $a.error
     $btnOpen.Enabled = [bool]($a -and $a.txt)
@@ -245,12 +248,14 @@ function On-FalsePositive {
     $probe = $a.image
     if ($q -and $q.inQuarantine) { $probe = $q.quarantinePath }
     $missing = -not [IO.File]::Exists($probe)
-    $status = 'Error'; $signer = $null; $uw = $true
+    $status = 'Error'; $signer = $null; $uw = $true; $sha = ''; $tool = $false
     if (-not $missing) {
+        try { $sha = (Get-FileHash -LiteralPath $probe -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }
+        $tool = Test-STRunsAnything -Image $a.image -File $probe
         $sig = [SpyCut.Core.Authenticode]::Verify($probe); $status = [string]$sig.Status; $signer = $sig.SignerName
         if (-not ($q -and $q.inQuarantine)) { $uw = [SpyCut.Core.Acl]::IsUserWritable($probe) }      # quarantined files came from a user-writable folder (D24)
     }
-    $pol = Get-STFalsePositivePolicy -SigStatus $status -Signer $signer -UserWritable $uw -FileMissing $missing
+    $pol = Get-STFalsePositivePolicy -SigStatus $status -Signer $signer -UserWritable $uw -FileMissing $missing -RunsAnything $tool -Changed ([bool]($a.sha256 -and $sha -ne $a.sha256))
     if (-not $pol.Allowed) {
         [void](Show-Box "This program cannot be whitelisted: $($pol.Reason).`n`nYou can still use 'Restore network'." 'SpyCut' 'Warning')
         return
@@ -258,7 +263,7 @@ function On-FalsePositive {
     if ($pol.NeedsConfirmation) {
         if (-not (Show-ConfirmWord -Warning $pol.Warning -Image $a.image)) { return }
     } else {
-        $ans = Show-Box "Whitelist this program and restore the network?`n`n$(ConvertTo-STDisplayText $a.image 300)`nSigned by: $(ConvertTo-STDisplayText $signer 120)`n`nSpyCut will then allow this program (from this publisher, at this path) to read browser and messenger data." 'SpyCut' 'Question' 'YesNo'
+        $ans = Show-Box "Whitelist this program and restore the network?`n`n$(ConvertTo-STDisplayText $a.image 300)`nSigned by: $(ConvertTo-STDisplayText $signer 120)`n`nSpyCut will then allow this program (from this publisher, at this path) to read the data of EVERY protected app, not only the one in this alert." 'SpyCut' 'Question' 'YesNo'
         if ($ans -ne 'Yes') { return }
     }
     $form.UseWaitCursor = $true
@@ -275,22 +280,34 @@ function On-FalsePositive {
             }
             foreach ($p in $qr.Problems) { $notes.Add("quarantine PROBLEM: $p") }
         }
+        try {
+            $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed -ExpectedSha256 $sha
+            $notes.Add("whitelisted ($($w.Policy.Method)): $($a.image), signature $($w.Signature)")
+        } catch {
+            $why = $_.Exception.Message
+            $notes.Add("whitelist FAILED: $why")
+            $back = ''
+            if ($q) {
+                # Not trusted after all: the file must not stay where it can be started again.
+                try {
+                    $rq = Invoke-STQuarantine -Image $a.image -IncidentId $a.id
+                    if ($rq.status -in 'quarantined', 'locked') { Save-STResponseState -IncidentId $a.id -Quarantine @($rq) }
+                    $back = "back to quarantine: $($rq.status)$(if ($rq.reason) { " ($($rq.reason))" })"
+                } catch { $back = "back to quarantine FAILED: $($_.Exception.Message)" }
+                $notes.Add($back)
+            }
+            Add-Decision 'false positive (failed)' $a.id @($notes)
+            [void](Show-Box ("Whitelisting failed: $why" + $(if ($back) { "`n`nThe file goes $back" } else { '' })) 'SpyCut' 'Error')
+            return
+        }
         # The incident was a false positive: whatever else it quarantined (a parent killed with it) goes back too.
         # Only the alert's own program is whitelisted.
         foreach ($o in @(Get-QuarantineOthersFor $a $q)) {
             $or = Restore-STQuarantinedFile -Record $o.record
             if ($or.Ok) { $notes.Add("quarantine: also restored $($o.originalPath)") } else { foreach ($p in $or.Problems) { $notes.Add("quarantine PROBLEM ($($o.originalPath)): $p") } }
         }
-        try {
-            $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed
-            $notes.Add("whitelisted ($($w.Policy.Method)): $($a.image), signature $($w.Signature)")
-        } catch {
-            $notes.Add("whitelist FAILED: $($_.Exception.Message)")
-            Add-Decision 'false positive (failed)' $a.id @($notes)
-            [void](Show-Box "Whitelisting failed: $($_.Exception.Message)" 'SpyCut' 'Error')
-            return
-        }
-        if (Test-STLockdownActive (Read-STJson $paths.State)) {
+        $st = $null; try { $st = Read-STJson $paths.State } catch { }
+        if (Test-STLockdownInPlace $st) {
             $r = Invoke-RestoreNetwork -IncidentId $a.id -Before (@('false positive') + @($notes))
             foreach ($s in $r.Done) { $notes.Add($s) }; foreach ($p in $r.Problems) { $notes.Add("PROBLEM: $p") }
         } else { Add-Decision 'false positive' $a.id @($notes) }
@@ -345,7 +362,7 @@ foreach ($c in @(@('Time', 135), @('Severity', 65), @('Mode', 60), @('What happe
 $row = New-Object Windows.Forms.FlowLayoutPanel; $row.AutoSize = $true; $row.Dock = 'Fill'
 $btnOpen = New-Object Windows.Forms.Button; $btnOpen.Text = 'Open report'; $btnOpen.AutoSize = $true
 $lblHint = New-Object Windows.Forms.Label; $lblHint.AutoSize = $true; $lblHint.Padding = New-Object Windows.Forms.Padding(0, 6, 0, 0)
-$lblHint.Text = 'The report explains what happened and what to do now (change passwords from another device, end other Telegram sessions, ...).'
+$lblHint.Text = 'The report explains what happened and what to do now (change passwords from another device, end your Telegram sessions, ...).'
 $row.Controls.AddRange(@($btnOpen, $lblHint))
 
 $txtDetails = New-Object Windows.Forms.TextBox

@@ -138,6 +138,7 @@ function Test-STCatalog {
             if (-not (Get-P $r 'id') -or -not (Get-P $r 'name')) { $e.Add("${w}: needs id and name") }
             if (@(Get-P $r 'signers' @()).Count -eq 0) { $e.Add("${w}: needs signers") }
             foreach ($x in @(Get-P $r 'executables' @())) { & $checkPattern "${w} executable" $x $false }
+            foreach ($x in @(Get-P $r 'folders' @())) { & $checkPattern "${w} folder" $x $false }
             if ($group -eq 'thirdPartyReaders') {
                 if (@('antivirus', 'backup', 'sync') -notcontains (Get-P $r 'kind')) { $e.Add("${w}: kind must be antivirus|backup|sync") }
                 try { [void][regex]::new((Get-P $r 'detect' '')) } catch { $e.Add("${w}: bad detect regex") }
@@ -483,7 +484,8 @@ function ConvertTo-STSigRecord {
 
 function Get-STSignature {
     <#
-        Signature of a file through the cache keyed by (path, LastWriteTimeUtc, Length).
+        Signature of a file through the cache keyed by (path, LastWriteTimeUtc, Length, FileStamp). The stamp
+        (file ID + last change number, D53) is what a user who swaps the file cannot restore.
         $Cache: hashtable lowercased path -> entry. $Verifier: scriptblock(path) -> SigResult-like object.
     #>
     param([string]$Path, [hashtable]$Cache, [scriptblock]$Verifier)
@@ -491,15 +493,16 @@ function Get-STSignature {
     if (-not $fi.Exists) { return $null }
     $key = $fi.FullName.ToLowerInvariant()
     $ticks = $fi.LastWriteTimeUtc.Ticks; $len = $fi.Length
+    $stamp = if ('SpyCut.Core.FileStamp' -as [type]) { [SpyCut.Core.FileStamp]::Get($fi.FullName) } else { $null }
     if ($Cache.ContainsKey($key)) {
         $c = $Cache[$key]
-        if ([int64]$c.lastWriteTicks -eq $ticks -and [int64]$c.length -eq $len) { return $c }
+        if ([int64]$c.lastWriteTicks -eq $ticks -and [int64]$c.length -eq $len -and [string](Get-P $c 'stamp' '') -eq [string]$stamp) { return $c }
     }
     $rec = ConvertTo-STSigRecord (& $Verifier $fi.FullName)
     $entry = [pscustomobject]@{
         path = $fi.FullName; lastWriteTicks = $ticks; length = $len; status = $rec.status; kind = $rec.kind
         signer = $rec.signer; subject = $rec.subject; thumbprint = $rec.thumbprint; code = $rec.code
-        verifiedUtc = [datetime]::UtcNow.ToString('o'); ms = $rec.ms
+        verifiedUtc = [datetime]::UtcNow.ToString('o'); ms = $rec.ms; stamp = $stamp
     }
     $Cache[$key] = $entry
     return $entry
@@ -794,11 +797,15 @@ function Invoke-STDiscovery {
                 if (-not $detected) { continue }
             }
             $pats = New-Object System.Collections.Generic.List[string]
+            $dirs = New-Object System.Collections.Generic.List[string]
             foreach ($u in $ctx) {
                 $tk = New-STTokens -Machine $Machine -Folders $(if ($u) { $u.Folders } else { $null })
                 foreach ($x in @($r.executables)) { $e = Expand-STTokens $x $tk; if ($e -and -not ($pats -contains $e)) { $pats.Add($e) } }
+                foreach ($x in @(Get-P $r 'folders' @())) { $e = Expand-STTokens $x $tk; if ($e -and -not ($dirs -contains $e)) { $dirs.Add($e) } }
             }
             $readers.Add([pscustomobject]@{
+                # folders: the only places this reader may read ($null = everywhere)
+                folders = $(if (Test-P $r 'folders') { , $dirs.ToArray() } else { $null })
                 id = $r.id; name = $r.name; kind = (Get-P $r 'kind' 'system'); source = $grp.Source
                 accepted = ($grp.Source -eq 'system'); signers = @($r.signers); patterns = $pats.ToArray()
                 found = (Resolve-STExecutables -Patterns $pats -Signers @($r.signers) -SigCache $SigCache -Verifier $Verifier -WritableTest $WritableTest)

@@ -7,7 +7,7 @@
     A quarantined file is moved to %ProgramData%\SpyCut\quarantine\<sha256>.bin (SYSTEM +
     Administrators only, Deny Execute, owner Administrators), so no scheduled task, service, Run key or
     watchdog can start it again. The move goes through one handle (see QuarantineOps.MoveByHandle).
-    If the file is locked: Deny Execute in place + move at the next reboot.
+    If the file is locked: Deny Execute in place; the watchdog retries the move every 5 minutes.
 #>
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
@@ -28,6 +28,7 @@ function Get-STImageFacts {
         $fi = New-Object IO.FileInfo $Image
         $si = New-Object SpyCut.Core.SigInfo
         $si.Ticks = $fi.LastWriteTimeUtc.Ticks; $si.Length = $fi.Length; $si.Status = [string]$r.Status; $si.Signer = $r.SignerName; $si.UserWritable = $f.UserWritable
+        if ($si.Status -eq 'NotSigned') { try { $si.Sha256 = (Get-FileHash -LiteralPath $Image -Algorithm SHA256 -ErrorAction Stop).Hash } catch { } }      # compared with a pin
         foreach ($id in @($Filter.MatchProcess($Image))) { if ([SpyCut.Core.SigCache]::IsTrusted($si, $Filter.GetPrincipal($id))) { $f.Whitelisted = $true; break } }
     }
     return $f
@@ -51,7 +52,7 @@ function Get-STZoneIdentifier {
 function Invoke-STQuarantine {
     <#
         Quarantines $Image if eligible. Returns a record for state.json and the report:
-        status = quarantined | locked (deny-execute + move at reboot) | not eligible | would quarantine | gone | failed.
+        status = quarantined | locked (deny-execute in place, move retried) | not eligible | would quarantine | gone | failed.
     #>
     param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, $Filter, [switch]$Test, [string[]]$ProtectedRoots,
           [int]$LockedRetries = 3, [int]$LockedRetryMs = 300)

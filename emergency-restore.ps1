@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 # ---- Contract with the lockdown code (milestone 3 must keep these; see docs/DECISIONS.md D19) ----
 $script:Product = 'SpyCut'
 $script:FirewallGroup = 'SpyCut'           # Grouping of every lockdown firewall rule
-$script:MutexName = 'Global\SpyCut.Data'  # same lock as Invoke-STLocked in Common.psm1
+$script:LockFile = '.lock'                  # in data\, opened without sharing: same lock as Invoke-STLocked in Common.psm1
 $script:ProfileNames = @{ 1 = 'Domain'; 2 = 'Private'; 4 = 'Public' }   # NET_FW_PROFILE2_*
 # Keys of every WFP filter SpyCut may add (SpyCut.Core.WfpIds.AllFilters, src/Core/Wfp.cs; D51).
 $script:WfpFilterKeys = @(
@@ -114,12 +114,28 @@ function Save-ERJson($Object, [string]$Path) {
 function Invoke-ERLocked([scriptblock]$Script) {
     # Best effort: if the lock cannot be had in 10 s, go ahead anyway. Getting the user back
     # online matters more than a perfectly serialized state.json write.
-    $m = $null; $got = $false
-    try {
-        $m = New-Object Threading.Mutex($false, $script:MutexName)
-        try { $got = $m.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $got = $true }
-    } catch { }
-    try { return (& $Script) } finally { if ($got) { $m.ReleaseMutex() }; if ($m) { $m.Dispose() } }
+    $dir = (Get-ERPaths).Data
+    $fs = $null
+    for ($i = 0; $i -lt 200 -and -not $fs -and [IO.Directory]::Exists($dir); $i++) {
+        try { $fs = New-Object IO.FileStream((Join-Path $dir $script:LockFile), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+        catch [IO.IOException] { Start-Sleep -Milliseconds 50 }
+        catch { break }
+    }
+    try { return (& $Script) } finally { if ($fs) { $fs.Dispose() } }
+}
+
+function Get-ERStateForUpdate([string]$Path, [string]$Utc) {
+    <#
+        state.json to write to. Damaged: set aside and replaced by a new one; missing: a new one. The watcher keeps
+        blocking while the file does not say that the lockdown ended, so "no usable file" must become one.
+    #>
+    if ([IO.File]::Exists($Path)) {
+        $s = $null
+        try { $s = Read-ERJson $Path } catch [IO.IOException] { throw } catch { }
+        if ($s -is [Management.Automation.PSCustomObject]) { return $s }
+        try { [IO.File]::Move($Path, "$($Path -replace '\.json$', '').damaged-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')).json") } catch { }
+    }
+    return [pscustomobject][ordered]@{ schemaVersion = 1; armed = @(); recoveredUtc = $Utc; recoveredFrom = 'emergency-restore' }
 }
 
 function Get-ERLockdownRecord {
@@ -159,10 +175,11 @@ function Select-ERLockdownRules {
 }
 
 function Set-ERStateRestored {
-    <# Marks the lockdown ended and clears the hotlist. Returns $true if something changed. #>
-    param($State, [string]$Utc)
+    <# Marks the lockdown ended (-Always: also without a record) and clears the hotlist. Returns $true if something changed. #>
+    param($State, [string]$Utc, [switch]$Always)
     $changed = $false
     $l = Get-ERProp $State 'lockdown'
+    if ($Always -and ($null -eq $l -or $l -is [string])) { $l = [pscustomobject]@{}; $State | Add-Member -NotePropertyName lockdown -NotePropertyValue $l -Force }
     if ($null -ne $l -and $l -isnot [string]) {
         $l | Add-Member -NotePropertyName active -NotePropertyValue $false -Force
         $l | Add-Member -NotePropertyName endedUtc -NotePropertyValue $Utc -Force
@@ -276,13 +293,15 @@ function Invoke-EmergencyRestore {
     }
 
     # ---- 2. state first: while the record says "active", the watcher blocks every undo again
-    if ($installed -and $state) {
+    if ($installed -and (Test-Path -LiteralPath $paths.Data)) {
         Step 'Marking the lockdown as ended (first, so SpyCut does not block the network again)'
         try {
             Invoke-ERLocked {
-                $s = Read-ERJson $paths.State        # re-read under the lock
-                if ($s -and (Set-ERStateRestored -State $s -Utc $utc)) {
-                    if ($PSCmdlet.ShouldProcess($paths.State, 'mark lockdown ended, clear hotlist')) { Save-ERJson $s $paths.State }
+                if ($PSCmdlet.ShouldProcess($paths.State, 'mark lockdown ended, clear hotlist')) {
+                    $now = [datetime]::UtcNow.ToString('o')           # not the start of this script: the guard may have been armed since
+                    $s = Get-ERStateForUpdate $paths.State $now       # re-read under the lock
+                    [void](Set-ERStateRestored -State $s -Utc $now -Always)
+                    Save-ERJson $s $paths.State
                 }
             }
             Ok 'state.json updated.'

@@ -45,11 +45,11 @@ $stats = Invoke-STLocked {
     }
     Save-STJson -InputObject $cfg -Path $paths.Config
 
-    $state = Read-STJson $paths.State
-    if (-not $state) { return $null }        # discovery-only install (no arming state yet)
+    if (-not [IO.File]::Exists($paths.State)) { return $null }        # discovery-only install, or lost: the watchdog writes a new one
+    $state = Open-STState
     $losses = @{}
     if ($state.PSObject.Properties['saclLosses'] -and $state.saclLosses) { foreach ($p in $state.saclLosses.PSObject.Properties) { $losses[$p.Name] = [int]$p.Value } }
-    $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses
+    $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses -Recovered (Test-STStateRecovered $state)
     $state.armed = $r.Armed
     $state | Add-Member -NotePropertyName saclLosses -NotePropertyValue ([pscustomobject]$r.Losses) -Force
     Save-STJson -InputObject $state -Path $paths.State
@@ -60,6 +60,18 @@ if ($stats) {
     Write-STLog INFO ("rediscovery: {0} app instance(s) ready; SACLs armed={1} rearmed={2} removed={3} failed={4}" -f $ready, $stats.armed, $stats.rearmed, $stats.removed, $stats.failed)
 } else { Write-STLog INFO "rediscovery: $ready app instance(s) ready" }
 Write-Host (Format-STDiscoverySummary $cfg.discovery)
+# Apps this pass would have dropped although their data is still there: they stay protected (Merge-STDiscovery).
+foreach ($k in @($cfg.discovery.carriedOver)) { if ($k) { Write-STLog WARN "rediscovery: $($k.name) stays protected from the last discovery (this one said $($k.status): $($k.reason))" } }
+# None of its program files can be verified any more: an update by a new publisher, or something replaced them.
+$odd = @(@($cfg.discovery.carriedOver) | Where-Object { $_ -and $_.isNew -and $_.status -eq 'unverifiable' })
+if ($odd.Count) {
+    try {
+        Import-Module (Join-Path $PSScriptRoot 'src\Response.psm1') -Force -DisableNameChecking
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq (Get-STSid System)) { Enable-STIncidentOutputs -Desktop -EventLog -MessageBox } else { Enable-STIncidentOutputs -EventLog }
+        Write-STSystemAlert "SpyCut can no longer verify the program files of: $((@($odd | ForEach-Object { $_.name }) | Select-Object -Unique) -join ', ')." (@($odd | ForEach-Object { "$($_.name): $($_.reason)" }) +
+            @('Its data stays protected, so the app itself may now be stopped when it opens its own data.', 'If you did not just update or reinstall it, its files may have been replaced: reinstall it from the vendor''s site.')) -Health | Out-Null
+    } catch { Write-STLog WARN "alert not written: $_" }
+}
 if ($stats) { Write-Host ("SACLs: {0} newly armed, {1} re-armed, {2} removed, {3} failed." -f $stats.armed, $stats.rearmed, $stats.removed, $stats.failed) }
 
 # Restore shortcut for logged-on users who do not have it (new profile, deleted by mistake).

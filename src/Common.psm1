@@ -199,27 +199,79 @@ function Test-STInstallerAlive {
 # ------------------------------------------------------------------ cross-process lock
 function Invoke-STLocked {
     <#
-        Runs $Script while holding a machine-wide mutex, so install, rediscover, the watchdog and
-        the watcher never read-modify-write config/state/sigcache at the same time. The mutex
-        is accessible to SYSTEM and Administrators only.
+        Runs $Script while holding the machine-wide data lock, so install, rediscover, the watchdog and
+        the watcher never read-modify-write config/state/sigcache at the same time.
+        The lock is data\.lock, opened without sharing: only SYSTEM and Administrators can reach that folder.
+        (Until 0.6.0 it was a named mutex; any program can create a "Global\..." name first and hold it, D53.)
+        Windows releases it when the holder exits. A nested call on the same thread runs at once. Without a data
+        folder there is nothing to protect yet (or any more), and the script just runs.
     #>
     param([Parameter(Mandatory)][scriptblock]$Script, [int]$TimeoutMs = 60000)
-    $sec = New-Object Security.AccessControl.MutexSecurity
-    foreach ($s in $script:Sid.System, $script:Sid.Administrators) {
-        $sec.AddAccessRule((New-Object Security.AccessControl.MutexAccessRule(
-            (New-Object Security.Principal.SecurityIdentifier $s), [Security.AccessControl.MutexRights]::FullControl, 'Allow')))
+    $dir = (Get-STPaths).Data
+    # Process-wide, not in this module: every script and module may have its own instance of Common.psm1.
+    $key = 'SpyCut.DataLock|' + $dir.ToLowerInvariant()
+    $me = [Threading.Thread]::CurrentThread.ManagedThreadId
+    if ([AppDomain]::CurrentDomain.GetData($key) -eq $me) { return (& $Script) }
+    $fs = $null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ([IO.Directory]::Exists($dir)) {
+        try { $fs = New-Object IO.FileStream((Join-Path $dir '.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); break }
+        catch [IO.IOException] { if ($sw.ElapsedMilliseconds -ge $TimeoutMs) { throw 'Timed out waiting for the SpyCut data lock.' } }
+        Start-Sleep -Milliseconds 20
     }
-    $created = $false
-    $m = New-Object Threading.Mutex($false, 'Global\SpyCut.Data', [ref]$created, $sec)
-    $got = $false
     try {
-        try { $got = $m.WaitOne($TimeoutMs) } catch [Threading.AbandonedMutexException] { $got = $true }
-        if (-not $got) { throw 'Timed out waiting for the SpyCut data lock.' }
+        if ($fs) { [AppDomain]::CurrentDomain.SetData($key, $me) }
         return (& $Script)
     } finally {
-        if ($got) { $m.ReleaseMutex() }
-        $m.Dispose()
+        if ($fs) { [AppDomain]::CurrentDomain.SetData($key, $null); $fs.Dispose() }
     }
+}
+
+# ------------------------------------------------------------------ state.json
+function Open-STState {
+    <#
+        state.json for a read-modify-write (call it inside Invoke-STLocked). A damaged file is set aside as
+        state.damaged-<utc>.json; damaged or missing, the caller gets a new state marked recoveredUtc, so every
+        writer (a lockdown, a restore) still works. The caller saves it.
+    #>
+    $p = (Get-STPaths).State
+    $why = $null; $s = $null
+    if (-not [IO.File]::Exists($p)) { $why = 'missing' }
+    else {
+        $t = Read-STText $p
+        try { $s = $t | ConvertFrom-Json } catch { $s = $null }
+        if ($null -eq $s -or $s -isnot [Management.Automation.PSCustomObject]) {
+            $why = 'damaged'; $s = $null
+            $aside = Join-Path (Split-Path -Parent $p) ('state.damaged-{0:yyyyMMdd-HHmmss-fff}.json' -f [datetime]::UtcNow)
+            try { [IO.File]::Move($p, $aside); $why = "damaged (kept as $(Split-Path -Leaf $aside))" } catch { }
+        }
+    }
+    if ($why) {
+        Write-STLog WARN "state.json was $why; starting a new one"
+        $s = [pscustomobject][ordered]@{ schemaVersion = 1; armed = @(); recoveredUtc = [datetime]::UtcNow.ToString('o'); recoveredFrom = $why }
+    }
+    if (-not $s.PSObject.Properties['armed']) { $s | Add-Member -NotePropertyName armed -NotePropertyValue @() }
+    return $s
+}
+
+function Test-STStateRecovered {
+    <# True if the list of what SpyCut changed was lost once: an audit entry identical to ours then counts as ours. #>
+    param($State)
+    return [bool]($State -and $State.PSObject.Properties['recoveredUtc'] -and $State.recoveredUtc)
+}
+
+# ------------------------------------------------------------------ interpreters and copy tools
+function Test-STRunsAnything {
+    <#
+        Is the image an interpreter, a LOLBin or a copy tool, by its file name or (a renamed copy) by the original
+        name in its version resource? Whitelisting one would whitelist whatever starts it. -File: where the image is
+        now, if not at -Image (quarantine). Needs the C# core.
+    #>
+    param([Parameter(Mandatory)][string]$Image, [string]$File)
+    if (-not $File) { $File = $Image }
+    $orig = $null
+    try { if ([IO.File]::Exists($File)) { $orig = [Diagnostics.FileVersionInfo]::GetVersionInfo($File).OriginalFilename } } catch { }
+    return [SpyCut.Core.Policy]::RunsAnything($Image, $orig)
 }
 
 # ------------------------------------------------------------------ privilege

@@ -65,6 +65,7 @@ param(
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+$watcherStopped = $false      # read by the trap below, which also catches errors from before it
 
 if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'Run this with Windows PowerShell 5.1 (powershell.exe), not PowerShell 7.'
@@ -125,7 +126,6 @@ Set-InstallMarker
 # If anything below fails after the running watcher was stopped, start it again before giving up: a failed
 # reinstall must not leave the PC unwatched until the watchdog notices. (A closed window or Ctrl+C skips
 # this; the watchdog then ignores the marker of the dead installer and restarts the watcher at its next run.)
-$watcherStopped = $false
 trap {
     if ($watcherStopped) {
         Remove-Item -LiteralPath $installMarker -Force -ErrorAction SilentlyContinue
@@ -229,8 +229,9 @@ if ($tools.Count) { Write-Warn "remote-access tools found: $($tools -join ', ').
 Write-Host '  If the firewall cannot be used, the fallback disables network adapters: then NO exemption works, -KeepRdpFromLan included.'
 
 Write-Step 'Pre-creating the lockdown firewall rules (disabled)'
-$state0 = Read-STJson $paths.State
-$lockActive = Test-STLockdownActive $state0
+$state0 = $null
+try { $state0 = Read-STJson $paths.State } catch { Write-Warn "state.json is damaged ($($_.Exception.Message)); a new one will be written." }
+$lockActive = if ($state0) { Test-STLockdownActive $state0 } else { Test-STLockdownInPlace $null }
 try {
     $specs = Get-STFirewallRuleSpecs -KeepRdpFromLan:([bool]$resp.keepRdpFromLan)
     $resp.firewallRules = @(Install-STFirewallRules -Specs $specs -Enabled:$lockActive)
@@ -305,8 +306,8 @@ $armResult = Invoke-STLocked {
     Save-STJson -InputObject $cfg -Path $paths.Config
     Export-STSigCache -Cache $cache -Path $paths.SigCache
 
-    $state = Read-STJson $paths.State
-    if (-not $state) { $state = [pscustomobject]@{ schemaVersion = 1; armed = @(); saclLosses = [pscustomobject]@{} } }
+    if ($previous -or [IO.File]::Exists($paths.State)) { [void](Repair-STState); $state = Open-STState }      # lost or damaged: a new one that knows it
+    else { $state = [pscustomobject]@{ schemaVersion = 1; armed = @(); saclLosses = [pscustomobject]@{} } }
     if ($sourceCreated) { $state | Add-Member -NotePropertyName eventSourceCreated -NotePropertyValue $true -Force }
 
     Write-Step 'Turning on File System + Process Creation auditing and command-line logging'
@@ -334,7 +335,7 @@ $armResult = Invoke-STLocked {
 
     Write-Step 'Adding audit SACLs to the discovered files and folders'
     $losses = @{}
-    $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses
+    $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses -Recovered (Test-STStateRecovered $state)
     $state.armed = $r.Armed
     $state | Add-Member -NotePropertyName installedUtc -NotePropertyValue $cfg.installedUtc -Force
     $state | Add-Member -NotePropertyName restoreShortcuts -NotePropertyValue @($shortcuts | Where-Object { $_.ok } | ForEach-Object { [pscustomobject]@{ userSid = $_.userSid; path = $_.path } }) -Force

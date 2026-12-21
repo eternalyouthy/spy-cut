@@ -45,8 +45,18 @@ namespace SpyCut.Core
         public string[] Signers;
         /// <summary>App principals only: a web browser (catalog category browser-*). Only a browser reading another browser's data is a low-severity cross-app read.</summary>
         public bool Browser;
-        /// <summary>User whitelist only: exact versions (LastWriteTimeUtc ticks, length) of an unsigned image the user confirmed.</summary>
-        public List<KeyValuePair<long, long>> Pins = new List<KeyValuePair<long, long>>();
+        /// <summary>User whitelist only: exact versions of an unsigned image the user confirmed.</summary>
+        public List<Pin> Pins = new List<Pin>();
+        /// <summary>Global readers only: folders (wildcards per path segment) this reader may read; empty = everything.</summary>
+        public List<Regex> Scopes = new List<Regex>();
+    }
+
+    public sealed class Pin
+    {
+        public long Ticks;        // LastWriteTimeUtc
+        public long Length;
+        public string Sha256;     // null: recorded without a hash (older entries)
+        public bool SameVersion(SigInfo s) { return s != null && Ticks == s.Ticks && Length == s.Length; }
     }
 
     public sealed class TargetHit
@@ -78,9 +88,14 @@ namespace SpyCut.Core
         public string Signer;
         public bool UserWritable;
         public DateTime VerifiedUtc;
+        public string Stamp;      // FileStamp: volume, file ID, last USN; "" = unknown (written by an older version): never fresh
+        public string Sha256;     // unsigned images only (compared with the user's pin)
     }
 
-    /// <summary>Signature cache keyed by path; an entry is only used while (LastWriteTimeUtc, Length) still match.</summary>
+    /// <summary>
+    /// Signature cache keyed by path; an entry is only used while timestamp, size and FileStamp still match. A user
+    /// who overwrites a program can restore the first two, not the USN in the third.
+    /// </summary>
     public sealed class SigCache
     {
         readonly ConcurrentDictionary<string, SigInfo> _map = new ConcurrentDictionary<string, SigInfo>(StringComparer.OrdinalIgnoreCase);
@@ -88,14 +103,22 @@ namespace SpyCut.Core
 
         public int Count { get { return _map.Count; } }
 
+        /// <summary>An entry for the file as it is now.</summary>
         public void Set(string path, long ticks, long length, string status, string signer, bool userWritable)
         {
-            _map[path] = new SigInfo { Ticks = ticks, Length = length, Status = status, Signer = string.IsNullOrEmpty(signer) ? null : signer, UserWritable = userWritable, VerifiedUtc = DateTime.UtcNow };
+            Set(path, ticks, length, status, signer, userWritable, FileStamp.Get(path), null);
+        }
+
+        /// <summary>An entry loaded from sigcache.json, with the stamp recorded when it was verified.</summary>
+        public void Set(string path, long ticks, long length, string status, string signer, bool userWritable, string stamp, string sha256)
+        {
+            _map[path] = new SigInfo { Ticks = ticks, Length = length, Status = status, Signer = string.IsNullOrEmpty(signer) ? null : signer, UserWritable = userWritable, VerifiedUtc = DateTime.UtcNow,
+                                       Stamp = stamp ?? "", Sha256 = string.IsNullOrEmpty(sha256) ? null : sha256 };
         }
 
         public SigInfo Get(string path) { SigInfo s; return _map.TryGetValue(path, out s) ? s : null; }
 
-        /// <summary>The entry, only if the file still has the cached timestamp and size.</summary>
+        /// <summary>The entry, only if the file still has the cached timestamp, size and stamp.</summary>
         public SigInfo GetFresh(string path)
         {
             SigInfo s;
@@ -104,6 +127,7 @@ namespace SpyCut.Core
             {
                 var fi = new FileInfo(path);
                 if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != s.Ticks || fi.Length != s.Length) return null;
+                if (string.IsNullOrEmpty(s.Stamp) || s.Stamp != FileStamp.Get(path)) return null;
             }
             catch { return null; }
             return s;
@@ -115,11 +139,14 @@ namespace SpyCut.Core
             var fi = new FileInfo(path);
             if (!fi.Exists) return null;
             long t = fi.LastWriteTimeUtc.Ticks, l = fi.Length;
+            string stamp = FileStamp.Get(path);
             SigResult r = Authenticode.Verify(path);
             bool uw = Acl.IsUserWritable(path);
+            string sha = null;
+            if (r.Status.ToString() == "NotSigned") { try { sha = Hotlist.Sha256Of(path, long.MaxValue); } catch { } }
             fi.Refresh();
-            if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != t || fi.Length != l) return null;
-            var s = new SigInfo { Ticks = t, Length = l, Status = r.Status.ToString(), Signer = r.SignerName, UserWritable = uw, VerifiedUtc = DateTime.UtcNow };
+            if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != t || fi.Length != l || stamp == null || stamp != FileStamp.Get(path)) return null;
+            var s = new SigInfo { Ticks = t, Length = l, Status = r.Status.ToString(), Signer = r.SignerName, UserWritable = uw, VerifiedUtc = DateTime.UtcNow, Stamp = stamp, Sha256 = sha };
             _map[path] = s;
             _dirty.Enqueue(path);
             return s;
@@ -131,6 +158,14 @@ namespace SpyCut.Core
             var l = new List<string>(); string p;
             while (_dirty.TryDequeue(out p)) if (!l.Contains(p)) l.Add(p);
             return l.ToArray();
+        }
+
+        /// <summary>The entry has no hash, but a pin of this principal needs one to be compared: verify the file (again).</summary>
+        public static bool NeedsHash(SigInfo s, Principal p)
+        {
+            if (s == null || p == null || p.Kind != "user" || s.Status != "NotSigned" || s.Sha256 != null) return false;
+            foreach (var pin in p.Pins) if (pin.SameVersion(s) && pin.Sha256 != null) return true;
+            return false;
         }
 
         public static bool IsTrusted(SigInfo s, Principal p)
@@ -145,7 +180,7 @@ namespace SpyCut.Core
             // A user entry with pins means "only these versions", wherever the file lives.
             if (p.Kind == "user" && p.Pins != null && p.Pins.Count > 0)
             {
-                foreach (var pin in p.Pins) if (pin.Key == s.Ticks && pin.Value == s.Length) return true;
+                foreach (var pin in p.Pins) if (pin.SameVersion(s) && (pin.Sha256 == null || string.Equals(pin.Sha256, s.Sha256, StringComparison.OrdinalIgnoreCase))) return true;
                 return false;
             }
             // An entry that names its signers never trusts an unsigned file, even in an admin-only folder:
@@ -181,6 +216,8 @@ namespace SpyCut.Core
 
         /// <summary>Number of names (hard links) of a file; -1 if it no longer exists. Replaceable for tests.</summary>
         public Func<string, int> LinkCounter = FileLinks.Count;
+        /// <summary>What a file under a harmless name really is; null = nothing sensitive. Replaceable for tests.</summary>
+        public Func<string, string> Probe = ContentProbe.Look;
 
         public TargetFilter() : this(new SigCache()) { }
         public TargetFilter(SigCache cache) { Cache = cache ?? new SigCache(); }
@@ -202,12 +239,32 @@ namespace SpyCut.Core
             if (p != null && p.Kind == "app") p.Browser = true;
         }
 
-        /// <summary>User whitelist: trust this exact version (timestamp + size) of an unsigned image.</summary>
-        public void AddPin(int principal, long ticks, long length)
+        /// <summary>User whitelist: trust this exact version (timestamp + size, and the hash if known) of an unsigned image.</summary>
+        public void AddPin(int principal, long ticks, long length) { AddPin(principal, ticks, length, null); }
+        public void AddPin(int principal, long ticks, long length, string sha256)
         {
             var p = GetPrincipal(principal);
             if (p == null || p.Kind != "user" || ticks <= 0 || length < 0) return;
-            p.Pins.Add(new KeyValuePair<long, long>(ticks, length));
+            p.Pins.Add(new Pin { Ticks = ticks, Length = length, Sha256 = string.IsNullOrEmpty(sha256) ? null : sha256 });
+        }
+
+        /// <summary>Limits a global reader to a folder and everything below it (e.g. OneDrive: what it syncs). Several calls add up.</summary>
+        public void AddScope(int principal, string folder)
+        {
+            var p = GetPrincipal(principal);
+            if (p == null || p.Kind != "reader" || string.IsNullOrEmpty(folder)) return;
+            string rx = "^" + Regex.Escape(folder.TrimEnd('\\')).Replace(@"\*", @"[^\\]*").Replace(@"\?", @"[^\\]") + @"\\";
+            p.Scopes.Add(new Regex(rx, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled));
+        }
+
+        /// <summary>A global reader (system, accepted third-party, user whitelist) that may read this object.</summary>
+        bool ReadsAll(int id, string obj)
+        {
+            if (!_global.Contains(id)) return false;
+            var p = _principals[id];
+            if (p.Scopes.Count == 0) return true;
+            foreach (var s in p.Scopes) if (obj != null && s.IsMatch(obj)) return true;
+            return false;
         }
 
         /// <summary>Executable path pattern for a principal; * and ? never cross a backslash.</summary>
@@ -361,23 +418,27 @@ namespace SpyCut.Core
             bool filteredOut; TargetHit folder;
             d.Target = MatchObject(d.ObjectName, out filteredOut, out folder);
             int[] procs = MatchProcess(d.Image);
+            SigInfo sig = procs.Length > 0 ? Cache.GetFresh(d.Image) : null;
+            string disguised = null;
             if (filteredOut)
             {
                 // A file in an armed folder whose name is not sensitive. The folder's own app and the global
-                // readers touch such files all the time: drop. Anyone else: a hard link to a credential store
-                // created inside the folder (it shares the store's SACL and can have any name) is exactly
-                // this case, so look at the file: more than one name, or already gone again, is an alert.
-                foreach (int id in procs) if (_global.Contains(id) || (folder != null && folder.Owner == id) || ReadsFor(id, folder)) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+                // readers (verified, not just their path) touch such files all the time: drop. Anyone else: a
+                // credential store can have any name here, as a hard link or simply renamed (both keep the audit
+                // entry), so look at the file: more than one name, gone again, or the content of a credential
+                // store makes it a read of protected data, judged below like any other.
+                foreach (int id in procs)
+                    if ((ReadsAll(id, d.ObjectName) || (folder != null && folder.Owner == id) || ReadsFor(id, folder)) && sig != null && SigCache.IsTrusted(sig, _principals[id]))
+                    { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 int links = LinkCounter != null ? LinkCounter(d.ObjectName) : 1;
-                if (links == 1) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+                string what = links == 1 && Probe != null ? Probe(d.ObjectName) : null;
+                if (links == 1 && what == null) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 d.Target = folder;
-                d.Verdict = Verdict.Alert;
-                d.Reason = links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
-                                     : "read a file in an armed folder that was gone right after (a hard link deleted after use?)";
-                return d;
+                disguised = links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
+                          : links < 1 ? "read a file in an armed folder that was gone right after (a renamed file or a hard link, deleted after use?)"
+                          : "read " + what + " under another name in an armed folder (renamed to hide the read?)";
             }
 
-            SigInfo sig = procs.Length > 0 ? Cache.GetFresh(d.Image) : null;
             TargetHit tree = d.Target == null ? OwnerTreeOf(d.ObjectName) : null;
 
             // 1) the owning app, a system/accepted reader or a user-whitelisted image
@@ -387,10 +448,11 @@ namespace SpyCut.Core
                 // Outside every target (hard link elsewhere, another tool's SACL) only the global readers are
                 // trusted silently; a known app reading it is reported as cross-app below. Exception: a file
                 // below the app's own armed folder (moved there with its audit entry) is the app's own data.
-                bool allowed = _global.Contains(id) || (d.Target != null && d.Target.Owner == id) || (tree != null && tree.Owner == id)
+                bool allowed = ReadsAll(id, d.ObjectName) || (d.Target != null && d.Target.Owner == id) || (tree != null && tree.Owner == id)
                                || ReadsFor(id, d.Target) || ReadsFor(id, tree);
                 if (!allowed) continue;
                 anyAllowedPath = true;
+                if (SigCache.NeedsHash(sig, _principals[id])) { sig = null; break; }       // verified without a hash: check again
                 if (sig != null && SigCache.IsTrusted(sig, _principals[id]))
                 {
                     d.Verdict = Verdict.Allowed; d.MatchedPrincipal = _principals[id].Key; d.Reason = "trusted " + _principals[id].Kind;
@@ -428,7 +490,7 @@ namespace SpyCut.Core
             if (anyApp && sig == null) { d.Verdict = Verdict.NeedsVerify; d.Reason = "known app path (cross-app), signature not cached"; return d; }
 
             d.Verdict = Verdict.Alert;
-            d.Reason = d.Target == null
+            d.Reason = disguised != null ? disguised : d.Target == null
                 ? "an audited file was read through a name that is not in the target list (hardlink, alias or another tool's SACL)"
                 : (string.IsNullOrEmpty(d.Image) ? "process image unknown" : "process is not whitelisted for this data");
             return d;

@@ -291,10 +291,14 @@ function Sync-STReportShortcutsForSessions {
 }
 
 function Remove-STReportShortcuts {
-    <# Removes recorded "SpyCut reports" shortcuts plus any of that name on a user Desktop - only if it opens a SpyCut report folder. #>
-    param([object[]]$Records = @())
+    <#
+        Removes recorded "SpyCut reports" shortcuts plus any of that name on a user Desktop - only if it opens a SpyCut report folder.
+        $Targets: tests pass their own (or none), so a test run never reaches the real Desktops of an installed SpyCut.
+    #>
+    param([object[]]$Records = @(), [object[]]$Targets)
+    if (-not $PSBoundParameters.ContainsKey('Targets')) { $Targets = @(Get-STShortcutTargets -Name $script:ReportsShortcutName) }
     $paths = @($Records | Where-Object { $_ -and (Get-Prop $_ 'path') } | ForEach-Object { [string]$_.path })
-    $paths += @(Get-STShortcutTargets -Name $script:ReportsShortcutName | Where-Object { $_.path } | ForEach-Object { $_.path })
+    $paths += @($Targets | Where-Object { $_ -and $_.path } | ForEach-Object { [string]$_.path })
     $out = @()
     foreach ($p in ($paths | Select-Object -Unique)) {
         if (-not (Test-STOurReportsShortcut $p)) { continue }
@@ -318,13 +322,25 @@ function Remove-STRestoreShortcuts {
 
 # ------------------------------------------------------------------ alert history + quarantine list
 function Get-STAlertHistory {
-    <# Alert reports (JSON next to TXT) in the install folder, newest first. Unreadable files are listed as such. #>
+    <#
+        Alert reports in the install folder, newest first. Unreadable files are listed as such. A .txt without its
+        .json is a tamper / health alert (Write-STSystemAlert): kind 'tamper', no program to act on.
+    #>
     param([string]$ReportsDir = (Get-STPaths).Reports, [int]$Max = 100)
     if (-not (Test-Path -LiteralPath $ReportsDir)) { return @() }
     $out = @()
-    $files = @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First $Max)
+    $all = @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*.*' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.json', '.txt' })
+    $json = @{}; foreach ($f in $all) { if ($f.Extension -eq '.json') { $json[$f.BaseName] = 1 } }
+    $files = @($all | Where-Object { $_.Extension -eq '.json' -or -not $json.ContainsKey($_.BaseName) } | Sort-Object BaseName -Descending | Select-Object -First $Max)
     foreach ($f in $files) {
-        $id = [IO.Path]::GetFileNameWithoutExtension($f.Name)
+        $id = $f.BaseName
+        if ($f.Extension -eq '.txt') {
+            $title = ''
+            try { $title = [string](@((Read-STText $f.FullName) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Skip 2 -First 1)[0]) } catch { }
+            $out += [pscustomobject][ordered]@{ id = $id; utc = $f.CreationTimeUtc.ToString('o'); severity = 'tamper'; mode = ''; kind = 'tamper'; verdict = $(if ($title) { $title } else { 'SpyCut system alert (see the report)' })
+                image = $null; signature = $null; sha256 = $null; armed = $false; quarantine = @(); txt = $f.FullName; json = $null; error = $null }
+            continue
+        }
         $txt = Join-Path $ReportsDir "$id.txt"
         $rec = [ordered]@{ id = $id; utc = $null; severity = $null; mode = $null; kind = $null; verdict = $null; image = $null; signature = $null
                            sha256 = $null; armed = $false; quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $f.FullName; error = $null }
@@ -384,10 +400,13 @@ function Get-STFalsePositivePolicy {
           Valid + signer   -> path + signer (typed confirmation only if the folder is user-writable)
           NotSigned        -> path + pinned version (always the typed confirmation)
           anything else    -> refused (an invalid signature means the file was changed after signing)
+        Refused whatever its signature: a program that runs or copies what it is told (-RunsAnything, see
+        Test-STRunsAnything). -Changed: the file is not the one the alert was about; always the typed confirmation.
     #>
-    param([string]$SigStatus, [string]$Signer, [bool]$UserWritable, [bool]$FileMissing)
+    param([string]$SigStatus, [string]$Signer, [bool]$UserWritable, [bool]$FileMissing, [bool]$RunsAnything, [bool]$Changed)
     $r = [ordered]@{ Allowed = $false; NeedsConfirmation = $true; Method = 'none'; Reason = $null; Warning = $null }
     if ($FileMissing) { $r.Reason = 'the file no longer exists, so there is nothing to whitelist'; return [pscustomobject]$r }
+    if ($RunsAnything) { $r.Reason = 'it is a script host or system tool that does whatever it is told. Trusting it would let every script on this PC, a password stealer included, read your data'; return [pscustomobject]$r }
     switch ($SigStatus) {
         'Valid' {
             if (-not $Signer) { $r.Reason = 'the signature is valid but the signer could not be read'; break }
@@ -401,6 +420,10 @@ function Get-STFalsePositivePolicy {
                 'Only this exact version is trusted; after any change it is treated as unknown again.'
         }
         default { $r.Reason = "the signature is '$SigStatus'; a file with a broken or unverifiable signature cannot be whitelisted" }
+    }
+    if ($r.Allowed -and $Changed) {
+        $r.NeedsConfirmation = $true
+        $r.Warning = ('The file has CHANGED since this alert: it is not the program that was reported (an update, or something replaced it). ' + [string]$r.Warning).Trim()
     }
     return [pscustomobject]$r
 }
@@ -432,10 +455,15 @@ function Add-STUserWhitelistEntry {
 
 # ------------------------------------------------------------------ state.json
 function Set-STStateRestored {
-    <# D19 contract (as emergency-restore): lockdown inactive + endedUtc + endedBy; hotlist cleared. #>
-    param([Parameter(Mandatory)]$State, [string]$Utc = [datetime]::UtcNow.ToString('o'), [string]$By = 'restore-ui')
+    <#
+        D19 contract (as emergency-restore): lockdown inactive + endedUtc + endedBy; hotlist cleared.
+        -Always: also without a lockdown record. The guard of a lockdown whose record was lost (state.json
+        deleted or damaged) stands down only for a record that says it ended.
+    #>
+    param([Parameter(Mandatory)]$State, [string]$Utc = [datetime]::UtcNow.ToString('o'), [string]$By = 'restore-ui', [switch]$Always)
     $changed = $false
     $l = Get-Prop $State 'lockdown'
+    if ($null -eq $l -and $Always) { $l = [pscustomobject]@{}; $State | Add-Member -NotePropertyName lockdown -NotePropertyValue $l -Force }
     if ($null -ne $l) {
         $l | Add-Member -NotePropertyName active -NotePropertyValue $false -Force
         $l | Add-Member -NotePropertyName endedUtc -NotePropertyValue $Utc -Force
@@ -527,8 +555,8 @@ function Invoke-STNetworkRestore {
     $ended = $false
     try {
         $state = Invoke-STLocked {
-            $s = Read-STJson $paths.State
-            if ($s) { [void](Set-STStateRestored -State $s -By $By); Save-STJson -InputObject $s -Path $paths.State -Depth 12 }
+            $s = Open-STState
+            [void](Set-STStateRestored -State $s -By $By -Always); Save-STJson -InputObject $s -Path $paths.State -Depth 12
             $s
         }
         $ended = $true
@@ -568,12 +596,10 @@ function Invoke-STNetworkRestore {
     }
     try {
         Invoke-STLocked {
-            $s = Read-STJson $paths.State
-            if ($s) {
-                if (-not $ended) { [void](Set-STStateRestored -State $s -By $By) }
-                Add-STRestoreDecision -State $s -Decision (New-STRestoreDecision -Action 'restore network' -IncidentId $IncidentId -Details @($done))
-                Save-STJson -InputObject $s -Path $paths.State -Depth 12
-            }
+            $s = Open-STState
+            if (-not $ended) { [void](Set-STStateRestored -State $s -By $By -Always) }
+            Add-STRestoreDecision -State $s -Decision (New-STRestoreDecision -Action 'restore network' -IncidentId $IncidentId -Details @($done))
+            Save-STJson -InputObject $s -Path $paths.State -Depth 12
         }
     } catch { $problems.Add("state.json: $($_.Exception.Message)") }
     return [pscustomobject]@{ Done = @($done); Problems = @($problems) }
@@ -764,17 +790,21 @@ function Add-STFalsePositiveWhitelist {
         For a pinned (unsigned) entry the signature cache gets the matching entry too, so the watcher
         trusts the file without a suspend/verify cycle. The watcher reloads config.json within ~10 s.
     #>
-    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, [string]$Name, [switch]$Confirmed)
+    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, [string]$Name, [switch]$Confirmed,
+          [string]$ExpectedSha256)       # the file the user was asked about; anything else now at that path is refused
     $paths = Get-STPaths
     if (-not [IO.File]::Exists($Image)) { throw "file not found: $Image" }
     $fi = New-Object IO.FileInfo $Image
+    $stamp = [SpyCut.Core.FileStamp]::Get($Image)
     $sig = [SpyCut.Core.Authenticode]::Verify($Image)
     $uw = [SpyCut.Core.Acl]::IsUserWritable($Image)
-    $pol = Get-STFalsePositivePolicy -SigStatus ([string]$sig.Status) -Signer $sig.SignerName -UserWritable $uw
+    $pol = Get-STFalsePositivePolicy -SigStatus ([string]$sig.Status) -Signer $sig.SignerName -UserWritable $uw -RunsAnything (Test-STRunsAnything -Image $Image)
     if (-not $pol.Allowed) { throw "not whitelisted: $($pol.Reason)" }
     if ($pol.NeedsConfirmation -and -not $Confirmed) { throw 'typed confirmation missing' }
     $sha = (Get-FileHash -LiteralPath $Image -Algorithm SHA256).Hash
     $fi.Refresh()
+    if ($ExpectedSha256 -and $sha -ne $ExpectedSha256) { throw 'the file was replaced while you were deciding; nothing was whitelisted' }
+    if (-not $stamp -or $stamp -ne [SpyCut.Core.FileStamp]::Get($Image)) { throw 'the file is being changed right now; nothing was whitelisted' }
     $entry = New-STUserWhitelistEntry -Image $fi.FullName -Name $Name -Method $pol.Method -Signer $sig.SignerName `
                 -LastWriteTicks $fi.LastWriteTimeUtc.Ticks -Length $fi.Length -Sha256 $sha -IncidentId $IncidentId
     Invoke-STLocked {
@@ -786,6 +816,7 @@ function Add-STFalsePositiveWhitelist {
         $cache[$fi.FullName.ToLowerInvariant()] = [pscustomobject]@{
             path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = [string]$sig.Status; kind = [string]$sig.Kind
             signer = $sig.SignerName; subject = $sig.SignerSubject; thumbprint = $sig.Thumbprint; code = $sig.Code; verifiedUtc = [datetime]::UtcNow.ToString('o'); ms = $null; userWritable = $uw
+            stamp = $stamp; sha256 = $(if ([string]$sig.Status -eq 'NotSigned') { $sha } else { $null })
         }
         Export-STSigCache -Cache $cache -Path $paths.SigCache
     }

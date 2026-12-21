@@ -271,3 +271,40 @@ Describe 'Test-STInstallerAlive' {
         Test-STInstallerAlive $m | Should Be $true
     }
 }
+
+Describe 'Data lock and state.json recovery' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\SpyCut')
+    $paths = Get-STPaths
+    It 'just runs the script while there is no data folder' {
+        Invoke-STLocked { 5 } | Should Be 5
+        Test-Path -LiteralPath $paths.Data | Should Be $false
+    }
+    New-Item -ItemType Directory -Path $paths.Data -Force | Out-Null
+    It 'excludes other holders, times out, allows nested calls and is released afterwards' {
+        $lock = Join-Path $paths.Data '.lock'
+        $h = New-Object IO.FileStream($lock, 'OpenOrCreate', 'ReadWrite', 'None')
+        try { { Invoke-STLocked { 1 } -TimeoutMs 200 } | Should Throw 'Timed out' } finally { $h.Dispose() }
+        Invoke-STLocked { Invoke-STLocked { 7 } -TimeoutMs 200 } -TimeoutMs 200 | Should Be 7
+        { Invoke-STLocked { throw 'inner' } } | Should Throw 'inner'
+        $h = New-Object IO.FileStream($lock, 'Open', 'ReadWrite', 'None'); $h.Dispose()          # free again
+    }
+    It 'cannot be blocked by a program that owns the old mutex name' {
+        $m = $null
+        try { $m = New-Object Threading.Mutex($true, 'Global\SpyCut.Data') } catch { }             # an installed older SpyCut may own it
+        try { Invoke-STLocked { 1 } -TimeoutMs 200 | Should Be 1 } finally { if ($m) { $m.Dispose() } }
+    }
+    It 'sets a damaged state.json aside and hands out a new one that knows it was recovered' {
+        [IO.File]::WriteAllText($paths.State, '{ "armed": [')
+        $s = Open-STState
+        @($s.armed).Count | Should Be 0
+        Test-STStateRecovered $s | Should Be $true
+        Test-Path -LiteralPath $paths.State | Should Be $false
+        @(Get-ChildItem -LiteralPath $paths.Data -Filter 'state.damaged-*.json').Count | Should Be 1
+        [IO.File]::WriteAllText($paths.State, '[]')                                                  # valid JSON, but no state
+        Test-STStateRecovered (Open-STState) | Should Be $true
+        Save-STJson -InputObject ([pscustomobject]@{ schemaVersion = 1; armed = @([pscustomobject]@{ path = 'x' }) }) -Path $paths.State
+        $s = Open-STState
+        Test-STStateRecovered $s | Should Be $false; @($s.armed).Count | Should Be 1
+    }
+    Set-STInstallRootOverride $null
+}

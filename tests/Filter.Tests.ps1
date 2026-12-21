@@ -197,6 +197,65 @@ Describe 'TargetFilter.Evaluate' {
         [string]$d.Verdict | Should Be 'Alert'
         $d.Reason | Should Match 'gone'
     }
+    It 'alerts on a credential store read under another name (renamed inside the armed folder)' {
+        $x = "$ud\x.tmp"
+        [IO.File]::WriteAllText($x, '{"os_crypt":{"encrypted_key":"QUJD"}}')
+        $d = $f.Evaluate((New-Ev $x "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'
+        $d.Reason | Should Match 'Local State'
+        $d.Target.AppName | Should Be 'Google Chrome'
+        [string]$f.Evaluate((New-Ev $x "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Drop'         # the owner's own temp files
+        [string]$f.Evaluate((New-Ev $x "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Drop'        # verified global reader
+        [string]$f.Evaluate((New-Ev $x "$TestDrive\edge\msedge.exe")).Verdict | Should Be 'CrossApp'
+        # the owner's path alone is not enough: not verified yet, or a file with the wrong signature
+        [string]$f.Evaluate((New-Ev $x "$TestDrive\app\130\helper.exe")).Verdict | Should Be 'NeedsVerify'
+        Set-Cached $f "$TestDrive\app\130\helper.exe" 'NotSigned' $null
+        [string]$f.Evaluate((New-Ev $x "$TestDrive\app\130\helper.exe")).Verdict | Should Be 'Alert'
+        $f.Cache.Set("$TestDrive\app\130\helper.exe", 0, 0, 'NotSigned', $null, $true, '', $null)      # stale again
+        [IO.File]::Delete($x)
+        # renamed back (or deleted) before anyone could look
+        $d = $f.Evaluate((New-Ev $x "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'; $d.Reason | Should Match 'gone right after'
+    }
+    It 'limits a reader with folders to those folders' {
+        $g = New-Object SpyCut.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC'))
+        $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
+        New-File "$TestDrive\OneDrive - Contoso\tdata\key_datas"; $g.AddFileTarget("$TestDrive\OneDrive - Contoso\tdata\key_datas", $p, 'a|1', 'key')
+        $r = $g.AddPrincipal('reader:sync', 'reader', 'sync', 'Sync', [string[]]@('Scanner Inc')); $g.AddPattern($r, "$TestDrive\reader\scan.exe")
+        $g.AddScope($r, "$TestDrive\OneDrive*")
+        Set-Cached $g "$TestDrive\reader\scan.exe" 'Valid' 'Scanner Inc'
+        [string]$g.Evaluate((New-Ev "$TestDrive\OneDrive - Contoso\tdata\key_datas" "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Allowed'
+        [string]$g.Evaluate((New-Ev $login "$TestDrive\reader\scan.exe")).Verdict | Should Be 'Alert'
+    }
+    It 'does not trust a program that was overwritten and got its old timestamp and size back' {
+        $img = "$TestDrive\swap\app.exe"; New-File $img 'good'; $t = (New-Object IO.FileInfo $img).LastWriteTimeUtc
+        $g = New-Object SpyCut.Core.TargetFilter
+        $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddPattern($p, $img); $g.AddFileTarget($login, $p, 'a|1', 'Login Data')
+        Set-Cached $g $img 'Valid' 'Google LLC'
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Allowed'
+        [IO.File]::WriteAllText($img, 'evil'); [IO.File]::SetLastWriteTimeUtc($img, $t)
+        (New-Object IO.FileInfo $img).LastWriteTimeUtc.Ticks | Should Be $t.Ticks
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'NeedsVerify'
+        # an entry without a stamp (cache of an older version) is never fresh
+        $fi = New-Object IO.FileInfo $img
+        $g.Cache.Set($img, $fi.LastWriteTimeUtc.Ticks, $fi.Length, 'Valid', 'Google LLC', $true, '', $null)
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'NeedsVerify'
+    }
+    It 'compares the hash of a pinned image when the pin has one' {
+        $img = "$TestDrive\tool\pinned.exe"; New-File $img 'v1'; $fi = New-Object IO.FileInfo $img
+        $g = New-Object SpyCut.Core.TargetFilter
+        $own = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC')); $g.AddFileTarget($login, $own, 'a|1', 'Login Data')
+        $u = $g.AddPrincipal('user:0', 'user', 'user', 'My tool', [string[]]@()); $g.AddPattern($u, $img)
+        $g.AddPin($u, $fi.LastWriteTimeUtc.Ticks, $fi.Length, (Get-FileHash -LiteralPath $img).Hash)
+        Set-Cached $g $img 'NotSigned' $null $true
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'NeedsVerify'      # no hash known yet
+        [void]$g.Cache.VerifyAndStore($img)
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Allowed'
+        [IO.File]::WriteAllText($img, 'v2'); [IO.File]::SetLastWriteTimeUtc($img, $fi.LastWriteTimeUtc)
+        [void]$g.Cache.VerifyAndStore($img)
+        [string]$g.Evaluate((New-Ev $login $img)).Verdict | Should Be 'Alert'
+    }
     It 'matches files at any depth under an inherit=all folder' {
         $d = $f.Evaluate((New-Ev "$ud\Default\Local Extension Settings\wallet\sub\000003.log" "$TestDrive\other\stealer.exe"))
         [string]$d.Verdict | Should Be 'Alert'
@@ -277,6 +336,32 @@ Describe 'TargetFilter.Evaluate' {
             $d = $f.Evaluate((New-Ev $short "$TestDrive\other\stealer.exe"))
             $d.Target.Items | Should Be 'Login Data'
         }
+    }
+}
+
+Describe 'ContentProbe (credential stores under a harmless name)' {
+    function Id([string]$Text, [byte[]]$Tail) { $b = [Text.Encoding]::GetEncoding(28591).GetBytes($Text); [SpyCut.Core.ContentProbe]::Identify($b, $b.Length, $Tail) }
+    It 'recognizes the stores by content' {
+        Id "SQLite format 3`0 ... CREATE TABLE logins (origin_url" | Should Match 'browser database'
+        Id "SQLite format 3`0 ... CREATE TABLE moz_cookies (id" | Should Match 'browser database'
+        Id '{"x":1,"os_crypt":{"app_bound_encrypted_key":"A","encrypted_key":"B"}}' | Should Match 'Local State'
+        Id '{"logins":[{"encryptedPassword":"x"}]}' | Should Match 'Firefox'
+        Id "TDF$`0`0" | Should Match 'Telegram'
+        Id 'whatever' ([BitConverter]::GetBytes([uint64]'0xdb4775248b80fb57')) | Should Match 'LevelDB'
+    }
+    It 'leaves ordinary files alone' {
+        Id '130.0.1.2' | Should BeNullOrEmpty
+        Id "SQLite format 3`0 ... CREATE TABLE urls (id" | Should BeNullOrEmpty
+        Id "SQLite format 3`0 ... CREATE TABLE logins_stats (id" | Should BeNullOrEmpty
+        Id '{"os_crypt":{}}' | Should BeNullOrEmpty
+        [SpyCut.Core.ContentProbe]::Identify($null, 0, $null) | Should BeNullOrEmpty
+    }
+    It 'reports a file its reader keeps locked, and nothing for a missing one' {
+        New-File "$TestDrive\probe\a.tmp"
+        $h = [IO.File]::Open("$TestDrive\probe\a.tmp", 'Open', 'Read', 'None')
+        try { [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\a.tmp") | Should Match 'locked' } finally { $h.Dispose() }
+        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\a.tmp") | Should BeNullOrEmpty
+        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\none.tmp") | Should BeNullOrEmpty
     }
 }
 

@@ -319,7 +319,10 @@ function Get-STVerdictLine {
                 "$k, $n."
             } else { 'No response was run.' }
     $rl = @($Incident.relaunches).Count
-    if ($rl) { $tail += " Restarted $rl time(s) and stopped again." }
+    if ($rl) {
+        $rk = @($Incident.relaunches | Where-Object { Get-Prop $_ 'killed' $false }).Count
+        $tail += " Restarted $rl time(s)" + $(if ($rk -eq $rl) { ' and stopped again.' } elseif ($rk) { ", stopped again $rk time(s); the others were NOT stopped." } else { '; NOT stopped again.' })
+    }
     $ua = [int](Get-Prop $Incident 'lockdownUndoCount' 0)
     if ($ua -ge $script:UndoRepeatThreshold) { $tail += " Something keeps trying to turn the network back on ($ua times): likely still active malware." }
     elseif ($ua -gt 0) { $tail += " Something tried to turn the network back on ($ua time(s)); SpyCut blocked it again." }
@@ -641,7 +644,8 @@ function Format-STIncidentText {
             & $L '   - Delete the file shown above and every autostart entry listed for it.'
         }
         & $L '   - If the theft may have succeeded, from ANOTHER device: change your passwords;'
-        & $L '     Telegram: Settings > Devices > terminate other sessions; Discord: change password (revokes the token);'
+        & $L '     Telegram, on your phone: Settings > Devices, end the session of THIS PC (a thief''s copy of it ends too),'
+        & $L '     log in here again, then end all other sessions; Discord: change password (revokes the token);'
         & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'
         if ($r -and $r.armed -and (Test-STNetworkBlocked $i)) {
             & $L '   - The network stays OFF until you restore it. Restore only after reading this report:'
@@ -693,10 +697,10 @@ function Write-STIncidentReport {
         Write-STAtomicText -Path $json -Text $out.json -Encoding (New-Object Text.UTF8Encoding($false))
         Write-STAtomicText -Path $txt -Text $out.text -Encoding (New-Object Text.UTF8Encoding($true))     # BOM so Notepad shows non-ASCII paths correctly
     }
-    # Under the data lock (the Restore window appends decisions); without it if the lock cannot be opened.
-    $done = $false
-    try { [void](Invoke-STLocked -Script $write -TimeoutMs 10000); $done = $true } catch [UnauthorizedAccessException] { }
-    if (-not $done) { & $write }
+    # Under the data lock (the Restore window appends decisions); without it if the lock cannot be had for any
+    # reason: a report that is not serialized is better than none.
+    try { [void](Invoke-STLocked -Script $write -TimeoutMs 10000) }
+    catch { Write-STLog WARN "report written without the data lock: $($_.Exception.Message)"; & $write }
     $text = $out.text; $jsonText = $out.json
     if ($script:DesktopEnabled -and -not (Get-Prop $Incident 'quiet' $false)) { try { Publish-STIncidentToDesktops -Incident $Incident -Text $text -Json $jsonText } catch { Write-STLog ERROR "desktop copy failed: $_" } }
     $Incident.dirty = $false; $Incident.written = $true
@@ -730,6 +734,11 @@ function Get-STSessionDesktops {
         $out += [pscustomobject]@{ SessionId = $s.SessionId; State = $s.State; UserSid = $s.UserSid; User = $s.User; Desktop = $c.Desktop }
     }
     return $out
+}
+
+function Get-STReportSids {
+    <# SIDs of the real users logged on right now (each gets a copy of a report). #>
+    return @([SpyCut.Core.Sessions]::List() | ForEach-Object { [string]$_.UserSid } | Where-Object { $_ -match '^S-1-(5-21|12-1)(-\d+)+$' } | Select-Object -Unique)
 }
 
 function Publish-STIncidentToDesktops {
@@ -783,15 +792,23 @@ function Get-STAlertText {
         return @{ Title = 'SpyCut: one browser read another browser''s saved data'
                   Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }
     }
-    if ($Incident.mode -ne 'Armed' -or -not $r -or -not $r.armed) {
+    if ($Incident.mode -eq 'Armed' -and (-not $r -or -not $r.armed)) {
+        return @{ Title = 'SpyCut: suspicious access to saved passwords (NOT stopped)'
+                  Text = "$lead`n  $($p.image)`n  $what`n`nSpyCut did NOT stop it: it saw this too late (for example, it happened before SpyCut started) or could not respond. The program may still be running and the network is on.`n`nRead ${report}: it says what to do now." }
+    }
+    if (-not $r -or -not $r.armed) {
         return @{ Title = 'SpyCut (Test mode): suspicious access to saved passwords'
                   Text = "$lead`n  $($p.image)`n  $what`n`nTest mode: nothing was stopped. In Armed mode it would have been killed and the network blocked.`nRead $report." }
     }
     $net = if (Test-STNetworkBlocked $Incident) { 'The network is now OFF to block the upload.' } else { 'WARNING: the network could not be blocked.' }
-    $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { 'The program had already exited.' } else { 'The program could NOT be stopped.' }
+    $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { 'The program had already exited.' }
+         elseif (Get-Prop $r 'offenderProtected' $false) { 'It is part of Windows, so SpyCut did not stop it.' } else { 'The program could NOT be stopped.' }
+    $title = if (-not (Test-STNetworkBlocked $Incident)) { 'SpyCut: possible password theft, network NOT blocked' }
+             elseif ($r.killed) { 'SpyCut: possible password theft stopped' } else { 'SpyCut: possible password theft, network blocked' }
     $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for administrator rights)' }
-    return @{ Title = 'SpyCut: possible password theft stopped'
-              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net`n`nRead $report.`nTo get the network back after reading it: $hint." }
+    $end = if (Test-STNetworkBlocked $Incident) { "Read $report.`nTo get the network back after reading it: $hint." } else { "Unplug the network cable or turn Wi-Fi off now, then read $report." }
+    return @{ Title = $title
+              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net`n`n$end" }
 }
 
 function Send-STIncidentAlert {
@@ -826,17 +843,34 @@ function Write-STIncidentEventLog {
 }
 
 # ------------------------------------------------------------------ state.json: lockdown record, hotlist, quarantine
+function Test-STEndedAfter {
+    <# Did a restore end the lockdown (lockdown.endedUtc) after this response had applied its own? #>
+    param($State, $Response)
+    $e = Get-Prop (Get-Prop $State 'lockdown') 'endedUtc'
+    if (-not $e) { return $false }
+    try { $ended = if ($e -is [datetime]) { $e.ToUniversalTime() } else { [datetime]::Parse([string]$e, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } } catch { return $false }
+    $ms = [double](Get-Prop $Response 'EventToLockdownMs' -1)
+    $at = [datetime](Get-Prop $Response 'EventUtc' ([datetime]::MinValue))
+    if ($ms -lt 0 -or $at -eq [datetime]::MinValue) { return $false }
+    return $ended -gt $at.AddMilliseconds($ms)
+}
+
 function Save-STResponseState {
     <# Lockdown record (extended, never restarted), relaunch hotlist (while a lockdown is active), quarantine records. #>
     param([string]$IncidentId, $Response, [object[]]$Adapters = @(), $Hotlist, [object[]]$Quarantine = @())
     $paths = Get-STPaths
     Invoke-STLocked {
-        $state = Read-STJson $paths.State
-        if (-not $state) { $state = [pscustomobject]@{ schemaVersion = 1; armed = @() } }
-        $lockedNow = $Response -and $Response.Armed -and ($Response.LockdownOk -or @($Adapters | Where-Object { $_.ok }).Count)
+        $state = Open-STState
+        $adaptersOff = @($Adapters | Where-Object { $_ -and $_.ok }).Count -gt 0
+        # One rule on and the rest failed is not a lockdown that holds, but it must be recorded to be undone.
+        $partial = [bool]($Response -and $Response.Lockdown -and @($Response.Lockdown.RulesEnabled).Count)
+        $lockedNow = $Response -and $Response.Armed -and ($Response.LockdownOk -or $adaptersOff -or $partial)
+        # The user restored the network before this record was written: that restore already undid this lockdown.
+        if ($lockedNow -and -not $adaptersOff -and -not (Test-STLockdownActive $state) -and (Test-STEndedAfter -State $state -Response $Response)) { $lockedNow = $false }
         if ($lockedNow) {
             $method = if ($Response.LockdownOk -and $Response.Lockdown -and $Response.Lockdown.Method) { [string]$Response.Lockdown.Method }
-                      elseif ($Response.LockdownOk) { 'firewall' } else { 'adapters' }
+                      elseif ($Response.LockdownOk) { 'firewall' }
+                      else { @(@(if ($adaptersOff) { 'adapters' }) + @(if ($partial) { 'firewall' })) -join '+' }
             $rules = if ($Response.Lockdown) { [string[]]@($Response.Lockdown.RulesEnabled) } else { @() }
             $prof = if ($Response.Lockdown) { [int[]]@($Response.Lockdown.ProfilesTurnedOn) } else { @() }
             $wfp = [bool]($Response.LockdownOk -and $Response.Lockdown -and $Response.Lockdown.WfpOk)
@@ -891,8 +925,9 @@ function Invoke-STIncidentPipeline {
         try { Save-STResponseState -IncidentId $inc.id -Response $r -Adapters $adapters -Hotlist $Pump.Hot } catch { Write-STLog ERROR "state update failed: $_" }
     }
 
-    # 3. report (+ Desktop copies), message box, event log
-    Write-STIncidentReport $inc
+    # 3. report (+ Desktop copies), message box, event log. A failed report must not cost the user the box, the
+    #    event log entry or the quarantine; the incident stays dirty and the 1-second flush tries again.
+    try { Write-STIncidentReport $inc } catch { $inc.dirty = $true; Write-STLog ERROR "report write failed: $_" }
     if ($inc.isNew -and -not $relaunch) {
         $hint = if ($Options -and $Options.restoreShortcut) { "double-click the '$($Options.restoreShortcut)' shortcut on your Desktop" } else { $null }
         try { [void](Send-STIncidentAlert -Incident $inc -RestoreHint $hint) } catch { Write-STLog ERROR "message box failed: $_" }
@@ -933,7 +968,8 @@ function Invoke-STIncidentPipeline {
         try { Invoke-STIncidentEnrichment -Incident $inc -Pump $Pump } catch { Write-STLog ERROR "enrichment failed: $_" }
     }
     $inc.verdict = Get-STVerdictLine $inc
-    Write-STIncidentReport $inc
+    $inc.dirty = $true
+    try { Write-STIncidentReport $inc } catch { Write-STLog ERROR "report write failed: $_" }
     # Low severity: the Desktop copy above is final; later reads of the same pair only update the install folder.
     if ($inc.severity -eq 'low') { $inc | Add-Member -NotePropertyName quiet -NotePropertyValue $true -Force }
     return $inc
@@ -989,7 +1025,7 @@ function Add-STLockdownAttempt {
         $inc.dirty = $true
     } elseif (-not $script:UndoNoIncidentAlerted) {
         $script:UndoNoIncidentAlerted = $true
-        Write-STSystemAlert 'Something tried to turn the network back on during a SpyCut lockdown. SpyCut blocked it again.' (@($rec.changes) + @($rec.repairs) + @(@($rec.failures) | ForEach-Object { "FAILED $_" })) | Out-Null
+        Write-STSystemAlert 'Something tried to turn the network back on during a SpyCut lockdown. SpyCut blocked it again.' (@($rec.changes) + @($rec.repairs) + @(@($rec.failures) | ForEach-Object { "FAILED $_" })) -NoBox | Out-Null      # the guard shows its own box
     }
     if ($rec.messageBox) {
         $more = if ([int]$rec.sinceLastBox -gt 0) { " ($($rec.sinceLastBox) more since the previous notice)" } else { '' }
@@ -999,25 +1035,79 @@ function Add-STLockdownAttempt {
     return $inc
 }
 
+function Test-STSystemBoxDue {
+    <#
+        At most one message box per kind of system alert and hour (numbers in the title do not make a new kind),
+        across processes: the watchdog is a new one every 5 minutes. Records the box when it is due.
+    #>
+    param([Parameter(Mandatory)][string]$Title, [datetime]$Now = [datetime]::UtcNow)
+    $file = Join-Path (Get-STPaths).Data 'alert-boxes.json'
+    $key = [regex]::Replace($Title, '\d+', '#')
+    $keep = [ordered]@{}; $due = $true
+    try {
+        $j = Read-STJson $file
+        if ($j) {
+            foreach ($p in $j.PSObject.Properties) {
+                $age = try { ($Now - [datetime]::Parse([string]$p.Value, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes } catch { 1e9 }
+                if ($age -ge 0 -and $age -lt 60) { $keep[$p.Name] = [string]$p.Value; if ($p.Name -eq $key) { $due = $false } }
+            }
+        }
+    } catch { }
+    if ($due) {
+        $keep[$key] = $Now.ToString('o')
+        try { Save-STJson -InputObject ([pscustomobject]$keep) -Path $file } catch { Write-STLog WARN "alert-boxes.json not written: $_" }
+    }
+    return $due
+}
+
 function Write-STSystemAlert {
-    <# Alerts that are not about a process: tampering with the tool, audit policy, SACLs. #>
-    param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @())
+    <#
+        Alerts that are not about a process: tampering with the tool, audit policy, SACLs. A .txt report (no .json:
+        that is how the Restore window tells them apart) with a copy per logged-on user, an event log entry and a
+        rate-limited message box, as far as the caller enabled those outputs. -Health: something changed that
+        weakens the protection, without a sign of tampering. -NoBox: the user has already been shown one.
+    #>
+    param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @(), [switch]$Health, [switch]$NoBox)
     $base = Get-STNewReportBase ([datetime]::UtcNow)
     $txt = "$base.txt"
     Assert-STRuntimePath $txt
     $dir = Split-Path -Parent $txt
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $body = @("SpyCut ALERT  (tamper / health)", ('=' * 78), '', $Title, '') + ($Details | ForEach-Object { "  - $_" }) +
-            @('', 'If you did not change SpyCut yourself, something on this PC is trying to disable it.',
-              'Run a full Microsoft Defender Offline scan. Reinstall SpyCut afterwards.')
-    [IO.File]::WriteAllText($txt, ($body -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
+            $(if ($Health) { @('', 'This is about SpyCut''s own protection, not a detected theft.') }
+              else { @('', 'If you did not change SpyCut yourself, something on this PC is trying to disable it.',
+                       'Run a full Microsoft Defender Offline scan. Reinstall SpyCut afterwards.') })
+    $text = $body -join "`r`n"
+    [IO.File]::WriteAllText($txt, $text, (New-Object Text.UTF8Encoding($true)))
     Write-STLog ALERT "$Title $(($Details -join '; '))"
     Write-STEventLogEntry -Id 3100 -Type Error -Message ("$Title`r`n" + ($Details -join "`r`n"))
+    if ($script:DesktopEnabled) {
+        $sids = @()
+        try { $sids = @(Get-STReportSids) } catch { Write-STLog WARN "system alert copies not written: $($_.Exception.Message)" }
+        foreach ($sid in $sids) {
+            try {
+                $d = Get-STUserReportDir $sid
+                if (-not [IO.Directory]::Exists($d)) { $d = Initialize-STUserReportDir -Sid $sid }
+                Write-STAtomicText -Path (Join-Path $d (Split-Path -Leaf $txt)) -Text $text -Encoding (New-Object Text.UTF8Encoding($true))
+            } catch { Write-STLog WARN "system alert copy not written: $($_.Exception.Message)" }
+        }
+    }
+    if ($script:MessageBoxEnabled -and -not $NoBox) {
+        try {
+            $active = @([SpyCut.Core.Sessions]::List() | Where-Object { $_.State -eq 'Active' })
+            if ($active.Count -and (Test-STSystemBoxDue -Title $Title)) {
+                $boxTitle = if ($Health) { 'SpyCut: your protection changed' } else { 'SpyCut: something interfered with SpyCut' }
+                $why = if ($Health) { '' } else { 'If you did not do this yourself, something on this PC may be trying to disable SpyCut: run a Microsoft Defender Offline scan.' }
+                $m = "$Title`n`n$(if ($why) { "$why`n`n" })Details: '$(Get-STReportFolderName)' on your Desktop, $(Split-Path -Leaf $txt)"
+                foreach ($s in $active) { [void][SpyCut.Core.Sessions]::SendMessage($s.SessionId, $boxTitle, $m) }
+            }
+        } catch { Write-STLog WARN "system alert box failed: $($_.Exception.Message)" }
+    }
     return $txt
 }
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
-    Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Get-STVerdictLine, Enable-STIncidentOutputs,
+    Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
     ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,

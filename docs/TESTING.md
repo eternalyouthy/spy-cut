@@ -81,9 +81,9 @@ That is what test 4 measures.
    * Running it again does nothing (whitelisted). After the file changes, it is caught again.
 5. Locked quarantine: keep the test program open from a second process
    (`[IO.File]::Open(...)` with `FileShare.Read`) while it gets killed. Expected:
-   * Deny Execute in place, plus a move scheduled for the next restart;
+   * Deny Execute in place; once the file is free, the watchdog moves it (within 5 minutes);
    * the Restore window shows "blocked in place";
-   * False positive undoes both, and after a reboot the file is still there.
+   * False positive removes the block, and the watchdog leaves the file where it is.
 6. `install.ps1 -NewRestoreShortcut`: the `SpyCut` shortcuts disappear, randomly named ones
    appear; `install.ps1` without it brings `SpyCut` back.
    `uninstall.ps1`: all shortcuts are gone.

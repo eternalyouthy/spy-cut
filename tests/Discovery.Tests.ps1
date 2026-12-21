@@ -311,3 +311,43 @@ Describe 'Find-STMarkerRoots' {
         $r.TimedOut | Should Be $true
     }
 }
+
+Describe 'Merge-STDiscovery (rediscovery never disarms an app silently)' {
+    $root = "$TestDrive\md\tg"; New-File "$root\tdata\key_datas"
+    function New-App($Status, $Reason, $Roots = @(), $Targets = @()) {
+        [pscustomobject]@{ id = 'telegram-portable'; name = 'Telegram (portable)'; user = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; account = 'TESTPC\alice'; status = $Status; reason = $Reason
+                           roots = $Roots; targets = $Targets; executables = [pscustomobject]@{ patterns = @("$root\*.exe"); found = @() }; warnings = @() }
+    }
+    $ok = New-App 'ready' $null @($root) @([pscustomobject]@{ path = "$root\tdata"; kind = 'dir'; inherit = 'files' }, [pscustomobject]@{ path = "$root\gone"; kind = 'dir'; inherit = 'files' })
+    It 'keeps an app that the search missed or that became unverifiable, while its data exists' {
+        foreach ($st in 'not_installed', 'unverifiable') {
+            $cur = [pscustomobject]@{ apps = @((New-App $st 'why')) }
+            $k = @(Merge-STDiscovery -Current $cur -Previous ([pscustomobject]@{ apps = @($ok) }))
+            $k.Count | Should Be 1; $k[0].status | Should Be $st; $k[0].isNew | Should Be $true
+            @($cur.apps).Count | Should Be 1
+            $cur.apps[0].status | Should Be 'ready'
+            @($cur.apps[0].targets).Count | Should Be 1                      # only what is still on disk
+            ($cur.apps[0].warnings -join ';') | Should Match 'still protected.*why'
+            # the next pass keeps it again, but does not call it new
+            $again = [pscustomobject]@{ apps = @((New-App $st 'why')) }
+            $k = @(Merge-STDiscovery -Current $again -Previous ($cur | ConvertTo-Json -Depth 8 | ConvertFrom-Json))
+            $k[0].isNew | Should Be $false
+            @($again.apps[0].warnings).Count | Should Be 1
+        }
+    }
+    It 'adds a data folder that only the previous pass found' {
+        $other = "$TestDrive\md\tg2"; New-File "$other\tdata\key_datas"
+        $cur = [pscustomobject]@{ apps = @((New-App 'ready' $null @($other) @([pscustomobject]@{ path = "$other\tdata"; kind = 'dir'; inherit = 'files' }))) }
+        @(Merge-STDiscovery -Current $cur -Previous ([pscustomobject]@{ apps = @($ok) })).Count | Should Be 1
+        @($cur.apps[0].targets).Count | Should Be 2
+    }
+    It 'drops an app whose data is gone, and leaves everything alone on a first install or an unchanged PC' {
+        $gone = New-App 'ready' $null @("$TestDrive\md\none") @([pscustomobject]@{ path = "$TestDrive\md\none\tdata"; kind = 'dir'; inherit = 'files' })
+        $cur = [pscustomobject]@{ apps = @((New-App 'not_installed' 'x')) }
+        @(Merge-STDiscovery -Current $cur -Previous ([pscustomobject]@{ apps = @($gone) })).Count | Should Be 0
+        $cur.apps[0].status | Should Be 'not_installed'
+        @(Merge-STDiscovery -Current $cur -Previous $null).Count | Should Be 0
+        $same = [pscustomobject]@{ apps = @($ok) }
+        @(Merge-STDiscovery -Current $same -Previous ([pscustomobject]@{ apps = @($ok) })).Count | Should Be 0
+    }
+}

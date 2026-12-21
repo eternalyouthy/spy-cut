@@ -118,7 +118,7 @@ Describe 'New-STFilter (config -> filter)' {
             readers = @([pscustomobject]@{ id = 'x'; name = 'X'; source = 'thirdParty'; accepted = $false; signers = @('X'); patterns = @("$TestDrive\x\*.exe"); found = @() })
         }
     }
-    $sig = @{ ($fi.FullName.ToLowerInvariant()) = [pscustomobject]@{ path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = 'Valid'; signer = 'Google LLC'; userWritable = $true } }
+    $sig = @{ ($fi.FullName.ToLowerInvariant()) = [pscustomobject]@{ path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = 'Valid'; signer = 'Google LLC'; userWritable = $true; stamp = [SpyCut.Core.FileStamp]::Get($fi.FullName) } }
     $f = New-STFilter -Config $cfg -SigCache $sig
 
     function New-Ev([string]$o, [string]$i) { $e = New-Object SpyCut.Core.RawEvent; $e.ObjectName = $o; $e.ProcessName = $i; $e.AccessMask = 1; $e.TimeUtc = [datetime]::UtcNow; $e }
@@ -134,6 +134,17 @@ Describe 'New-STFilter (config -> filter)' {
         [string]$f.Evaluate((New-Ev "$ud\Default\Login Data" "$TestDrive\app\chrome.exe")).Verdict | Should Be 'Allowed'
         [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\x\scanner.exe")).Verdict | Should Be 'Alert'
         [string]$f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\tools\backup.exe")).Verdict | Should Be 'NeedsVerify'
+    }
+    It 'ignores whitelist entries for interpreters, and readers limited to folders that are not known' {
+        $c = $cfg | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        $c.whitelist.user = @([pscustomobject]@{ image = "$TestDrive\ps\powershell.exe"; signers = @('Microsoft Windows'); name = 'PowerShell' })
+        $c.discovery.readers = @([pscustomobject]@{ id = 'sync'; name = 'Sync'; source = 'system'; accepted = $true; signers = @('S'); folders = @(); patterns = @("$TestDrive\s\*.exe"); found = @() })
+        $g = New-STFilter -Config $c -SigCache $sig
+        $g.PrincipalCount | Should Be 2
+        $c.discovery.readers[0].folders = @("$TestDrive\Desktop")
+        $g = New-STFilter -Config $c -SigCache $sig
+        $g.PrincipalCount | Should Be 3
+        $g.GetPrincipal(2).Scopes.Count | Should Be 1
     }
 }
 

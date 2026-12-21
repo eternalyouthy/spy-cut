@@ -450,10 +450,13 @@
       "id": "onedrive", "name": "Microsoft OneDrive",
       "executables": [
         "{LocalAppData}\\Microsoft\\OneDrive\\OneDrive.exe",
-        "{LocalAppData}\\Microsoft\\OneDrive\\*\\*.exe",
+        "{LocalAppData}\\Microsoft\\OneDrive\\*\\OneDrive.Sync.Service.exe",
+        "{LocalAppData}\\Microsoft\\OneDrive\\*\\FileCoAuth.exe",
         "{ProgramFiles}\\Microsoft OneDrive\\OneDrive.exe",
-        "{ProgramFiles}\\Microsoft OneDrive\\*\\*.exe"
+        "{ProgramFiles}\\Microsoft OneDrive\\*\\OneDrive.Sync.Service.exe",
+        "{ProgramFiles}\\Microsoft OneDrive\\*\\FileCoAuth.exe"
       ],
+      "folders": [ "{Desktop}", "{Documents}", "{UserProfile}\\OneDrive*" ],
       "signers": [ "Microsoft Corporation" ]
     }
   ],

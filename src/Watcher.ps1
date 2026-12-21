@@ -67,6 +67,7 @@ function Save-DirtySignatures($Pump) {
             $sig[$p.ToLowerInvariant()] = [pscustomobject]@{
                 path = $p; lastWriteTicks = $s.Ticks; length = $s.Length; status = $s.Status; kind = $null; signer = $s.Signer
                 subject = $null; thumbprint = $null; code = $null; verifiedUtc = $s.VerifiedUtc.ToString('o'); ms = $null; userWritable = $s.UserWritable
+                stamp = $s.Stamp; sha256 = $s.Sha256
             }
         }
         Export-STSigCache -Cache $sig -Path $paths.SigCache
@@ -91,8 +92,11 @@ function Sync-LockdownState($Pump, [switch]$Startup) {
         $Pump.Responder.Guard.Arm([bool]$g.Wfp, [string[]]@($g.Rules), [string[]]@($g.AdapterGuids))
         Write-Out WARN "network lockdown is active (since $($state.lockdown.startedUtc)); $($Pump.Hot.Count) hotlisted image(s) loaded; guarding $(@(@(if ($g.Wfp) { 'WFP filters' }) + @(if (@($g.Rules).Count) { "$(@($g.Rules).Count) firewall rule(s)" }) + @(if (@($g.AdapterGuids).Count) { "$(@($g.AdapterGuids).Count) disabled adapter(s)" })) -join ', ')"
     } elseif (-not $active -and ($Pump.Responder.LockdownActive -or $Pump.Responder.Guard.Armed)) {
+        # The record of a lockdown that started a moment ago may not be written yet: only a record that ended
+        # after the guard was armed ends it (the guard decides, under its lock).
+        $by = $null
+        if (-not $Pump.Responder.Guard.StandDownIfEnded((Read-STText $paths.State), [ref]$by)) { return }
         $Pump.Responder.LockdownActive = $false
-        $Pump.Responder.Guard.Disarm()
         $n = $Pump.Hot.Count; $Pump.Hot.Clear(); $Pump.ClearKeys()
         Write-Out INFO "lockdown ended (restored); relaunch hotlist cleared ($n entr$(if ($n -eq 1) { 'y' } else { 'ies' })); lockdown guard stood down"
     }
@@ -105,7 +109,7 @@ $sysRoot = (Get-STMachineFolders).SystemRoot
 $pump = New-Object SpyCut.Core.Pump($filter, $ledger, $sysRoot)
 $guard = New-Object SpyCut.Core.LockdownGuard($pump)
 $guard.StatePath = $paths.State
-$guard.MessageBoxes = $true             # D25: only this process shows message boxes
+$guard.MessageBoxes = $true             # never in tests (D25)
 $pump.Responder.Guard = $guard
 $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
 $guard.Start()
@@ -114,8 +118,13 @@ if ($options.lockdownTestNetOnly) { Write-Out WARN 'config response.lockdownTest
 $resumed = $pump.ResumeFromLedger()
 if ($resumed -gt 0) { Write-Out WARN "resumed $resumed process(es) left suspended by a previous watcher run" }
 $seeded = $pump.Map.Seed()
-Sync-LockdownState $pump -Startup
 Enable-STIncidentOutputs -Desktop -EventLog -MessageBox
+# A damaged state.json must neither stop the watcher nor hide a lockdown that is in place.
+try {
+    $why = Repair-STState
+    if ($why) { Write-STSystemAlert "SpyCut's state file was lost: $why." @('A new one was written; monitoring goes on.', 'Without the old one, uninstalling cannot restore the original audit settings of Windows.') | Out-Null }
+} catch { Write-STLog ERROR "state repair failed: $_" }
+try { Sync-LockdownState $pump -Startup } catch { Write-STLog ERROR "state check at start failed: $_" }
 
 $hbPath = Get-STHeartbeatPath
 $hb = Read-STJson $hbPath

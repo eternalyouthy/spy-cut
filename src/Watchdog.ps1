@@ -26,7 +26,7 @@ if (-not (Test-STAdmin)) { throw 'Watchdog needs elevation.' }
 
 $paths = Get-STPaths
 Enable-STFileLog
-Enable-STIncidentOutputs -EventLog
+Enable-STIncidentOutputs -Desktop -EventLog -MessageBox      # it writes system alerts only; one box per kind and hour (D55)
 # install.ps1 is replacing files right now (new DLL, old hash in config.json for a moment): skip this run.
 # The marker counts only while the installer that wrote it is still running, and for 30 minutes at most:
 # an install that was closed or crashed half-way may have stopped the watcher, which this run restarts.
@@ -43,6 +43,15 @@ $cfg = Read-STJson $paths.Config
 if (-not $cfg) { Write-STLog ERROR 'watchdog: config.json missing'; exit 3 }
 $notes = New-Object System.Collections.Generic.List[string]
 function Note([string]$s) { $notes.Add($s); if ($Console) { Write-Host $s } }
+
+# The alerts below need the core (sessions, message boxes). A modified or missing DLL is never loaded; its sources
+# lie in the same protected folder as this script, so compile them in memory: that case must not go unnoticed.
+try {
+    if ($cfg.core -and $cfg.core.loadMode -eq 'dll') {
+        try { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 }
+        catch { Note "core DLL not loaded: $_"; Import-STCore }
+    } else { Import-STCore }
+} catch { Note "core not loaded: $_" }
 
 # 1. install folder ACL
 try {
@@ -68,7 +77,6 @@ try {
 } catch { Note "DLL check failed: $_" }
 
 # 3. audit policy (read through the Win32 audit API of the core; auditpol.exe only as a fallback)
-try { if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore } } catch { Note "core not loaded: $_" }
 try {
     $a = Get-STAuditStatus
     if (-not $a.FileSystem) {
@@ -94,6 +102,12 @@ try {
         Write-STSystemAlert 'The "force audit policy subcategory settings" option was turned off. It has been turned back on.' @('Without it a legacy audit policy can silently stop the events SpyCut relies on.') | Out-Null
     }
 } catch { Note "audit policy check failed: $_" }
+
+# 3a. state.json: missing or damaged -> a new one (keeping a lockdown that is in place)
+try {
+    $why = Repair-STState
+    if ($why) { Write-STSystemAlert "SpyCut's state file was lost: $why." @('A new one was written; monitoring goes on.', 'Without the old one, uninstalling cannot restore the original audit settings of Windows.') | Out-Null }
+} catch { Note "state repair failed: $_" }
 
 # 3b. lockdown layers: the pre-created firewall rules and our WFP provider/sublayer exist; while a lockdown is
 #     active, everything it applied is in place again (D51: no "lifted by hand, left as it is" any more; only our
@@ -159,11 +173,11 @@ try {
 try {
     Invoke-STLocked {
         $state = Read-STJson $paths.State
-        if (-not $state) { Note 'state.json missing: nothing armed yet'; return }
+        if (-not $state) { Note 'state.json missing'; return }
         $losses = @{}
         if ($state.PSObject.Properties['saclLosses'] -and $state.saclLosses) { foreach ($p in $state.saclLosses.PSObject.Properties) { $losses[$p.Name] = [int]$p.Value } }
         $before = @($state.armed).Count
-        $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses
+        $r = Sync-STSacls -Config $cfg -Armed @($state.armed) -Losses $losses -Recovered (Test-STStateRecovered $state)
         $state.armed = $r.Armed
         $state | Add-Member -NotePropertyName saclLosses -NotePropertyValue ([pscustomobject]$r.Losses) -Force
         $state | Add-Member -NotePropertyName lastWatchdogUtc -NotePropertyValue ([datetime]::UtcNow.ToString('o')) -Force

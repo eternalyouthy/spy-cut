@@ -178,6 +178,8 @@ namespace SpyCut.Core
                 Ref self = null;
                 foreach (var r in refs) if (string.Equals(r.Root, kv.Key, StringComparison.OrdinalIgnoreCase)) { self = r; break; }
                 string key = Path.Combine(kv.Key, KeyRelative);
+                // The same folder reached through a junction is the real session, not a copy of it.
+                if (self == null) foreach (var r in refs) if (FileStamp.SameFile(Path.Combine(r.Root, KeyRelative), key)) { self = r; break; }
                 if (self != null)
                 {
                     // A copy left where the portable-app search looks (e.g. %TEMP%\x) is taken for a portable install by the

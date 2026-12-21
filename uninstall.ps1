@@ -20,7 +20,7 @@ param([switch]$KeepReports)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Arming', 'Lockdown', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Lockdown', 'Quarantine', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'uninstall.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
@@ -92,18 +92,40 @@ try {
     if ($out.Count) { $out | ForEach-Object { Write-Host "  $_"; if ($_ -like 'could not*') { $problems.Add("reports shortcut: $_") } } } else { Write-Host '  none found' }
 } catch { $problems.Add("reports shortcut: $_") }
 
+# Files that were in use when they were quarantined stay where they are with Deny Execute: try the move once more,
+# so they go with the folder like the others. SpyCut never makes such a file startable again on its own.
+if ($state) {
+    try {
+        [void](Invoke-STQuarantineRetry -State $state)
+        foreach ($q in @(if ($state.PSObject.Properties['quarantine']) { $state.quarantine })) {
+            if (-not $q -or [string]$q.status -ne 'locked' -or -not [IO.File]::Exists([string]$q.originalPath)) { continue }
+            Write-Host "  note: this suspicious file is still in use and stays blocked (Deny Execute): $(ConvertTo-STDisplayText ([string]$q.originalPath) 400). Delete it after a restart." -ForegroundColor Yellow
+        }
+    } catch { $problems.Add("quarantine: $_") }
+}
 if ($state -and $state.PSObject.Properties['quarantine'] -and @($state.quarantine).Count) {
     Write-Host "  note: $(@($state.quarantine).Count) quarantined file(s) are deleted with the install folder (use -KeepReports to keep only the reports)." -ForegroundColor Yellow
 }
 
-if ($state) {
+# The list of armed files was lost (now or once before): everything discovery would arm counts as armed by us.
+$armed = @(if ($state -and $state.PSObject.Properties['armed']) { $state.armed })
+if (-not $state -or (Test-STStateRecovered $state)) {
+    try {
+        $c = Read-STJson $paths.Config
+        if ($c -and $c.discovery) { foreach ($t in (Get-STDesiredTargets $c)) { $t | Add-Member -NotePropertyName preexisting -NotePropertyValue $false; $armed += $t } }
+    } catch { $problems.Add("config.json: $_") }
+    if (Test-Path -LiteralPath $paths.Root) { $problems.Add('state.json was lost: the audit policy, command-line logging and Security log size from before SpyCut are not known and stay as they are') }
+}
+if ($armed.Count) {
     Step 'Removing audit SACLs'
     try {
-        $r = Clear-STSacls -Armed @($state.armed)
+        $r = Clear-STSacls -Armed $armed
         Write-Host "  removed $($r.Removed) SACL entr$(if ($r.Removed -eq 1) { 'y' } else { 'ies' })"
         foreach ($e in $r.Errors) { $problems.Add("SACL: $e") }
     } catch { $problems.Add("SACLs: $_") }
+}
 
+if ($state) {
     if ($state.PSObject.Properties['auditPolicy'] -and $state.auditPolicy) {
         Step 'Restoring the audit settings (File System, Process Creation, command-line logging)'
         try { Restore-STAuditPolicy $state.auditPolicy } catch { $problems.Add("audit policy: $_") }

@@ -446,6 +446,139 @@ namespace SpyCut.Core
         }
     }
 
+    /// <summary>
+    /// Identity of a file version that a normal user cannot forge: volume, file ID and the last USN of the change
+    /// journal. A user can put back the timestamp and size of a file they overwrote, but every write, rename or
+    /// timestamp change gets a new USN from NTFS. (D53)
+    /// </summary>
+    public static class FileStamp
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint Attributes; public long Created, Accessed, Written;
+            public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        const uint FSCTL_READ_FILE_USN_DATA = 0x000900EB;
+
+        static string Read(string path, bool usn)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            IntPtr h = CreateFileW(path, 0x80 /* FILE_READ_ATTRIBUTES */, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return null;
+            try
+            {
+                BY_HANDLE_FILE_INFORMATION i;
+                if (!GetFileInformationByHandle(h, out i)) return null;
+                string id = i.VolumeSerial.ToString("X8") + ":" + i.IndexHigh.ToString("X8") + i.IndexLow.ToString("X8");
+                if (!usn) return id;
+                long u = 0; int n;
+                var buf = new byte[1024];
+                // USN_RECORD_V2 has 8-byte file references (Usn at 24), V3 has 16-byte ones (Usn at 40).
+                if (DeviceIoControl(h, FSCTL_READ_FILE_USN_DATA, IntPtr.Zero, 0, buf, buf.Length, out n, IntPtr.Zero) && n >= 48)
+                    u = BitConverter.ToInt64(buf, BitConverter.ToUInt16(buf, 4) >= 3 ? 40 : 24);
+                return id + ":" + u.ToString("X");       // no change journal (FAT, journal off): 0, only the ID counts
+            }
+            finally { CloseHandle(h); }
+        }
+
+        /// <summary>"volume:fileId:usn"; null if the file cannot be opened.</summary>
+        public static string Get(string path) { return Read(path, true); }
+
+        /// <summary>True if both paths lead to the same file (hard link, or one of them through a junction).</summary>
+        public static bool SameFile(string a, string b)
+        {
+            string x = Read(a, false);
+            return x != null && x == Read(b, false);
+        }
+    }
+
+    /// <summary>
+    /// Recognizes a credential store by its content, for a file in an armed folder under a name that is not on the
+    /// list: a stealer can rename "Local State" to "x.tmp" (same folder, one hard link) before it reads it. (D53)
+    /// </summary>
+    public static class ContentProbe
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll")] static extern uint GetFileType(Microsoft.Win32.SafeHandles.SafeFileHandle h);
+
+        public const int MaxBytes = 1 << 20;
+        static readonly string[] SqliteTables = { "logins", "cookies", "credit_cards", "token_service", "moz_cookies", "nssPrivate", "nssPublic" };
+        // Every string of a group must be present.
+        static readonly string[][] TextMarkers = {
+            new[] { "\"os_crypt\"", "\"encrypted_key\"" },      // Chromium / Electron Local State
+            new[] { "\"encryptedPassword\"" },                   // Firefox logins.json
+            new[] { "\"encryptedKey\"" },                        // Signal config.json
+            new[] { "\"users\"", "\"AccountName\"" },            // Steam loginusers.vdf
+            new[] { "\"ConnectCache\"" },                        // Steam config.vdf
+            new[] { "<FileZilla3", "<Pass" } };                  // FileZilla sites
+        static readonly string[] TextNames = { "a Chromium Local State (the key of saved passwords)", "Firefox saved logins", "a Signal key file", "Steam login users", "Steam login tokens", "FileZilla passwords" };
+
+        /// <summary>What the bytes are, or null if they are no known credential store. Pure; for tests.</summary>
+        public static string Identify(byte[] head, int count, byte[] tail)
+        {
+            if (head == null || count <= 0) return null;
+            string s = Encoding.GetEncoding(28591).GetString(head, 0, count);
+            if (s.StartsWith("TDF$", StringComparison.Ordinal)) return "a Telegram session file";
+            if (s.StartsWith("SQLite format 3\0", StringComparison.Ordinal))
+            {
+                foreach (var t in SqliteTables)
+                    foreach (var q in new[] { "CREATE TABLE " + t, "CREATE TABLE \"" + t + "\"" })
+                    {
+                        int i = s.IndexOf(q, StringComparison.Ordinal);
+                        if (i < 0) continue;
+                        char next = i + q.Length < s.Length ? s[i + q.Length] : ' ';
+                        if (!char.IsLetterOrDigit(next) && next != '_') return "a browser database (table " + t + ")";
+                    }
+                return null;
+            }
+            for (int g = 0; g < TextMarkers.Length; g++)
+            {
+                bool all = true;
+                foreach (var m in TextMarkers[g]) if (s.IndexOf(m, StringComparison.Ordinal) < 0) { all = false; break; }
+                if (all) return TextNames[g];
+            }
+            // LevelDB table (.ldb): the last 8 bytes are its magic number
+            if (tail != null && tail.Length == 8 && BitConverter.ToUInt64(tail, 0) == 0xdb4775248b80fb57UL) return "a LevelDB table (extension wallet or messenger tokens)";
+            return null;
+        }
+
+        /// <summary>
+        /// Looks at up to 1 MB of the file. Never follows a final link. Null = harmless, or not readable for a reason
+        /// that says nothing; a file that someone keeps locked against everybody right after reading it is reported.
+        /// </summary>
+        public static string Look(string path)
+        {
+            try
+            {
+                using (var h = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x00200000 /* OPEN_REPARSE_POINT */, IntPtr.Zero))
+                {
+                    if (h.IsInvalid) return Marshal.GetLastWin32Error() == 32 ? "a file its reader keeps locked" : null;
+                    if (GetFileType(h) != 1) return null;
+                    using (var fs = new FileStream(h, FileAccess.Read, 1))
+                    {
+                        long len = fs.Length;
+                        var buf = new byte[(int)Math.Min(len, MaxBytes)];
+                        int n = 0, r;
+                        while (n < buf.Length && (r = fs.Read(buf, n, buf.Length - n)) > 0) n += r;
+                        byte[] tail = null;
+                        if (len >= 48) { tail = new byte[8]; fs.Seek(-8, SeekOrigin.End); int k = 0; while (k < 8 && (r = fs.Read(tail, k, 8 - k)) > 0) k += r; }
+                        return Identify(buf, n, tail);
+                    }
+                }
+            }
+            catch { return null; }
+        }
+    }
+
     public static class Acl
     {
         static readonly string[] Privileged = {
@@ -491,6 +624,7 @@ namespace SpyCut.Core
         static extern int GetLongPathName(string shortPath, StringBuilder longPath, int len);
 
         static volatile KeyValuePair<string, string>[] _map;
+        static long _lastRefresh;       // ticks; a device that is not in the map (a drive attached later) re-reads it, at most every 5 s
 
         /// <summary>Re-reads the \Device\HarddiskVolumeN -> X: mapping.</summary>
         public static void Refresh()
@@ -507,6 +641,14 @@ namespace SpyCut.Core
                 }
             }
             _map = list.ToArray();
+            System.Threading.Interlocked.Exchange(ref _lastRefresh, DateTime.UtcNow.Ticks);
+        }
+
+        static string FromDevice(string p)
+        {
+            var m = _map; if (m == null) { Refresh(); m = _map; }
+            foreach (var kv in m) if (p.StartsWith(kv.Key, StringComparison.OrdinalIgnoreCase)) return kv.Value + p.Substring(kv.Key.Length);
+            return null;
         }
 
         /// <summary>
@@ -520,9 +662,9 @@ namespace SpyCut.Core
             else if (p.StartsWith(@"\\?\") && p.Length > 6 && p[5] == ':') p = p.Substring(4);
             if (p.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase))
             {
-                var m = _map; if (m == null) { Refresh(); m = _map; }
-                foreach (var kv in m)
-                    if (p.StartsWith(kv.Key, StringComparison.OrdinalIgnoreCase)) { p = kv.Value + p.Substring(kv.Key.Length); break; }
+                string dos = FromDevice(p);
+                if (dos == null && DateTime.UtcNow.Ticks - System.Threading.Interlocked.Read(ref _lastRefresh) > 5 * TimeSpan.TicksPerSecond) { Refresh(); dos = FromDevice(p); }
+                if (dos != null) p = dos;
             }
             if (p.IndexOf('~') >= 0)
             {

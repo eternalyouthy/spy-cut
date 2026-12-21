@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '0.6.0'
+$script:Version = '0.6.1'
 
 function Get-STVersion { $script:Version }
 
@@ -22,7 +22,7 @@ function Copy-STAppFiles {
         @{ From = 'src';      Filter = '*.psd1'; To = 'src' },      # LogoGeometry.psd1
         @{ From = 'src\Core'; Filter = '*.cs';   To = 'src\Core' },
         @{ From = '.';        Filter = '*.ps1';  To = '.' },
-        @{ From = '.';        Filter = '*.cmd';  To = '.' }      # emergency-restore.cmd
+        @{ From = '.';        Filter = 'emergency-restore.cmd'; To = '.' }
     )
     foreach ($m in $map) {
         $from = Join-Path $RepoRoot $m.From
@@ -72,6 +72,9 @@ function Invoke-STDiscoveryPass {
         $response = [pscustomobject][ordered]@{ killAncestors = $true; maxAncestorKill = 1; quarantine = $true; keepRdpFromLan = $false; firewallRules = @(); restoreShortcut = ''; securityLogFlushMs = 100 }
     }
     Set-STReaderAcceptance -Readers @($disc.readers) -Accepted $accepted
+    # An app that was protected stays protected while its data is still there, whatever this pass made of it.
+    $before = if ($Previous -and $Previous.PSObject.Properties['discovery']) { $Previous.discovery } else { $null }
+    $disc | Add-Member -NotePropertyName carriedOver -NotePropertyValue @(Merge-STDiscovery -Current $disc -Previous $before) -Force
 
     [pscustomobject][ordered]@{
         schemaVersion = 1
@@ -87,6 +90,60 @@ function Invoke-STDiscoveryPass {
     }
 }
 
+function Merge-STDiscovery {
+    <#
+        Rediscovery must not disarm an app silently: a search that ran out of time finds no portable Telegram, and
+        an unsigned file over the app's .exe makes the app "unverifiable". Any app instance (or data folder of one)
+        that was ready in $Previous, is not ready in $Current and still has its data on disk is put back into
+        $Current with a note. Data that is gone is dropped as before.
+        Returns one record per kept item: { id; name; user; status (what this pass said); reason; isNew }.
+    #>
+    param([Parameter(Mandatory)]$Current, $Previous)
+    $kept = New-Object System.Collections.Generic.List[object]
+    if (-not $Previous -or -not $Previous.PSObject.Properties['apps']) { return @() }
+    $onDisk = { param($t) if ($t.kind -eq 'dir') { [IO.Directory]::Exists([string]$t.path) } else { [IO.File]::Exists([string]$t.path) } }
+    $known = @{}; $claimed = @{}
+    foreach ($a in @($Current.apps)) {
+        $known[[string]$a.id] = 1
+        if ($a.status -eq 'ready') { foreach ($r in @($a.roots)) { if ($r) { $claimed[([string]$r).ToLowerInvariant()] = 1 } } }
+    }
+    $apps = New-Object System.Collections.Generic.List[object]
+    $apps.AddRange([object[]]@($Current.apps))
+    foreach ($old in @($Previous.apps)) {
+        if (-not $old -or $old.status -ne 'ready' -or -not $known.ContainsKey([string]$old.id)) { continue }
+        $at = -1
+        for ($i = 0; $i -lt $apps.Count; $i++) { if ($apps[$i].id -eq $old.id -and [string]$apps[$i].user -eq [string]$old.user) { $at = $i; break } }
+        $new = if ($at -ge 0) { $apps[$at] } else { $null }
+        $roots = @(@($old.roots) | Where-Object { $_ -and -not $claimed.ContainsKey(([string]$_).ToLowerInvariant()) })
+        if ($roots.Count -eq 0) { continue }                         # found again, by this app or another catalog entry
+        $under = { param($t) foreach ($r in $roots) { if ([string]::Equals([string]$t.path, [string]$r, [StringComparison]::OrdinalIgnoreCase) -or (Test-STPathUnder ([string]$t.path) ([string]$r))) { return $true } }; return $false }
+        $targets = @(@($old.targets) | Where-Object { $_ -and (& $under $_) -and (& $onDisk $_) })
+        if ($targets.Count -eq 0) { continue }
+        $wasKept = $old.PSObject.Properties['keptReason'] -and $old.keptReason
+        if ($new -and $new.status -eq 'ready') {
+            # Still ready, but one of its data folders (a second portable copy) was not found this time.
+            $status = 'ready'; $reason = "data folder not found by this search: $($roots -join '; ')"
+            $new.roots = @(@($new.roots) + $roots)
+            $new.targets = @(@($new.targets) + $targets)
+            $new.executables.patterns = @(@(@($new.executables.patterns) + @($old.executables.patterns)) | Where-Object { $_ } | Select-Object -Unique)
+            $rec = $new
+        } else {
+            $status = if ($new) { [string]$new.status } else { 'not_found' }
+            $reason = if ($new -and $new.reason) { [string]$new.reason } else { 'not found by this search' }
+            $rec = $old.PSObject.Copy()
+            $rec.roots = $roots; $rec.targets = $targets
+            if ($at -ge 0) { $apps[$at] = $rec } else { $apps.Add($rec) }
+        }
+        $w = @(@($rec.warnings) | Where-Object { $_ -and [string]$_ -notlike 'still protected from the last discovery*' })
+        $rec | Add-Member -NotePropertyName warnings -NotePropertyValue @($w + "still protected from the last discovery (this one said: $reason)") -Force
+        $rec | Add-Member -NotePropertyName keptReason -NotePropertyValue $status -Force
+        $kept.Add([pscustomobject][ordered]@{ id = [string]$old.id; name = [string]$old.name; user = [string]$old.user; status = $status; reason = $reason
+                                              isNew = -not ($wasKept -and [string]$old.keptReason -eq $status) })
+    }
+    $Current.apps = $apps.ToArray()
+    return $kept.ToArray()
+}
+
 function Set-STReaderAcceptance {
     <#
         Marks the discovered readers as trusted: system readers (Defender, Windows Search, OneDrive)
@@ -99,4 +156,4 @@ function Set-STReaderAcceptance {
     }
 }
 
-Export-ModuleMember -Function Get-STVersion, Copy-STAppFiles, Get-STVerifier, Invoke-STDiscoveryPass, Set-STReaderAcceptance
+Export-ModuleMember -Function Get-STVersion, Copy-STAppFiles, Get-STVerifier, Invoke-STDiscoveryPass, Merge-STDiscovery, Set-STReaderAcceptance

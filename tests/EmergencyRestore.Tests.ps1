@@ -83,6 +83,25 @@ Describe 'Set-ERStateRestored' {
     It 'changes nothing when there is no lockdown and no hotlist' {
         Set-ERStateRestored -State ('{"armed":[]}' | ConvertFrom-Json) -Utc 'x' | Should Be $false
     }
+    It 'writes an ended record even when the record or the whole file was lost, so the watcher stops blocking' {
+        $dir = Join-Path $TestDrive 'er'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $p = Join-Path $dir 'state.json'
+        foreach ($t in $null, '{ "lockdown": {"active": tr', '', '[]') {
+            if ($null -ne $t) { [IO.File]::WriteAllText($p, $t) }
+            $s = Get-ERStateForUpdate $p 'u'
+            Set-ERStateRestored -State $s -Utc '2026-01-01T00:05:00Z' -Always | Should Be $true
+            Save-ERJson $s $p
+            $b = Read-ERJson $p
+            $b.lockdown.active | Should Be $false; $b.lockdown.endedUtc | Should Be '2026-01-01T00:05:00Z'
+            Remove-Item -LiteralPath $p
+        }
+        @(Get-ChildItem -LiteralPath $dir -Filter 'state.damaged-*.json').Count | Should Be 3
+        [IO.File]::WriteAllText($p, '{"armed":[{"path":"x"}]}')
+        @((Get-ERStateForUpdate $p 'u').armed).Count | Should Be 1                  # a good file is kept
+    }
+    It 'uses the lock file of Invoke-STLocked' {
+        (Get-Content -LiteralPath (Join-Path $repo 'src\Common.psm1') -Raw) | Should Match ([regex]::Escape("(Join-Path $" + "dir '$($script:LockFile)')"))
+    }
 }
 
 Describe 'Set-ERConfigTestMode and JSON round trip' {

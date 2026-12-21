@@ -122,6 +122,36 @@ Describe 'Lockdown guard decisions (synthetic state.json)' {
         $ms = ([DateTimeOffset]$armed.AddSeconds(2)).ToUnixTimeMilliseconds()
         [SpyCut.Core.LockdownGuard]::Wanted(('{"lockdown":{"active":false,"endedUtc":"\/Date(' + $ms + ')\/"}}'), $armed, [ref]$by) | Should Be $false
     }
+    It 'keeps the guard of a lockdown whose record is not written yet, or whose state.json was lost' {
+        $by = $null
+        $f = New-Object SpyCut.Core.TargetFilter
+        $pump0 = New-Object SpyCut.Core.Pump($f, "$TestDrive\led0.txt", [Environment]::GetFolderPath('Windows'))
+        $g = New-Object SpyCut.Core.LockdownGuard($pump0)
+        $old = '{"lockdown":{"active":false,"endedUtc":"' + [datetime]::UtcNow.AddMinutes(-5).ToString('o') + '","endedBy":"restore-ui"}}'
+        $g.Arm($true, [string[]]@(), [string[]]@())
+        foreach ($t in $old, '{"armed":[]}', '{ broken', '') { $g.StandDownIfEnded($t, [ref]$by) | Should Be $false }
+        $g.StandDownIfEnded([NullString]::Value, [ref]$by) | Should Be $false
+        $g.Armed | Should Be $true
+        Start-Sleep -Milliseconds 20
+        # what the restore paths write when the record was lost
+        $s = [pscustomobject]@{ armed = @() }
+        Import-Module (Join-Path $repo 'src\Restore.psm1') -DisableNameChecking
+        [void](Set-STStateRestored -State $s -Always)
+        $g.StandDownIfEnded(($s | ConvertTo-Json -Depth 5), [ref]$by) | Should Be $true
+        $by | Should Be 'restore-ui'
+        $g.Armed | Should Be $false
+        $pump0.Dispose()
+    }
+    It 'guards a lockdown of which only one rule came on' {
+        $f = New-Object SpyCut.Core.TargetFilter
+        $pump0 = New-Object SpyCut.Core.Pump($f, "$TestDrive\led1.txt", [Environment]::GetFolderPath('Windows'))
+        $g = New-Object SpyCut.Core.LockdownGuard($pump0)
+        $r = New-Object SpyCut.Core.LockdownResult
+        $g.ArmFrom($r); $g.Armed | Should Be $false
+        $r.RulesEnabled.Add('SpyCut block outbound')
+        $g.ArmFrom($r); $g.Armed | Should Be $true
+        $pump0.Dispose()
+    }
     It 'parses the JSON our writers produce (BOM, escapes, nesting, numbers)' {
         $o = [SpyCut.Core.MiniJson]::Parse([char]0xFEFF + '{ "a": [1, 2.5e1, -3], "b": { "c": "x\"y\\z\u00e9" }, "d": null, "e": false }')
         $o['a'][1] | Should Be 25

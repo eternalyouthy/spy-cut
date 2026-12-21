@@ -22,7 +22,8 @@ function New-STFilter {
         $uw = [bool](Get-Prop $e 'userWritable' $true)          # unknown -> no path-only trust
         $signer = [string](Get-Prop $e 'signer' '')
         if (-not $signer) { $signer = [NullString]::Value }
-        $cache.Set([string]$e.path, [int64]$e.lastWriteTicks, [int64]$e.length, [string]$e.status, $signer, $uw)
+        # No stamp (written by an older version): never fresh, so the file is verified again on its next access.
+        $cache.Set([string]$e.path, [int64]$e.lastWriteTicks, [int64]$e.length, [string]$e.status, $signer, $uw, [string](Get-Prop $e 'stamp' ''), [string](Get-Prop $e 'sha256' ''))
     }
     $f = New-Object SpyCut.Core.TargetFilter($cache)
 
@@ -50,17 +51,29 @@ function New-STFilter {
     }
     foreach ($r in @($Config.discovery.readers)) {
         if (-not $r.accepted) { continue }
+        # Not Get-Prop: it would turn an empty list ("limited, but no folder known": trusted nowhere) into "no limit".
+        $folders = @()
+        if ($r.PSObject.Properties['folders'] -and $null -ne $r.folders) {
+            $folders = @($r.folders | Where-Object { $_ })
+            if ($folders.Count -eq 0) { continue }
+        }
         $p = $f.AddPrincipal("reader:$($r.id)", 'reader', $r.id, $r.name, [string[]]@($r.signers))
         foreach ($pat in @($r.patterns)) { if ($pat) { $f.AddPattern($p, [string]$pat) } }
+        foreach ($d in $folders) { if ($d) { $f.AddScope($p, [string]$d) } }
     }
     $i = 0
     foreach ($u in @(Get-Prop $Config.whitelist 'user' @())) {
         if (-not $u -or -not (Get-Prop $u 'image')) { continue }
+        if (Test-STRunsAnything -Image ([string]$u.image)) {
+            # Accepted by versions before 0.6.1. It would let every script that this program can run read everything.
+            Write-STLog WARN "whitelist entry ignored: $($u.image) runs or copies whatever it is told (D53)"
+            continue
+        }
         $p = $f.AddPrincipal("user:$i", 'user', 'user', [string](Get-Prop $u 'name' $u.image), [string[]]@(Get-Prop $u 'signers' @()))
         $f.AddPattern($p, [string]$u.image)
         # Unsigned image the user confirmed in the Restore UI: trusted only in this exact version.
         $pin = Get-Prop $u 'pin'
-        if ($pin -and (Get-Prop $pin 'lastWriteTicks') -and $null -ne (Get-Prop $pin 'length')) { $f.AddPin($p, [int64]$pin.lastWriteTicks, [int64]$pin.length) }
+        if ($pin -and (Get-Prop $pin 'lastWriteTicks') -and $null -ne (Get-Prop $pin 'length')) { $f.AddPin($p, [int64]$pin.lastWriteTicks, [int64]$pin.length, [string](Get-Prop $pin 'sha256' '')) }
         $i++
     }
     return $f

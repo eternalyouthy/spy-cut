@@ -313,7 +313,45 @@ function Test-STLockdownActive {
     return [bool]($State -and $State.PSObject.Properties['lockdown'] -and $State.lockdown -and $State.lockdown.PSObject.Properties['active'] -and $State.lockdown.active)
 }
 
-Export-ModuleMember -Function Get-STFirewallGroup, Get-STFirewallRuleSpecs, Install-STFirewallRules, Get-STFirewallRules, Remove-STFirewallRules,
+function Get-STEnabledBlockRules {
+    <# Names of our block rules that are enabled right now; empty if the firewall cannot be read. #>
+    try { return @(Get-STFirewallRules | Where-Object { $_.Enabled -and $_.Action -eq 0 } | ForEach-Object { [string]$_.Name }) } catch { return @() }
+}
+
+function Test-STLockdownInPlace {
+    <#
+        Is the network blocked by SpyCut, whatever the record says? The record if it is active, else the layers
+        themselves: a lost or damaged state.json must not hide a lockdown from the Restore window.
+    #>
+    param($State)
+    if (Test-STLockdownActive $State) { return $true }
+    try { if ([SpyCut.Core.Wfp]::CountPresent() -gt 0) { return $true } } catch { }
+    return [bool](@(Get-STEnabledBlockRules).Count)
+}
+
+function Repair-STState {
+    <#
+        state.json missing or damaged: writes a new one, with an active lockdown record if the block is in place
+        (so it stays guarded and can be restored). Returns what was wrong, or $null if the file was fine.
+    #>
+    return (Invoke-STLocked {
+        $p = (Get-STPaths).State
+        $old = $null
+        if ([IO.File]::Exists($p)) { $t = Read-STText $p; try { $old = $t | ConvertFrom-Json } catch { } }
+        if ($old -is [Management.Automation.PSCustomObject]) { return $null }
+        $s = Open-STState
+        $wfp = $false; try { $wfp = [SpyCut.Core.Wfp]::CountPresent() -gt 0 } catch { }
+        $rules = @(Get-STEnabledBlockRules)
+        if ($wfp -or $rules.Count) {
+            $m = @(@(if ($wfp) { 'wfp' }) + @(if ($rules.Count) { 'firewall' })) -join '+'
+            [void](Set-STLockdownRecord -State $s -Method $m -Rules ([string[]]$rules) -Wfp:$wfp)
+        }
+        Save-STJson -InputObject $s -Path $p -Depth 12
+        return "state.json was $($s.recoveredFrom)"
+    })
+}
+
+Export-ModuleMember -Function Get-STEnabledBlockRules, Test-STLockdownInPlace, Repair-STState, Get-STFirewallGroup, Get-STFirewallRuleSpecs, Install-STFirewallRules, Get-STFirewallRules, Remove-STFirewallRules,
     Set-STFirewallRulesEnabled, Test-STFirewallUsable, Invoke-STAdapterLockdown, Restore-STAdapters, Restore-STFirewallProfiles,
     Get-STRdpStatus, Get-STRemoteAccessTools, Set-STLockdownRecord, Test-STLockdownActive,
     New-STWfpOptions, ConvertTo-STRuleSpecArray, Get-STRuleSpecsFor, Install-STWfpBase, Remove-STWfpLockdown, Get-STGuardArming
