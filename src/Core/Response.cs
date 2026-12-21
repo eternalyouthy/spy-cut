@@ -60,6 +60,22 @@ namespace SpyCut.Core
             return false;
         }
 
+        /// <summary>
+        /// Learning mode: may this reader be recorded as a candidate (no kill, no lockdown)? Returns null if so,
+        /// otherwise why it gets the full response. Only a valid signature with a named signer qualifies, and never
+        /// a program that runs or copies whatever it is told: its signature says nothing about the script.
+        /// </summary>
+        public static string LearnVeto(string image, SigInfo sig, string originalFilename)
+        {
+            if (string.IsNullOrEmpty(image)) return "process image unknown";
+            if (RunsAnything(image, originalFilename)) return "script host or generic tool: never learned";
+            if (sig == null) return "the signature could not be checked";
+            if (sig.Status == "NotSigned") return "not signed";
+            if (sig.Status != "Valid") return "the signature is " + sig.Status;
+            if (string.IsNullOrEmpty(sig.Signer)) return "the signature names no publisher";
+            return null;
+        }
+
         public static bool IsUnder(string path, string folder)
         {
             if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(folder)) return false;

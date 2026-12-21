@@ -49,6 +49,8 @@ namespace SpyCut.Core
         public List<Pin> Pins = new List<Pin>();
         /// <summary>Global readers only: folders (wildcards per path segment) this reader may read; empty = everything.</summary>
         public List<Regex> Scopes = new List<Regex>();
+        /// <summary>User whitelist only: catalog app ids whose data this program may read; empty = every app.</summary>
+        public HashSet<string> Apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 
     public sealed class Pin
@@ -65,9 +67,11 @@ namespace SpyCut.Core
         public string Kind;       // file | dir
         public string Inherit;    // none | files | all
         public int Owner;         // principal id of the owning app instance
-        public string AppKey;
+        public string AppKey;     // "chrome|S-1-5-21-..."
         public string AppName;
         public string Items;      // human-readable item names
+        /// <summary>Catalog id of the app the data belongs to ("chrome").</summary>
+        public string AppId { get { return string.IsNullOrEmpty(AppKey) ? null : AppKey.Split('|')[0]; } }
     }
 
     public sealed class Decision
@@ -78,6 +82,12 @@ namespace SpyCut.Core
         public string ObjectName;     // normalized
         public string Image;          // normalized process image
         public string MatchedPrincipal;
+        /// <summary>
+        /// Alert only: an unknown program read known data under its own name. Learning mode may record it as a
+        /// candidate instead, if its signature allows (Policy.LearnVeto). Never set for a disguised read, for a
+        /// catalog app reading another app's data, or for a whitelisted path with the wrong signature.
+        /// </summary>
+        public bool Learnable;
     }
 
     public sealed class SigInfo
@@ -90,6 +100,7 @@ namespace SpyCut.Core
         public DateTime VerifiedUtc;
         public string Stamp;      // FileStamp: volume, file ID, last USN; "" = unknown (written by an older version): never fresh
         public string Sha256;     // unsigned images only (compared with the user's pin)
+        public string OriginalName;   // OriginalFilename of the version resource; "" = none, null = not looked up yet
     }
 
     /// <summary>
@@ -257,11 +268,20 @@ namespace SpyCut.Core
             p.Scopes.Add(new Regex(rx, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled));
         }
 
+        /// <summary>Limits a user whitelist entry to the data of one catalog app. Several calls add up.</summary>
+        public void AddAppScope(int principal, string appId)
+        {
+            var p = GetPrincipal(principal);
+            if (p == null || p.Kind != "user" || string.IsNullOrEmpty(appId)) return;
+            p.Apps.Add(appId);
+        }
+
         /// <summary>A global reader (system, accepted third-party, user whitelist) that may read this object.</summary>
         bool ReadsAll(int id, string obj)
         {
             if (!_global.Contains(id)) return false;
             var p = _principals[id];
+            if (p.Apps.Count > 0) return false;          // app-scoped: see ReadsFor
             if (p.Scopes.Count == 0) return true;
             foreach (var s in p.Scopes) if (obj != null && s.IsMatch(obj)) return true;
             return false;
@@ -381,13 +401,15 @@ namespace SpyCut.Core
         /// <summary>
         /// An app-scoped reader (catalog "readers" of an app, e.g. a GPU tool scanning Steam's config for
         /// the game library) may read that app's data, in every instance of the app, and nothing else.
+        /// The same goes for a user whitelist entry with an app list (learning mode, a false positive).
         /// </summary>
         bool ReadsFor(int id, TargetHit t)
         {
             if (t == null) return false;
             var p = GetPrincipal(id); var o = GetPrincipal(t.Owner);
-            return p != null && o != null && p.Kind == "appReader" && o.Kind == "app"
-                && string.Equals(p.AppId, o.AppId, StringComparison.OrdinalIgnoreCase);
+            if (p == null || o == null || o.Kind != "app") return false;
+            if (p.Kind == "user") return o.AppId != null && p.Apps.Contains(o.AppId);
+            return p.Kind == "appReader" && string.Equals(p.AppId, o.AppId, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Principals whose executable patterns match the image path (cached per path).</summary>
@@ -493,6 +515,11 @@ namespace SpyCut.Core
             d.Reason = disguised != null ? disguised : d.Target == null
                 ? "an audited file was read through a name that is not in the target list (hardlink, alias or another tool's SACL)"
                 : (string.IsNullOrEmpty(d.Image) ? "process image unknown" : "process is not whitelisted for this data");
+            if (disguised == null && d.Target != null && !string.IsNullOrEmpty(d.Image))
+            {
+                d.Learnable = true;
+                foreach (int id in procs) if (_principals[id].Kind == "app") d.Learnable = false;
+            }
             return d;
         }
     }

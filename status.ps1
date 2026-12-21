@@ -8,7 +8,7 @@
 param([int]$Reports = 5)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-foreach ($m in 'Common', 'Arming', 'Engine', 'Lockdown') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Engine', 'Lockdown', 'Learning') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'status.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
@@ -25,6 +25,13 @@ foreach ($t in 'Watcher', 'Watchdog', 'Rediscover') {
     Write-Host ("  task {0,-11} {1}" -f $t, $st)
 }
 try { if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore } } catch { }
+$learn = Read-STLearning
+if ($learn) {
+    $lp = Get-STLearningProgress $learn
+    if ([string]$cfg.mode -eq 'Learn') { Write-Host ("  learning: day {0:N1}, {1} program(s) waiting for your review{2}" -f $lp.Days, $lp.Open, $(if ($lp.Due) { ': REVIEW DUE (Restore window > Review learned programs)' } else { " ($($lp.Reason))" })) -ForegroundColor $(if ($lp.Due) { 'Yellow' } else { 'Gray' }) }
+    elseif ($lp.Open) { Write-Host "  learning: ended; $($lp.Open) recorded program(s) were never reviewed (Restore window > Review learned programs)" -ForegroundColor Yellow }
+    foreach ($c in @($learn.candidates | Where-Object { -not $_.skippedUtc } | Select-Object -First 10)) { Write-Host "    $($c.image)  [$($c.signer)]  reads $(@($c.apps | ForEach-Object { $_.name }) -join ', ') ($($c.count)x)" }
+}
 $au = Get-STAuditStatus
 Write-Host ("  auditing: File System {0}, Process Creation {1}, command lines {2}" -f $(if ($au.FileSystem) { 'on' } else { 'OFF' }), $(if ($au.ProcessCreation) { 'on' } else { 'OFF' }), $(if ($au.CommandLine) { 'on' } else { 'OFF' }))
 try {

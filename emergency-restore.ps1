@@ -445,7 +445,7 @@ function Invoke-EmergencyRestore {
     }
     if ($modeSwitched) {
         Write-Host 'SpyCut is now in Test mode (it still detects and writes reports, but kills and blocks nothing).'
-        Write-Host 'Read the report first. To re-arm later:  powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Armed'
+        Write-Host 'Read the report first. To re-arm later:  powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode Armed  (or -Mode Learn)'
     }
     return [int]($problems.Count -gt 0)
 }

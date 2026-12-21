@@ -19,8 +19,8 @@
     control case gets no 4663, the probe says so and draws no conclusion.
 
     SpyCut treats any audited read by a non-whitelisted process as an alert, these dummy files
-    included. In Armed mode that kills this window and locks the network down, so the probe refuses
-    to run while the watcher reports Armed unless -AllowArmed is given. Test mode or no install is fine
+    included. In Armed or Learn mode that kills this window and locks the network down, so the probe refuses
+    to run while the watcher reports one of them unless -AllowArmed is given. Test mode or no install is fine
     (Test mode writes a report for case 1, which is expected).
 
     Nothing is sent anywhere. Output: one line per case and a verdict; exit code 0 = all audited,
@@ -48,12 +48,12 @@ $hb = Join-Path $env:ProgramData 'SpyCut\data\heartbeat.json'
 try {
     if (Test-Path -LiteralPath $hb) {
         $mode = [string](Get-Content -LiteralPath $hb -Raw | ConvertFrom-Json).mode
-        if ($mode -eq 'Armed' -and -not $AllowArmed) {
-            throw "SpyCut's watcher is in Armed mode: case 1 would kill this window and lock the network down. Reinstall in Test mode, or pass -AllowArmed."
+        if ($mode -in 'Armed', 'Learn' -and -not $AllowArmed) {
+            throw "SpyCut's watcher is in $mode mode (not Test mode): case 1 would kill this window and lock the network down. Reinstall in Test mode, or pass -AllowArmed."
         }
         if ($mode) { Write-Host "SpyCut watcher mode: $mode" }
     }
-} catch { if ($_.Exception.Message -like '*Armed mode*') { throw } }
+} catch { if ($_.Exception.Message -like '*(not Test mode)*') { throw } }
 
 if (-not ('SpyCutSim.BackupProbe' -as [type])) {
     Add-Type -TypeDefinition @'

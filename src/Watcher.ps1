@@ -22,7 +22,7 @@ param([switch]$Console, [int]$RunSeconds = 0)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Discovery', 'Engine', 'Lockdown', 'Quarantine', 'Response') {
+foreach ($m in 'Common', 'Discovery', 'Engine', 'Lockdown', 'Quarantine', 'Response', 'Learning') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 
@@ -166,9 +166,11 @@ $flushWarned = $false
 Write-Out INFO ("watcher started (mode {0}, pid {1}): {2} target(s), {3} principal(s), {4} cached signature(s), {5} folder(s) watched for updates, {6} running process(es) mapped, firewall rules {7}{8}" -f
     $mode, $PID, $filter.TargetCount, $filter.PrincipalCount, $filter.Cache.Count, $warmer.WatchCount, $seeded, @($options.firewallRules).Count,
     $(if ($after -gt 0) { ", replaying backlog after record $after" } else { '' }))
-if ($mode -eq 'Armed' -and @($options.firewallRules).Count -eq 0) { Write-Out WARN 'Armed mode without pre-created firewall rules: a lockdown falls back to disabling network adapters. Re-run install.ps1.' }
+if ((Test-STRespondingMode $mode) -and @($options.firewallRules).Count -eq 0) { Write-Out WARN 'No pre-created firewall rules: a lockdown falls back to disabling network adapters. Re-run install.ps1.' }
 
 $cfgStamp = (New-Object IO.FileInfo $paths.Config).LastWriteTimeUtc
+if ($mode -eq 'Learn') { try { [void](Start-STLearning) } catch { Write-STLog ERROR "learning log: $_" } }
+$nextLearnCheck = [datetime]::UtcNow.AddMinutes(5)
 $nextBeat = [datetime]::MinValue; $nextCfgCheck = [datetime]::UtcNow.AddSeconds(10); $nextFlush = [datetime]::UtcNow; $nextPrune = [datetime]::UtcNow.AddSeconds(60)
 
 try {
@@ -178,13 +180,17 @@ try {
             try {
                 switch ($item.Type) {
                     'verified' { Write-Out INFO "verified + resumed: $($item.Decision.Image) (PID $($item.Event.ProcessId)) -> $($item.Decision.MatchedPrincipal)" }
+                    'candidate' {
+                        $c = Add-STLearningItem -Item $item
+                        if ($c) { Write-Out INFO "learning: $c" } elseif ($Console) { Write-Host "    ~ candidate $($item.Decision.Image) -> $($item.Decision.ObjectName)" }
+                    }
                     'error'    { Write-Out WARN "pump: $($item.Message)" }
                     'lockdown-undo' { [void](Add-STLockdownAttempt -Attempt $item.Guard -Pump $pump); if ($Console) { Write-Host "    lockdown undo #$($item.Guard.Number): $($item.Message)" } }
                     'lockdown-ended' { Write-Out INFO "lockdown guard stood down: the lockdown was ended by $($item.Guard.Disarmed) ($($item.Message))" }
                     default {
                         if ($item.Response) {
                             $r = $item.Response
-                            Write-Out ALERT ("[{0}] {1} PID {2}: {3}" -f $item.Type, $(if ($r.Armed) { 'Armed' } else { 'Test' }), $r.Offender.Pid, (@($r.Actions | ForEach-Object { "$($_.Action)=$(if ($_.Ok) { 'ok' } else { 'FAILED' })" }) -join ', '))
+                            Write-Out ALERT ("[{0}] {1} PID {2}: {3}" -f $item.Type, $(if (-not $r.Armed) { 'Test' } elseif ($mode -eq 'Learn') { 'Learn' } else { 'Armed' }), $r.Offender.Pid, (@($r.Actions | ForEach-Object { "$($_.Action)=$(if ($_.Ok) { 'ok' } else { 'FAILED' })" }) -join ', '))
                         }
                         $inc = Invoke-STIncidentPipeline -Item $item -Mode $mode -Pump $pump -Options $options
                         if ($inc.isNew) { Write-Out ALERT "[$($inc.severity)] $($inc.verdict)" }
@@ -219,6 +225,7 @@ try {
                     $cfgStamp = $st
                     $cfg = Read-STJson $paths.Config
                     $mode = [string]$cfg.mode
+                    if ($mode -eq 'Learn') { [void](Start-STLearning) } else { Stop-STLearning }
                     Save-DirtySignatures $pump
                     $pump.Filter = New-Filter
                     $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
@@ -235,6 +242,12 @@ try {
         if ($now -ge $nextPrune) {
             $nextPrune = $now.AddSeconds(60)
             try { [void]$pump.Map.Prune() } catch { Write-STLog WARN "PID map prune failed: $_" }
+        }
+
+        # Learning mode: propose the review once it is due (later reminders come at logon, from rediscover.ps1).
+        if ($now -ge $nextLearnCheck) {
+            $nextLearnCheck = $now.AddMinutes(10)
+            if ($mode -eq 'Learn') { try { if (Send-STLearningProposal -First -ShortcutName ([string]$options.restoreShortcut)) { Write-Out INFO 'learning: review proposed to the user' } } catch { Write-STLog WARN "learning review check failed: $_" } }
         }
 
         if (-not $flushWarned -and $flusher.StoppedReason) {

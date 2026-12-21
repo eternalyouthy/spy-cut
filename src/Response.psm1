@@ -219,7 +219,7 @@ function New-STIncident {
             sessionId = $(if ($s) { $s.SessionId } else { $null })
             signature = $null; sha256 = $null; size = $null; fileCreatedUtc = $null; downloadedFrom = $null
         }
-        verdict = ''; targets = @(); events = @(); eventCount = 0; actions = @()
+        verdict = ''; targets = @(); appIds = @(); events = @(); eventCount = 0; actions = @()
         response = (ConvertFrom-STResponse $r)
         enrichment = $null; quarantine = @(); relaunches = @(); desktopCopies = @()
         reportBase = $null; dirty = $true; written = $false; notified = $false; liveDetection = $e.Live
@@ -273,6 +273,9 @@ function Add-STIncidentItem {
     if (-not $isRelaunch) {
         $tgt = if ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
         if (@($inc.targets) -notcontains $tgt) { $inc.targets = @($inc.targets) + $tgt }
+        # Catalog ids of the apps whose data was read: a false positive is trusted for these only (D56).
+        $ids = @(Get-Prop $inc 'appIds' @())
+        if ($t -and $t.AppId -and $ids -notcontains $t.AppId) { $inc | Add-Member -NotePropertyName appIds -NotePropertyValue @($ids + [string]$t.AppId) -Force }
     }
     $inc.verdict = Get-STVerdictLine $inc
     $inc.dirty = $true
@@ -335,26 +338,21 @@ function Get-STVerdictLine {
 }
 
 # ------------------------------------------------------------------ enrichment (after containment)
-function Find-STPersistence {
+function Get-STAutostartEntries {
     <#
-        Autostart entries that reference the image: Run/RunOnce (machine + loaded user hives),
-        Startup folders, scheduled tasks, services, WMI command-line consumers.
-        match = path (full path found) | name (only the file name).
+        Every autostart entry of this PC, read-only: Run/RunOnce (machine + loaded user hives), services, Startup
+        folders, scheduled tasks, WMI command-line consumers. SpyCut's own tasks are left out.
+        { type; location; name; command; file } - file: the file itself for a Startup folder entry, else $null.
     #>
-    param([Parameter(Mandatory)][string]$Image)
-    $name = [IO.Path]::GetFileName($Image)
     $out = New-Object System.Collections.Generic.List[object]
     # SpyCut's own tasks (and the field-test tool's) run scripts from these admin-only folders: never "remove them".
     $own = @()
     try { $r0 = (Get-STPaths).Root; $own = @($r0.TrimEnd('\') + '\', (Join-Path (Split-Path -Parent $r0) 'SpyCut-FieldTest').TrimEnd('\') + '\') } catch { }
-    function Test-Ref([string]$Text) {
-        if (-not $Text) { return $null }
-        foreach ($o in $own) { if ($Text.IndexOf($o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $null } }
-        if ($Text.IndexOf($Image, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return 'path' }
-        if ($Text -match ('(?i)(^|[\\/"\s])' + [regex]::Escape($name) + '($|["\s,])')) { return 'name' }
-        return $null
+    function Add([string]$Type, [string]$Where, [string]$Entry, [string]$Cmd, [string]$File) {
+        if (-not $Cmd -and -not $File) { return }
+        foreach ($o in $own) { if ($Cmd -and $Cmd.IndexOf($o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return } }
+        $out.Add([pscustomobject][ordered]@{ type = $Type; location = $Where; name = $Entry; command = $Cmd; file = $(if ($File) { $File } else { $null }) })
     }
-    function Add([string]$Type, [string]$Where, [string]$Entry, [string]$Cmd, [string]$M) { $out.Add([pscustomobject][ordered]@{ type = $Type; location = $Where; name = $Entry; command = $Cmd; match = $M }) }
 
     $runKeys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
     $hives = @(@{ Root = [Microsoft.Win32.Registry]::LocalMachine; Label = 'HKLM' })
@@ -365,7 +363,7 @@ function Find-STPersistence {
             foreach ($rk in $runKeys) {
                 try {
                     $k = $h.Root.OpenSubKey($rk); if (-not $k) { continue }
-                    foreach ($v in $k.GetValueNames()) { $c = [string]$k.GetValue($v); $m = Test-Ref $c; if ($m) { Add 'Run key' "$($h.Label)\$rk" $v $c $m } }
+                    foreach ($v in $k.GetValueNames()) { Add 'Run key' "$($h.Label)\$rk" $v ([string]$k.GetValue($v)) }
                     $k.Close()
                 } catch { }
             }
@@ -376,7 +374,7 @@ function Find-STPersistence {
         foreach ($n in $svc.GetSubKeyNames()) {
             $k = $svc.OpenSubKey($n); if (-not $k) { continue }
             $c = [string]$k.GetValue('ImagePath', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $k.Close()
-            $m = Test-Ref $c; if ($m) { Add 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c $m }
+            Add 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c
         }
         $svc.Close()
     } catch { }
@@ -394,8 +392,7 @@ function Find-STPersistence {
             $text = $null
             if ($f.Extension -ieq '.lnk' -and $shell) { try { $l = $shell.CreateShortcut($f.FullName); $text = "$($l.TargetPath) $($l.Arguments)" } catch { } }
             elseif ($f.Length -lt 64KB) { try { $text = [IO.File]::ReadAllText($f.FullName) } catch { } }
-            if ($f.FullName -ieq $Image) { $text = $Image }
-            $m = Test-Ref $text; if ($m) { Add 'Startup folder' $dir $f.Name $text $m }
+            Add 'Startup folder' $dir $f.Name $text $f.FullName
         }
     }
     try {
@@ -408,8 +405,7 @@ function Find-STPersistence {
                 try {
                     foreach ($a in @($t.Definition.Actions)) {
                         if ($a.Type -ne 0) { continue }
-                        $c = "$($a.Path) $($a.Arguments)"; $m = Test-Ref $c
-                        if ($m) { Add 'Scheduled task' $fo.Path $t.Path $c $m }
+                        Add 'Scheduled task' $fo.Path $t.Path "$($a.Path) $($a.Arguments)"
                     }
                 } catch { }
             }
@@ -417,11 +413,24 @@ function Find-STPersistence {
     } catch { }
     try {
         foreach ($c in @(Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction Stop)) {
-            $cmd = "$($c.ExecutablePath) $($c.CommandLineTemplate)"; $m = Test-Ref $cmd
-            if ($m) { Add 'WMI subscription' 'root\subscription' $c.Name $cmd $m }
+            Add 'WMI subscription' 'root\subscription' $c.Name "$($c.ExecutablePath) $($c.CommandLineTemplate)"
         }
     } catch { }
     return $out.ToArray()
+}
+
+function Find-STPersistence {
+    <# Autostart entries that reference the image. match = path (full path found) | name (only the file name). #>
+    param([Parameter(Mandatory)][string]$Image)
+    $rx = '(?i)(^|[\\/"\s])' + [regex]::Escape([IO.Path]::GetFileName($Image)) + '($|["\s,])'
+    $out = @()
+    foreach ($e in @(Get-STAutostartEntries)) {
+        $cmd = if ($e.file -and $e.file -ieq $Image) { $Image } else { [string]$e.command }
+        if (-not $cmd) { continue }
+        $m = if ($cmd.IndexOf($Image, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'path' } elseif ($cmd -match $rx) { 'name' } else { $null }
+        if ($m) { $out += [pscustomobject][ordered]@{ type = $e.type; location = $e.location; name = $e.name; command = $cmd; match = $m } }
+    }
+    return $out
 }
 
 function Test-STSharedImage {
@@ -530,6 +539,15 @@ function Invoke-STIncidentEnrichment {
 }
 
 # ------------------------------------------------------------------ report text
+function Test-STMayPredate {
+    <#
+        Caught while SpyCut was still learning: the program may have been on this PC, and reading the same data,
+        before SpyCut was installed. Then the earlier reads went unseen and the theft must be assumed.
+    #>
+    param($Incident)
+    return (Get-Prop $Incident 'mode') -eq 'Learn' -and (Get-Prop $Incident 'severity') -eq 'high' -and (Get-Prop $Incident 'kind') -ne 'session-copy'
+}
+
 function Format-STIncidentText {
     param([Parameter(Mandatory)]$Incident)
     $i = $Incident; $p = $i.process; $r = Get-Prop $i 'response'; $en = Get-Prop $i 'enrichment'
@@ -624,6 +642,20 @@ function Format-STIncidentText {
         & $L '   A validly signed browser read another browser''s data (e.g. Edge importing from Chrome).'
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
+        $theft = {
+            param([string]$First)
+            & $L $First
+            & $L '     Telegram, on your phone: Settings > Devices, end the session of THIS PC (a thief''s copy of it ends too),'
+            & $L '     log in here again, then end all other sessions; Discord: change password (revokes the token);'
+            & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'
+        }
+        $predates = Test-STMayPredate $i
+        if ($predates) {
+            & $L '   SOMETHING ON THIS PC ALREADY READS YOUR CREDENTIALS. SpyCut is still in its learning phase, so this'
+            & $L '   program may have been here before SpyCut and may have read the same data many times unseen.'
+            & $L '   Unless you know the program and it is harmless (section 7), assume the data is stolen:'
+            & $theft '   - From ANOTHER device: change your passwords;'
+        }
         & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
         if ((Get-Prop $i 'kind') -eq 'session-copy') {
             $copy = @(@($i.events) | ForEach-Object { $_.object } | Where-Object { $_ }) | Select-Object -First 1
@@ -643,10 +675,7 @@ function Format-STIncidentText {
         } else {
             & $L '   - Delete the file shown above and every autostart entry listed for it.'
         }
-        & $L '   - If the theft may have succeeded, from ANOTHER device: change your passwords;'
-        & $L '     Telegram, on your phone: Settings > Devices, end the session of THIS PC (a thief''s copy of it ends too),'
-        & $L '     log in here again, then end all other sessions; Discord: change password (revokes the token);'
-        & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'
+        if (-not $predates) { & $theft '   - If the theft may have succeeded, from ANOTHER device: change your passwords;' }
         if ($r -and $r.armed -and (Test-STNetworkBlocked $i)) {
             & $L '   - The network stays OFF until you restore it. Restore only after reading this report:'
             if ($script:RestoreShortcut) { & $L "     double-click the '$($script:RestoreShortcut)' shortcut on your Desktop (it asks for administrator rights)." }
@@ -792,7 +821,7 @@ function Get-STAlertText {
         return @{ Title = 'SpyCut: one browser read another browser''s saved data'
                   Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }
     }
-    if ($Incident.mode -eq 'Armed' -and (-not $r -or -not $r.armed)) {
+    if ((Test-STRespondingMode $Incident.mode) -and (-not $r -or -not $r.armed)) {
         return @{ Title = 'SpyCut: suspicious access to saved passwords (NOT stopped)'
                   Text = "$lead`n  $($p.image)`n  $what`n`nSpyCut did NOT stop it: it saw this too late (for example, it happened before SpyCut started) or could not respond. The program may still be running and the network is on.`n`nRead ${report}: it says what to do now." }
     }
@@ -807,8 +836,21 @@ function Get-STAlertText {
              elseif ($r.killed) { 'SpyCut: possible password theft stopped' } else { 'SpyCut: possible password theft, network blocked' }
     $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for administrator rights)' }
     $end = if (Test-STNetworkBlocked $Incident) { "Read $report.`nTo get the network back after reading it: $hint." } else { "Unplug the network cable or turn Wi-Fi off now, then read $report." }
+    # Learning mode: a program that was here before SpyCut may have done this many times already.
+    $old = if (Test-STMayPredate $Incident) { "`n`nSpyCut was installed only recently: this program may have been on this PC, and reading your passwords, before that. Change your passwords from another device." } else { '' }
     return @{ Title = $title
-              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net`n`n$end" }
+              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net$old`n`n$end" }
+}
+
+function Send-STUserMessage {
+    <# One non-blocking message box in every active session (only the watcher and rediscover enable them). Returns how many were sent. #>
+    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][string]$Text)
+    if (-not $script:MessageBoxEnabled) { return 0 }
+    $n = 0
+    foreach ($s in [SpyCut.Core.Sessions]::List()) {
+        if ($s.State -eq 'Active' -and [SpyCut.Core.Sessions]::SendMessage($s.SessionId, $Title, $Text)) { $n++ }
+    }
+    return $n
 }
 
 function Send-STIncidentAlert {
@@ -826,7 +868,7 @@ function Send-STIncidentAlert {
 }
 
 function Write-STEventLogEntry {
-    <# Application log, source SpyCut. Ids: 2001 low, 3001 high (Armed), 3002 high (Test), 3010 relaunch, 3100 tamper/health. #>
+    <# Application log, source SpyCut. Ids: 2001 low, 3001 high (Armed, Learn), 3002 high (Test), 3010 relaunch, 3100 tamper/health. #>
     param([Parameter(Mandatory)][int]$Id, [Parameter(Mandatory)][string]$Message, [ValidateSet('Information', 'Warning', 'Error')][string]$Type = 'Warning')
     if (-not $script:EventLogEnabled) { return }
     try {
@@ -837,7 +879,7 @@ function Write-STEventLogEntry {
 
 function Write-STIncidentEventLog {
     param([Parameter(Mandatory)]$Incident, [switch]$Relaunch)
-    $id = if ($Relaunch) { 3010 } elseif ($Incident.severity -eq 'low') { 2001 } elseif ($Incident.mode -eq 'Armed') { 3001 } else { 3002 }
+    $id = if ($Relaunch) { 3010 } elseif ($Incident.severity -eq 'low') { 2001 } elseif (Test-STRespondingMode $Incident.mode) { 3001 } else { 3002 }
     $type = if ($Incident.severity -eq 'low') { 'Warning' } else { 'Error' }
     Write-STEventLogEntry -Id $id -Type $type -Message ("$($Incident.verdict)`r`n`r`n" + (Get-STIncidentJson $Incident))
 }
@@ -1108,7 +1150,7 @@ function Write-STSystemAlert {
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
     Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
-    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
     ConvertFrom-STGuardAttempt, Add-STLockdownAttempt

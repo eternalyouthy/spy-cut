@@ -66,6 +66,7 @@ D49 (when one app may read another app's data).
 
 **Legitimate readers and false positives**
 
+* [D56](#d56--learning-mode-as-built-and-a-length-the-user-chooses) Learning mode as built, and a length the user chooses
 * [D43](#d43--rediscovery-keeps-the-system-readers-readers-trusted-for-one-app-only) Rediscovery keeps the system readers; readers trusted for one app only
 * [D44](#d44--learning-mode-a-supervised-baseline-never-a-blind-one) Learning mode: a supervised baseline, never a blind one
 * [D37](#d37--low-severity-reads-are-grouped-per-program-app-not-per-process) Low-severity reads are grouped per (program, app), not per process
@@ -236,8 +237,8 @@ just the same. Only the test on a clean install with SAC on will tell.
 
 ## D10 — Default mode is `Test` until v1.0
 
-*Status: in force for now. Once learning mode (D44) lands, a fresh install defaults to Learn. The
-Desktop gets a shortcut to the reports, not the reports themselves (D41).*
+*Status: replaced by D56: a fresh install learns first (or starts in Armed, the user's choice). Test is
+still there with `-Mode Test`. The Desktop gets a shortcut to the reports, not the reports themselves (D41).*
 
 Until v1.0 is stabilized, a plain `install.ps1` installs in Test mode: every detection gets a
 report (install folder and Desktop) and a message box, but nothing is killed, blocked or
@@ -896,7 +897,8 @@ comes from the Opera signature only, as for the per-user Opera install itself.
 
 ## D44 — Learning mode: a supervised baseline, never a blind one
 
-*Status: planned, not implemented yet.*
+*Status: implemented (0.7.0). D56 has the details that were settled while building it, and makes the length
+the user's choice.*
 
 Every PC has legitimate readers the catalog does not know: backup and AV products, sync clients,
 password managers, vendor services (see D43), tools installed by the user. A first period after
@@ -1074,7 +1076,7 @@ the code it runs is not the vendor's.
 
 Risk of false positives: an import feature in a non-browser app (a password manager importing from a
 browser) is not in the catalog as an app and was never covered by cross-app; it goes through the
-user whitelist. (User whitelist entries have no app scope yet: that comes with learning mode, D44.
+user whitelist. (User whitelist entries had no app scope then; since D56 they do.
 Until then an entry may read every protected app, and the Restore window says so.)
 
 ## D50 — Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
@@ -1308,6 +1310,48 @@ of `state.json` (the same program that damages one damages both).
   sessions" leaves the thief logged in. The report now says: end this PC's session from the phone, log in
   again, then end the others.
 
+## D56 — Learning mode as built, and a length the user chooses
+
+D44 is the design. These points were settled while building it:
+
+* **The decision needs a signature, so the reader waits for it.** An unknown reader is suspended (D14), its
+  signature is checked, and then it either becomes a candidate and goes on, or gets the full response. If
+  the check fails or times out, it is not learnable. Other reads that arrive during the check are
+  evaluated afterwards, not lost. Repeated reads of the same data by the same program are grouped.
+* **Unsigned means the full response, wherever the file is.** D44 spoke of user-writable folders. An unsigned
+  reader in an admin-only folder is not learnable either: there is no publisher to pin the trust to.
+* **Never learnable:** script hosts, LOLBins and copy tools (also renamed: the original file name in the version
+  resource counts), a catalog app reading another app's data (D49), a file whose name hides what it is
+  (D53), a program started on a copied session (D52), relaunches of a killed program.
+* **Part of Windows is not pre-selected.** `explorer.exe` or a COM host is signed and in an admin-only folder, but it
+  reads files for whoever uses it. Trusting it would let anyone at the keyboard copy the data unnoticed.
+  The review shows it unchecked, with that warning.
+* **The app scope is stored in the whitelist entry** (`apps`). No list means every app, so older entries keep working; an
+  empty list means none. A false positive confirmed in the Restore window gets the scope of its alert too,
+  so it no longer opens every protected app. Scopes are merged only for the same publisher or the same
+  pinned version.
+* **The review checks again.** The file must still exist, be validly signed, and by the same publisher as when it was
+  recorded. If a chosen program fails this, the PC is **not** switched to Armed: Armed mode would stop a
+  program the user has just approved.
+* **Left out is a decision too.** A program left unchecked is not counted as waiting again, unless it reads another
+  app's data.
+* **A report during learning says that the program may have been here before SpyCut**, and puts the "if
+  something was stolen" steps first.
+
+**Length.** The automatic length of D44 (7 days with the last 3 quiet, at most 14) stays the default. The user can choose 1 to
+60 days instead, or skip learning and start in Armed mode: at a first install (a question), with
+`install.ps1 -LearnDays` / `-Mode Armed`, or later in the Restore window. A short period may miss a weekly backup, and Armed without
+learning means more false positives at the start; the installer says so. Neither weakens the protection:
+Learn already stops unsigned programs and scripts, Armed stops more. A chosen length only decides when SpyCut **asks**;
+it still never arms itself.
+
+**Install-time look.** Unsigned programs in user-writable folders that start with Windows, and Defender's detections of the last
+30 days, are listed once. Both are read-only and only hints; nothing is stored or removed.
+
+Considered and rejected: letting the period end in Armed by itself (nobody would have looked at the list, so
+the first weekly backup afterwards could cut the network); a separate "ask me each time" mode (a box per reader
+trains people to click yes, and a stealer's box looks the same).
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses
@@ -1323,7 +1367,7 @@ of `state.json` (the same program that damages one damages both).
 * **`verified: false` catalog entries.** Paths, save modes and signers for those apps still
   need checking on real installs.
 * **What CI covers, and what it does not.** On every push an elevated Windows Server runner
-  installs SpyCut in Armed mode and runs kill, lockdown (rules swapped for TEST-NET-only
+  installs SpyCut in Armed mode, later switches to Learn mode and back through the review, and runs kill, lockdown (rules swapped for TEST-NET-only
   rules), report, quarantine (also locked files and the watchdog's retry), relaunch via a
   loader and via Task Scheduler, restore and uninstall, plus the field test's life cycle in
   Test mode. Not covered there: real traffic being cut, the message box, Desktop reports,

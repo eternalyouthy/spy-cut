@@ -23,7 +23,7 @@ namespace SpyCut.Core
 {
     public sealed class PumpItem
     {
-        public string Type;            // alert | crossapp | verified | verify-failed | relaunch | error
+        public string Type;            // alert | crossapp | candidate | verified | verify-failed | relaunch | error
         public RawEvent Event;
         public Decision Decision;
         public ProcSnapshot Snapshot;
@@ -32,13 +32,16 @@ namespace SpyCut.Core
         public ResponseResult Response;   // freeze/kill/lockdown result (alerts handled by the responder)
         public string IncidentKey;        // pid|createdTicks|image of the offender, shared by all its items
         public HotEntry Hot;              // relaunch: the hotlist entry that matched
+        public int Count = 1;             // candidate: reads this item stands for (repeats are grouped)
+        public SigInfo Signature;         // candidate: signer and folder, as checked
         public GuardAttempt Guard;        // lockdown-undo / lockdown-ended: what the lockdown guard saw and did
         public DateTime QueuedUtc = DateTime.UtcNow;
     }
 
     public sealed class Pump : IDisposable
     {
-        sealed class VerifyJob { public RawEvent Event; public Decision Decision; public bool Suspended; public DateTime? Created; public ProcSnapshot Snapshot; }
+        sealed class VerifyJob { public RawEvent Event; public Decision Decision; public bool Suspended; public DateTime? Created; public ProcSnapshot Snapshot;
+                                 public readonly ConcurrentQueue<RawEvent> More = new ConcurrentQueue<RawEvent>(); }     // learning: reads that arrived meanwhile
         sealed class RespondJob { public string Type; public RawEvent Event; public Decision Decision; public bool Suspended; public HotEntry Hot; public string Message; public bool HashCheck; }
 
         static readonly EventLogPropertySelector Selector = new EventLogPropertySelector(new[] {
@@ -93,6 +96,15 @@ namespace SpyCut.Core
         public long Received, Dropped, Allowed, Enqueued, Overflow, Errors, Verified, VerifyFailed, Suspends, LastRecordId;
         public long Received4663, Received4688, Relaunches, HashChecks;
         public long SelfReads, SessionCopies;
+        /// <summary>
+        /// Learning mode: an unknown but validly signed reader (no script host) becomes a candidate instead of an
+        /// alert. Everything else gets the same response as in Armed mode.
+        /// </summary>
+        public volatile bool Learning;
+        public long Candidates;
+        sealed class Seen { public DateTime RaisedUtc; public int Suppressed; }
+        readonly Dictionary<string, Seen> _candSeen = new Dictionary<string, Seen>(StringComparer.OrdinalIgnoreCase);
+        public int CandidateGroupSeconds = 60;       // one queue item per program and data item in this time; the rest is only counted
         // Audited reads by this very process are ours (the session-copy check hashes the real key_datas): dropped.
         public int SelfPid = System.Diagnostics.Process.GetCurrentProcess().Id;     // tests that use their own process as an offender set -1
         // Telegram started on a copy of the user's session (D52): checked per new process on its own thread.
@@ -301,8 +313,59 @@ namespace SpyCut.Core
                 case Verdict.Allowed: Interlocked.Increment(ref Allowed); return;
                 case Verdict.NeedsVerify: StartVerify(e, d); return;
                 case Verdict.CrossApp: Raise("crossapp", e, d, null, false, null); return;
-                default: Alert("alert", e, d, false, null); return;
+                default:
+                    if (Learning && d.Learnable) Learn(e, d);
+                    else Alert("alert", e, d, false, null);
+                    return;
             }
+        }
+
+        // ---------------------------------------------------------------- learning mode
+        /// <summary>Why this reader is no candidate; null = it is one. Looks the version resource up once per file version.</summary>
+        static string LearnVeto(string image, SigInfo sig)
+        {
+            if (sig != null && sig.OriginalName == null)
+            {
+                string o = null;
+                try { o = System.Diagnostics.FileVersionInfo.GetVersionInfo(image).OriginalFilename; } catch { }
+                sig.OriginalName = o ?? "";
+            }
+            return Policy.LearnVeto(image, sig, sig != null ? sig.OriginalName : null);
+        }
+
+        void Learn(RawEvent e, Decision d)
+        {
+            if (Policy.RunsAnything(d.Image, null)) { Alert("alert", e, d, false, null); return; }     // no signature can help: no delay
+            SigInfo sig = _filter.Cache.GetFresh(d.Image);
+            if (sig == null)
+            {
+                VerifyJob running;
+                if (_pending.TryGetValue(e.ProcessId, out running)) { if (running.More.Count < 50) running.More.Enqueue(e); return; }
+                StartVerify(e, d);       // suspended until the signature is known
+                return;
+            }
+            string veto = LearnVeto(d.Image, sig);
+            if (veto == null) Candidate(e, d, sig);
+            else Alert("alert", e, d, false, d.Reason + " (" + veto + ")");
+        }
+
+        void Candidate(RawEvent e, Decision d, SigInfo sig)
+        {
+            Interlocked.Increment(ref Candidates);
+            int count = 1;
+            string k = d.Image + "|" + d.Target.AppKey + "|" + d.Target.Items;
+            lock (_candSeen)
+            {
+                Seen s;
+                if (_candSeen.TryGetValue(k, out s))
+                {
+                    if ((DateTime.UtcNow - s.RaisedUtc).TotalSeconds < CandidateGroupSeconds) { s.Suppressed++; return; }
+                    count += s.Suppressed;
+                }
+                else if (_candSeen.Count > 2000) _candSeen.Clear();
+                _candSeen[k] = new Seen { RaisedUtc = DateTime.UtcNow };
+            }
+            TryEnqueue(new PumpItem { Type = "candidate", Event = e, Decision = d, Signature = sig, Count = count, Snapshot = e.Live ? SnapshotCached(e) : null, Message = d.Reason });
         }
 
         // ---------------------------------------------------------------- 4688: PID map + relaunch hotlist
@@ -520,6 +583,7 @@ namespace SpyCut.Core
                     var task = Task.Run(() => f.Cache.VerifyAndStore(img));
                     bool done = task.Wait(VerifyTimeoutMs);
                     Decision d2 = done ? f.Evaluate(job.Event) : null;
+                    SigInfo ls = d2 != null && Learning && d2.Learnable ? f.Cache.GetFresh(img) : null;
                     if (d2 != null && (d2.Verdict == Verdict.Allowed || d2.Verdict == Verdict.CrossApp))
                     {
                         Interlocked.Increment(ref Verified);
@@ -527,13 +591,31 @@ namespace SpyCut.Core
                         Raise("verified", job.Event, d2, null, false, "signature verified, process resumed");
                         if (d2.Verdict == Verdict.CrossApp) Raise("crossapp", job.Event, d2, job.Snapshot, false, null);
                     }
+                    else if (ls != null)
+                    {
+                        // Learning mode, unknown program, signature now known: a candidate goes on, anything else is
+                        // handed to the responder still suspended.
+                        string veto = LearnVeto(img, ls);
+                        if (veto == null)
+                        {
+                            Interlocked.Increment(ref Verified);
+                            if (job.Suspended) ResumeTracked(pid);
+                            Candidate(job.Event, d2, ls);
+                        }
+                        else
+                        {
+                            bool hold = HoldOnVerifyFailure && job.Suspended;
+                            if (job.Suspended && !hold) ResumeTracked(pid);
+                            Alert("alert", job.Event, d2, hold, d2.Reason + " (" + veto + ")");
+                        }
+                    }
                     else
                     {
                         Interlocked.Increment(ref VerifyFailed);
                         bool hold = HoldOnVerifyFailure && job.Suspended;
                         if (job.Suspended && !hold) ResumeTracked(pid);
                         string why = !done ? "signature check timed out after " + VerifyTimeoutMs + " ms"
-                                   : (d2 == null || d2.Verdict == Verdict.NeedsVerify) ? "signature could not be verified (file missing or changed)"
+                                   : (d2 == null || d2.Verdict == Verdict.NeedsVerify || (Learning && d2.Learnable)) ? "signature could not be verified (file missing or changed)"
                                    : d2.Reason;
                         if (job.Event.Live) Alert("verify-failed", job.Event, d2 ?? job.Decision, hold, why);
                         else Raise("verify-failed", job.Event, d2 ?? job.Decision, job.Snapshot, false, why);
@@ -545,7 +627,12 @@ namespace SpyCut.Core
                     if (job.Suspended) ResumeTracked(pid);
                     Raise("error", job.Event, job.Decision, null, false, "verification error: " + ex.Message);
                 }
-                finally { VerifyJob dummy; _pending.TryRemove(pid, out dummy); }
+                finally
+                {
+                    VerifyJob dummy; _pending.TryRemove(pid, out dummy);
+                    RawEvent more;
+                    while (job.More.TryDequeue(out more)) { try { Process(more); } catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = ex.Message; } }
+                }
             }
         }
 

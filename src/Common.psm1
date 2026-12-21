@@ -270,6 +270,12 @@ function Test-STStateRecovered {
 }
 
 # ------------------------------------------------------------------ interpreters and copy tools
+function Test-STRespondingMode {
+    <# Modes that kill, block and quarantine. Learn does so too, except for validly signed unknown readers (candidates). #>
+    param([string]$Mode)
+    return $Mode -in 'Armed', 'Learn'
+}
+
 function Test-STRunsAnything {
     <#
         Is the image an interpreter, a LOLBin or a copy tool, by its file name or (a renamed copy) by the original

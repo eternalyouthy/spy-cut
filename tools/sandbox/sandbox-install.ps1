@@ -17,7 +17,7 @@
     Never use this on a real PC: it skips every question install.ps1 would ask.
 #>
 [CmdletBinding()]
-param([ValidateSet('Test', 'Armed')][string]$Mode = 'Armed', [switch]$NoDecoy)
+param([ValidateSet('Test', 'Learn', 'Armed')][string]$Mode = 'Armed', [switch]$NoDecoy)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 

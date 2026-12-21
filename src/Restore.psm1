@@ -343,12 +343,12 @@ function Get-STAlertHistory {
             $title = ''
             try { $title = [string](@((Read-STText $f.FullName) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Skip 2 -First 1)[0]) } catch { }
             $out += [pscustomobject][ordered]@{ id = $id; utc = $f.CreationTimeUtc.ToString('o'); severity = 'tamper'; mode = ''; kind = 'tamper'; verdict = $(if ($title) { $title } else { 'SpyCut system alert (see the report)' })
-                image = $null; signature = $null; sha256 = $null; armed = $false; quarantine = @(); txt = $f.FullName; json = $null; error = $null }
+                image = $null; signature = $null; sha256 = $null; armed = $false; appIds = @(); targets = @(); quarantine = @(); txt = $f.FullName; json = $null; error = $null }
             continue
         }
         $txt = Join-Path $ReportsDir "$id.txt"
         $rec = [ordered]@{ id = $id; utc = $null; severity = $null; mode = $null; kind = $null; verdict = $null; image = $null; signature = $null
-                           sha256 = $null; armed = $false; quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $jsonPath; error = $null }
+                           sha256 = $null; armed = $false; appIds = @(); targets = @(); quarantine = @(); txt = $(if (Test-Path -LiteralPath $txt) { $txt } else { $null }); json = $jsonPath; error = $null }
         try {
             if ($readError) { throw $readError }
             $j = $text | ConvertFrom-Json
@@ -359,6 +359,8 @@ function Get-STAlertHistory {
             $rec.image = [string](Get-Prop $p 'image'); $rec.signature = [string](Get-Prop $p 'signature'); $rec.sha256 = [string](Get-Prop $p 'sha256')
             $rec.armed = [bool](Get-Prop (Get-Prop $j 'response') 'armed' $false)
             $rec.quarantine = @(Get-Prop $j 'quarantine' @())
+            $rec.appIds = @(Get-Prop $j 'appIds' @() | Where-Object { $_ } | ForEach-Object { [string]$_ })
+            $rec.targets = @(Get-Prop $j 'targets' @() | ForEach-Object { [string]$_ })
         } catch { $rec.error = "report unreadable: $($_.Exception.Message)" }
         $out += [pscustomobject]$rec
     }
@@ -435,25 +437,51 @@ function Get-STFalsePositivePolicy {
 }
 
 function New-STUserWhitelistEntry {
-    <# Entry for config.whitelist.user (consumed by New-STFilter). Pin = exact version of an unsigned image. #>
+    <#
+        Entry for config.whitelist.user (consumed by New-STFilter). Pin = exact version of an unsigned image.
+        Apps = catalog ids of the only apps whose data it may read; none given = every app (no field written).
+    #>
     param([Parameter(Mandatory)][string]$Image, [string]$Name, [Parameter(Mandatory)][ValidateSet('signer', 'pin')][string]$Method,
-          [string]$Signer, [int64]$LastWriteTicks, [int64]$Length = -1, [string]$Sha256, [string]$IncidentId)
+          [string]$Signer, [int64]$LastWriteTicks, [int64]$Length = -1, [string]$Sha256, [string]$IncidentId,
+          [string[]]$Apps = @(), [ValidateSet('restore-ui', 'learning')][string]$AddedBy = 'restore-ui')
     if ($Method -eq 'signer' -and -not $Signer) { throw 'a signer is required' }
     if ($Method -eq 'pin' -and ($LastWriteTicks -le 0 -or $Length -lt 0)) { throw 'a pinned entry needs the file timestamp and size' }
-    [pscustomobject][ordered]@{
+    $e = [pscustomobject][ordered]@{
         image = $Image
         name = $(if ($Name) { $Name } else { [IO.Path]::GetFileName($Image) })
         signers = @($(if ($Method -eq 'signer') { $Signer }))
         pin = $(if ($Method -eq 'pin') { [pscustomobject][ordered]@{ lastWriteTicks = $LastWriteTicks; length = $Length; sha256 = $Sha256 } } else { $null })
-        addedUtc = [datetime]::UtcNow.ToString('o'); addedBy = 'restore-ui'; incidentId = $IncidentId
+        addedUtc = [datetime]::UtcNow.ToString('o'); addedBy = $AddedBy; incidentId = $IncidentId
     }
+    $ids = @($Apps | Where-Object { $_ } | Select-Object -Unique)
+    if ($ids.Count) { $e | Add-Member -NotePropertyName apps -NotePropertyValue $ids }
+    return $e
+}
+
+function Test-STSameWhitelistIdentity {
+    <# Do two entries trust the same thing: the same publisher(s), or the same exact version of an unsigned file? #>
+    param($A, $B)
+    $pa = Get-Prop $A 'pin'; $pb = Get-Prop $B 'pin'
+    if ([bool]$pa -ne [bool]$pb) { return $false }
+    if ($pa) { return [int64](Get-Prop $pa 'lastWriteTicks' 0) -eq [int64](Get-Prop $pb 'lastWriteTicks' 0) -and [int64](Get-Prop $pa 'length' -1) -eq [int64](Get-Prop $pb 'length' -1) -and [string](Get-Prop $pa 'sha256') -eq [string](Get-Prop $pb 'sha256') }
+    $sa = (@(Get-Prop $A 'signers' @()) | Where-Object { $_ } | Sort-Object) -join "`n"; $sb = (@(Get-Prop $B 'signers' @()) | Where-Object { $_ } | Sort-Object) -join "`n"
+    return [bool]($sa -and $sa -eq $sb)
 }
 
 function Add-STUserWhitelistEntry {
-    <# Adds/replaces (same image path) the entry in config.whitelist.user. Returns the config. #>
+    <#
+        Adds/replaces (same image path) the entry in config.whitelist.user. Returns the config. The apps of an
+        older entry are kept only if it trusted the same publisher or the same version of the file; an older entry
+        without an app list (every app) then stays that wide.
+    #>
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Entry)
     $wl = Get-Prop $Config 'whitelist'
     if (-not $wl) { $wl = [pscustomobject]@{ acceptedReaders = @(); user = @() }; $Config | Add-Member -NotePropertyName whitelist -NotePropertyValue $wl -Force }
+    foreach ($o in @(@(Get-Prop $wl 'user' @()) | Where-Object { $_ -and [string]::Equals([string](Get-Prop $_ 'image'), $Entry.image, [StringComparison]::OrdinalIgnoreCase) })) {
+        if (-not $Entry.PSObject.Properties['apps'] -or -not (Test-STSameWhitelistIdentity $o $Entry)) { continue }
+        if ($o.PSObject.Properties['apps'] -and $null -ne $o.apps) { $Entry.apps = @(@($o.apps) + @($Entry.apps) | Where-Object { $_ } | Select-Object -Unique) }
+        else { $Entry.PSObject.Properties.Remove('apps') }
+    }
     $list = @(@(Get-Prop $wl 'user' @()) | Where-Object { $_ -and -not [string]::Equals([string](Get-Prop $_ 'image'), $Entry.image, [StringComparison]::OrdinalIgnoreCase) })
     $wl | Add-Member -NotePropertyName user -NotePropertyValue @($list + $Entry) -Force
     return $Config
@@ -795,8 +823,9 @@ function Add-STFalsePositiveWhitelist {
         Verifies the image now, applies the policy and writes the entry to config.json (data lock).
         For a pinned (unsigned) entry the signature cache gets the matching entry too, so the watcher
         trusts the file without a suspend/verify cycle. The watcher reloads config.json within ~10 s.
+        -Apps: catalog ids of the apps whose data it may read (Restore passes those of the alert); none = every app.
     #>
-    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, [string]$Name, [switch]$Confirmed,
+    param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, [string]$Name, [switch]$Confirmed, [string[]]$Apps = @(),
           [string]$ExpectedSha256)       # the file the user was asked about; anything else now at that path is refused
     $paths = Get-STPaths
     if (-not [IO.File]::Exists($Image)) { throw "file not found: $Image" }
@@ -812,7 +841,7 @@ function Add-STFalsePositiveWhitelist {
     if ($ExpectedSha256 -and $sha -ne $ExpectedSha256) { throw 'the file was replaced while you were deciding; nothing was whitelisted' }
     if (-not $stamp -or $stamp -ne [SpyCut.Core.FileStamp]::Get($Image)) { throw 'the file is being changed right now; nothing was whitelisted' }
     $entry = New-STUserWhitelistEntry -Image $fi.FullName -Name $Name -Method $pol.Method -Signer $sig.SignerName `
-                -LastWriteTicks $fi.LastWriteTimeUtc.Ticks -Length $fi.Length -Sha256 $sha -IncidentId $IncidentId
+                -LastWriteTicks $fi.LastWriteTimeUtc.Ticks -Length $fi.Length -Sha256 $sha -IncidentId $IncidentId -Apps $Apps
     Invoke-STLocked {
         $cfg = Read-STJson $paths.Config
         if (-not $cfg) { throw 'config.json missing' }
@@ -833,6 +862,6 @@ Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-
     Test-STLinkRunAsFlag, Get-STDefaultShortcutName, New-STRestoreLinkBytes,
     Get-STReportsShortcutName, New-STFolderLinkBytes, Test-STOurReportsShortcut, Install-STReportShortcuts, Sync-STReportShortcutsForSessions, Remove-STReportShortcuts, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
     Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
-    New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
+    New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Test-STSameWhitelistIdentity, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
     New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair, Get-STInheritedSddl,
     Remove-STPendingMove, Get-STQuarantineRestorePlan, Restore-STQuarantinedFile, Add-STFalsePositiveWhitelist

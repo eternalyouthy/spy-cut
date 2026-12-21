@@ -69,8 +69,16 @@ function New-STFilter {
             Write-STLog WARN "whitelist entry ignored: $($u.image) runs or copies whatever it is told (D53)"
             continue
         }
+        # apps: the only apps whose data this program may read (learning mode, false positives). No such field
+        # (entries from before 0.7) = every app; an empty list = trusted nowhere.
+        $apps = $null
+        if ($u.PSObject.Properties['apps'] -and $null -ne $u.apps) {
+            $apps = @($u.apps | Where-Object { $_ })
+            if ($apps.Count -eq 0) { continue }
+        }
         $p = $f.AddPrincipal("user:$i", 'user', 'user', [string](Get-Prop $u 'name' $u.image), [string[]]@(Get-Prop $u 'signers' @()))
         $f.AddPattern($p, [string]$u.image)
+        foreach ($id in @($apps)) { if ($id) { $f.AddAppScope($p, [string]$id) } }
         # Unsigned image the user confirmed in the Restore UI: trusted only in this exact version.
         $pin = Get-Prop $u 'pin'
         if ($pin -and (Get-Prop $pin 'lastWriteTicks') -and $null -ne (Get-Prop $pin 'length')) { $f.AddPin($p, [int64]$pin.lastWriteTicks, [int64]$pin.length, [string](Get-Prop $pin 'sha256' '')) }
@@ -185,7 +193,9 @@ function Set-STPumpOptions {
     <# Applies mode + response options to a running pump (start-up and config reload). #>
     param([Parameter(Mandatory)]$Pump, [Parameter(Mandatory)]$Config, [string]$SystemRoot)
     $o = Get-STResponseOptions $Config
-    $armed = ([string]$Config.mode -eq 'Armed')
+    # Learn answers everything it does not recognise as a candidate exactly like Armed.
+    $armed = Test-STRespondingMode ([string]$Config.mode)
+    $Pump.Learning = ([string]$Config.mode -eq 'Learn')
     $rs = $Pump.Responder
     $rs.Armed = $armed
     $rs.KillAncestors = $o.killAncestors -and $o.maxAncestorKill -gt 0
@@ -228,7 +238,7 @@ function New-STHeartbeat {
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
         backlogReplayed = $Pump.BacklogReplayed; backlogError = $Pump.BacklogError
-        selfReads = $Pump.SelfReads
+        selfReads = $Pump.SelfReads; learning = $Pump.Learning; learnedReads = $Pump.Candidates
         sessionCopy = [pscustomobject][ordered]@{ roots = $Pump.Sessions.Count; checks = $Pump.Sessions.Checks; candidates = $Pump.Sessions.Candidates; hits = $Pump.Sessions.Hits; lastError = $Pump.Sessions.LastError }
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
                                                                           failures = $Flusher.Failures; stopped = $Flusher.StoppedReason; eventsLost = $Flusher.EventsLost; realTimeBuffersLost = $Flusher.RealTimeBuffersLost } } else { $null })

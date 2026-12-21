@@ -23,6 +23,10 @@
          caught as a relaunch, the next run cannot start the quarantined file); a file held open
          by another process (Deny Execute in place, restored in place; once released, moved by the
          watchdog's retry and restored through a held folder handle);
+      5c. learning mode: a reinstall with -LearnDays; an unsigned reader and powershell.exe still get the
+         full response; a validly signed reader (signed here with a temporary certificate this machine
+         trusts only for the run) is recorded, not stopped; after the review and the switch to Armed it may
+         read that app's data and is stopped when it reads another app's;
       6. uninstalls and verifies that nothing is left (folder, tasks, rules, our SACLs, audit
          policy, Security log size, event source, Restore shortcut);
       7. prints median / p95 latencies and writes them as JSON (default: %TEMP%, never the repo).
@@ -54,7 +58,7 @@ $pd = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicatio
 if (Test-Path -LiteralPath (Join-Path $pd 'SpyCut')) { throw 'SpyCut is installed on this machine; the E2E test refuses to touch a real install.' }
 $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
 
-foreach ($m in 'Common', 'Discovery', 'Arming', 'Lockdown', 'Quarantine', 'Restore') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Discovery', 'Arming', 'Lockdown', 'Quarantine', 'Restore', 'Learning') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
 $failures = New-Object Collections.Generic.List[string]
 function Check([bool]$Ok, [string]$What) {
     if ($Ok) { Write-Host "  ok   $What" -ForegroundColor Green } else { Write-Host "  FAIL $What" -ForegroundColor Red; $failures.Add($What) }
@@ -129,6 +133,7 @@ $results = @()
 $temps = New-Object Collections.Generic.List[string]
 $shortcutPaths = @()
 $simTasks = New-Object Collections.Generic.List[string]
+$testCert = $null
 $flushInfo = $null
 try {
     # ------------------------------------------------------------------ 3. install
@@ -181,10 +186,10 @@ try {
     Start-Sleep -Seconds 3
 
     # ------------------------------------------------------------------ 4./5. trials
-    function Invoke-Trial([int]$N, [string]$Exe, [switch]$ExpectAllowed) {
+    function Invoke-Trial([int]$N, [string]$Exe, [switch]$ExpectAllowed, [string]$File = $target) {
         $mark = Join-Path (Split-Path -Parent $Exe) "mark-$N.txt"
         if (Test-Path -LiteralPath $mark) { Remove-Item -LiteralPath $mark -Force }
-        $psi = New-Object Diagnostics.ProcessStartInfo($Exe, "readmark `"$target`" `"$mark`" 20")
+        $psi = New-Object Diagnostics.ProcessStartInfo($Exe, "readmark `"$File`" `"$mark`" 20")
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $p = [Diagnostics.Process]::Start($psi)
         $killedUtc = $null; $blockedUtc = $null
@@ -492,6 +497,85 @@ try {
     } catch { Check $false "rdp rules: $($_.Exception.Message)" }
     finally { [void](Install-STFirewallRules -Specs $specs) }      # back to the same-named TEST-NET rules the run uses
 
+    # ------------------------------------------------------------------ 5c. learning mode
+    Step 'Learning mode: reinstall with -LearnDays 9'
+    $ErrorActionPreference = 'Continue'
+    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'install.ps1') -LearnDays 9 -NonInteractive '-SecurityLogSizeMB:-1' 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    $out | Select-Object -Last 30 | ForEach-Object { Write-Host "  | $_" }
+    Check ($code -eq 0) 'learn: reinstall exit code 0'
+    Check ((Read-STJson $paths.Config).mode -eq 'Learn') 'learn: mode Learn'
+    $ll = Read-STLearning
+    Check ($ll -and $ll.days -eq 9 -and -not $ll.endedUtc) 'learn: learning period of 9 days started'
+    Check (@((Read-STJson $paths.Config).whitelist.user).Count -ge 1) 'learn: the reinstall kept the whitelist'
+    # A reinstall removes the TEST-NET scope on purpose: set it again before anything is triggered.
+    [void](Install-STFirewallRules -Specs $specs)
+    Invoke-STLocked {
+        $c = Read-STJson $paths.Config
+        $c.response | Add-Member -NotePropertyName lockdownTestNetOnly -NotePropertyValue $true -Force
+        Save-STJson -InputObject $c -Path $paths.Config -Depth 12
+    }
+    function Wait-Mode([string]$Mode) {
+        Wait-For { $h = $null; try { $h = Read-STJson $hbPath } catch { }; $h -and $h.mode -eq $Mode -and [bool]$h.learning -eq ($Mode -eq 'Learn') -and $h.targets -gt 0 -and $h.lockdownGuard -and [bool]$h.lockdownGuard.testNetOnly -and [bool]$h.lockdownGuard.running } 100000
+    }
+    if (-not (Wait-Mode 'Learn')) { throw 'the watcher did not confirm Learn mode with the TEST-NET lockdown scope; no learning trial is run' }
+    Check $true 'learn: watcher runs in Learn mode (TEST-NET scope)'
+
+    Step 'Learning mode: an unsigned reader still gets the full response'
+    $dir = New-SimDir
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+    $t = Invoke-Trial -N 96 -Exe $exe
+    Check ($t.read -and $t.killed -and $t.blocked) "learn: unsigned reader killed and network blocked ($($t.killMs) / $($t.blockMs) ms after the read)"
+    $q = Wait-Quarantine $exe
+    Check ($null -ne $q -and $q.inQuarantine) 'learn: unsigned image quarantined'
+    $j = Get-ReportJson $exe
+    Check ($j -and $j.mode -eq 'Learn' -and (@($j.appIds) -contains 'chrome')) 'learn: report written in Learn mode, with the app id'
+    Restore-Network
+
+    Step 'Learning mode: powershell.exe copying Login Data still gets the full response (poisoning test)'
+    $dir = New-SimDir
+    $p = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', "`"Copy-Item -LiteralPath '$target' -Destination '$dir\copy.bin'; Start-Sleep 30`"" -WindowStyle Hidden -PassThru
+    Check (Wait-For { $p.HasExited } 20000) 'learn: powershell.exe killed'
+    Check (Wait-For { Test-RuleEnabled $fw $names } 5000) 'learn: network blocked'
+    if (-not $p.HasExited) { $p.Kill() }
+    Restore-Network
+    Check (@((Read-STLearning).candidates | Where-Object { [string]$_.image -like '*\powershell.exe' }).Count -eq 0) 'learn: powershell.exe is not a candidate'
+
+    Step 'Learning mode: a validly signed reader is recorded, not stopped'
+    $testCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=SpyCut E2E Publisher' -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddDays(1)
+    $rootStore = New-Object Security.Cryptography.X509Certificates.X509Store('Root', 'LocalMachine')
+    $rootStore.Open('ReadWrite'); $rootStore.Add($testCert); $rootStore.Close()
+    $dir = New-SimDir
+    $signed = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir -Name 'vendor-agent.exe'
+    $sg = Set-AuthenticodeSignature -FilePath $signed -Certificate $testCert -HashAlgorithm SHA256
+    $sv = [SpyCut.Core.Authenticode]::Verify($signed)
+    Check ([string]$sv.Status -eq 'Valid' -and $sv.SignerName -eq 'SpyCut E2E Publisher') "learn: test program signed ($($sg.Status), $($sv.Status), $($sv.SignerName))"
+    $t = Invoke-Trial -N 95 -Exe $signed -ExpectAllowed
+    Check ($t.read -and -not $t.killed) 'learn: signed reader read the file and was not killed'
+    Check (-not $t.blocked) 'learn: no lockdown for the signed reader'
+    if ($t.blocked) { Restore-Network }
+    $script:c = $null
+    [void](Wait-For { $script:c = @((Read-STLearning).candidates | Where-Object { [string]::Equals([string]$_.image, $signed, 'OrdinalIgnoreCase') }) | Select-Object -First 1; $script:c })
+    Check ($script:c -and $script:c.signer -eq 'SpyCut E2E Publisher' -and (@($script:c.apps | ForEach-Object { $_.id }) -join ',') -eq 'chrome') 'learn: recorded as a candidate for Chrome data only'
+    Check ($null -eq (Get-ReportJson $signed)) 'learn: no alert report for it'
+
+    Step 'Review: trust the signed reader, switch to Armed'
+    $row = @(Get-STLearningReview (Read-STLearning) | Where-Object { [string]::Equals($_.Image, $signed, 'OrdinalIgnoreCase') })
+    Check ($row.Count -eq 1 -and -not $row[0].Checked) 'review: a program in a user-writable folder is not checked by default'
+    $rv = Complete-STLearningReview -Trust $signed -Arm
+    Check ($rv.Armed -and @($rv.Problems).Count -eq 0) "review: trusted and armed $(@($rv.Problems) -join '; ')"
+    if (-not (Wait-Mode 'Armed')) { throw 'the watcher did not confirm Armed mode after the review' }
+    $t = Invoke-Trial -N 94 -Exe $signed -ExpectAllowed
+    Check ($t.read -and -not $t.killed -and -not $t.blocked) 'review: in Armed mode it may read the data it was trusted for'
+    if ($t.blocked) { Restore-Network }
+    if ($tgCopy) {
+        $t = Invoke-Trial -N 93 -Exe $signed -File $tgKey
+        Check ($t.killed -and $t.blocked) "review: it is stopped when it reads another app's data ($($t.killMs) ms after the read)"
+        Restore-Network
+        Check (Test-Path -LiteralPath $signed) 'review: a signed image is never quarantined'
+    }
+
     # The heartbeat is written every 60 s; this run is longer, so it shows whether the flush ran.
     try { $hbNow = Read-STJson $hbPath; if ($hbNow -and $hbNow.PSObject.Properties['securityLogFlush']) { $flushInfo = $hbNow.securityLogFlush } } catch { }
 } catch {
@@ -522,6 +606,11 @@ try {
     Check ([Diagnostics.EventLog]::SourceExists('SpyCut') -eq $before.source) 'event source as before'
     Check (@($shortcutPaths | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'restore shortcut removed'
 
+    if ($testCert) {
+        foreach ($sn in 'My', 'Root') {
+            try { $st = New-Object Security.Cryptography.X509Certificates.X509Store($sn, 'LocalMachine'); $st.Open('ReadWrite'); foreach ($c in @($st.Certificates | Where-Object { $_.Thumbprint -eq $testCert.Thumbprint })) { $st.Remove($c) }; $st.Close() } catch { Check $false "test certificate not removed from $sn" }
+        }
+    }
     foreach ($tn in $simTasks) { try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction Stop } catch { } }
     foreach ($d in $temps) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
     if ($tgTop -and (Test-Path -LiteralPath $tgTop)) { Remove-Item -LiteralPath $tgTop -Recurse -Force -ErrorAction SilentlyContinue }

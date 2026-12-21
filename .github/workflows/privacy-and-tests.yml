@@ -36,11 +36,12 @@ jobs:
 
   e2e:
     # Full Armed-mode cycle on a fresh throw-away runner: install, unsigned reader killed,
-    # lockdown, report, quarantine, restore, false-positive whitelist, uninstall verification.
+    # lockdown, report, quarantine, restore, false-positive whitelist, learning mode and its review,
+    # uninstall verification.
     # The lockdown rules are swapped for same-named TEST-NET-only rules, so the runner stays online.
     runs-on: windows-latest
     needs: tests
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
       - name: End-to-end (Windows PowerShell 5.1, elevated)

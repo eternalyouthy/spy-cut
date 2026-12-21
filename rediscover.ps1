@@ -74,6 +74,16 @@ if ($odd.Count) {
 }
 if ($stats) { Write-Host ("SACLs: {0} newly armed, {1} re-armed, {2} removed, {3} failed." -f $stats.armed, $stats.rearmed, $stats.removed, $stats.failed) }
 
+# Learning mode: remind of the review once it is due (this script runs at every logon; at most one box per 8 h).
+if ([string]$cfg.mode -eq 'Learn' -and [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq (Get-STSid System)) {
+    try {
+        foreach ($m in 'Response', 'Learning') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -DisableNameChecking }
+        Enable-STIncidentOutputs -Desktop -EventLog -MessageBox
+        $sc = if ($cfg.response -and $cfg.response.PSObject.Properties['restoreShortcut']) { [string]$cfg.response.restoreShortcut } else { '' }
+        if (Send-STLearningProposal -ShortcutName $sc) { Write-STLog INFO 'learning: reminded the user of the review' }
+    } catch { Write-STLog WARN "learning reminder failed: $_" }
+}
+
 # Restore shortcut for logged-on users who do not have it (new profile, deleted by mistake).
 # Written as the user, never as SYSTEM into a user folder. Only meaningful as SYSTEM (logon task).
 try {

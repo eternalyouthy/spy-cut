@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '0.6.1'
+$script:Version = '0.7.0'
 
 function Get-STVersion { $script:Version }
 
@@ -48,7 +48,7 @@ function Invoke-STDiscoveryPass {
         [Parameter(Mandatory)][hashtable]$SigCache,
         [switch]$CurrentUserOnly,
         [int]$SearchBudgetSec = 20,
-        [string]$Mode = 'Test'
+        [string]$Mode = 'Learn'
     )
     $catalog = Get-STCatalog -Path (Join-Path $PSScriptRoot 'targets.json')
     $errs = Test-STCatalog $catalog

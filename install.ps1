@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Installs SpyCut (milestone 4: detection, response and the Restore window).
+    Installs SpyCut: detection, response, learning mode and the Restore window.
 
 .DESCRIPTION
     Run from an elevated Windows PowerShell 5.1 prompt in the repository folder. It:
@@ -17,12 +17,23 @@
       * puts a "SpyCut" Restore shortcut on every user's Desktop (it opens the elevated Restore
         window after a lockdown; -RandomRestoreShortcut gives it a random innocuous name instead)
       * registers three SYSTEM tasks (Watcher, Watchdog, Rediscover) and starts the watcher
+      * lists unsigned programs that already start with Windows and recent Microsoft Defender
+        detections (read-only: nothing is removed)
     Everything is undone by uninstall.ps1.
 
 .PARAMETER Mode
-    Test  = detect, report, alert; no kill, no lockdown, no quarantine. Default until v1.0.
-    Armed = full response: freeze + kill the offender (and an unsigned parent in a user-writable
-            folder), block the network, quarantine the unsigned image.
+    Learn = the default for a first install. Unsigned programs, scripts and script hosts that read your
+            credentials get the full response, exactly as in Armed mode. Unknown programs with a valid
+            signature are only recorded. After one to two weeks SpyCut asks you to review them in the
+            Restore window; you decide which to trust, and switch to Armed there.
+    Armed = full response to everything that is not trusted: freeze + kill the offender (and an unsigned
+            parent in a user-writable folder), block the network, quarantine the unsigned image.
+    Test  = detect, report, alert; no kill, no lockdown, no quarantine. Learns nothing.
+    A reinstall keeps the current mode. A first install without -Mode asks how long to learn, and offers to
+    skip learning and start in Armed mode.
+.PARAMETER LearnDays
+    How long Learn mode runs before SpyCut asks for the review: 1 to 60 days, or 0 = automatic (7 days if
+    the last 3 brought nothing new, at most 14). Means -Mode Learn. Without it a reinstall keeps the length.
 .PARAMETER KeepRdpFromLan
     Lockdown rules leave TCP/UDP 3389 from private address ranges open, so an RDP session from the
     LAN survives a lockdown. Other remote-access tools are cut off in any case.
@@ -51,7 +62,8 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Test', 'Armed')][string]$Mode,
+    [ValidateSet('Learn', 'Armed', 'Test')][string]$Mode,
+    [ValidateRange(0, 60)][int]$LearnDays,
     [switch]$KeepRdpFromLan,
     [switch]$NoQuarantine,
     [ValidateRange(0, 3)][int]$MaxAncestorKill = -1,
@@ -66,6 +78,11 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $watcherStopped = $false      # read by the trap below, which also catches errors from before it
+$setLearnDays = $PSBoundParameters.ContainsKey('LearnDays')
+if ($setLearnDays) {
+    if ($Mode -and $Mode -ne 'Learn') { throw "-LearnDays only makes sense with -Mode Learn, not with -Mode $Mode." }
+    $Mode = 'Learn'
+}
 
 if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'Run this with Windows PowerShell 5.1 (powershell.exe), not PowerShell 7.'
@@ -75,7 +92,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 }
 
 $repo = $PSScriptRoot
-foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown', 'Restore') {
+foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown', 'Response', 'Restore', 'Learning', 'Hygiene') {
     Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking
 }
 
@@ -89,7 +106,7 @@ if ($DryRun) {
     Write-Step 'Dry run: discovery only, nothing is written.'
     Import-STCore
     $cache = @{}
-    $cfg = Invoke-STDiscoveryPass -SigCache $cache -CurrentUserOnly:(-not $admin) -SearchBudgetSec $SearchBudgetSec -Mode $(if ($Mode) { $Mode } else { 'Test' })
+    $cfg = Invoke-STDiscoveryPass -SigCache $cache -CurrentUserOnly:(-not $admin) -SearchBudgetSec $SearchBudgetSec -Mode $(if ($Mode) { $Mode } else { 'Learn' })
     if (-not $admin) { Write-Host 'Not elevated: only the current user was scanned.' -ForegroundColor Yellow }
     Write-Host (Format-STDiscoverySummary $cfg.discovery)
     $n = (Get-STDesiredTargets $cfg).Count
@@ -156,7 +173,22 @@ $aclProblems = @(Get-STInstallAclProblems -Path $paths.Root)
 if ($aclProblems.Count) { throw "Could not set the permissions of $($paths.Root): $(($aclProblems | Select-Object -First 3 | ForEach-Object { "$($_.Path): $($_.Problem)" }) -join '; ')" }
 Enable-STFileLog
 $previous = Read-STJson $paths.Config
-if (-not $Mode) { $Mode = if ($previous -and $previous.PSObject.Properties['mode']) { [string]$previous.mode } else { 'Test' } }
+if (-not $Mode -and -not $previous -and -not $NonInteractive) {
+    Write-Host ''
+    Write-Host 'How should SpyCut start?' -ForegroundColor Cyan
+    Write-Host '  It can first learn which signed programs on this PC read your browser and messenger data (backup,'
+    Write-Host '  antivirus, sync tools). You then decide which to trust. Unknown unsigned programs and scripts are'
+    Write-Host '  stopped from the first minute either way.'
+    Write-Host '    Enter   learn, automatic length (7 to 14 days; recommended)'
+    Write-Host '    1-60    learn for that many days (programs that run weekly need at least 7)'
+    Write-Host '    A       skip learning: Armed now. Also stops unknown SIGNED programs, so expect more false alarms'
+    for ($i = 0; $i -lt 3 -and -not $Mode; $i++) {
+        $pick = ConvertFrom-STLearnAnswer (Read-Host '  Your choice [Enter / 1-60 / A]')
+        if ($pick.Ok) { $Mode = $pick.Mode; if ($Mode -eq 'Learn') { $LearnDays = $pick.Days; $setLearnDays = $true } }
+        else { Write-Host '  Please press Enter, or type a number from 1 to 60, or A.' -ForegroundColor Yellow }
+    }
+}
+if (-not $Mode) { $Mode = if ($previous -and $previous.PSObject.Properties['mode']) { [string]$previous.mode } else { 'Learn' } }
 Write-STLog INFO "install started (version $(Get-STVersion), mode $Mode)"
 
 Write-Step 'Copying code'
@@ -351,6 +383,8 @@ Write-STLog INFO ("install: SACLs armed={0} already={1} failed={2}; firewall rul
 # ---------------------------------------------------------------- tasks
 Write-Step 'Registering scheduled tasks (Watcher, Watchdog, Rediscover) and starting the watcher'
 Register-STTasks -AppDir $paths.App
+$learning = $null
+try { if ($Mode -eq 'Learn') { if ($setLearnDays) { Set-STLearningDays $LearnDays }; $learning = Start-STLearning } else { Stop-STLearning; $learning = Read-STLearning } } catch { Write-Warn "learning log: $($_.Exception.Message)" }
 $startRequested = [datetime]::UtcNow.AddSeconds(-2)       # only a watcher started from here on counts (not one from before a reinstall)
 Start-STTask 'Watcher'
 $hbPath = Get-STHeartbeatPath
@@ -372,9 +406,39 @@ if ($ok) {
 }
 if ($Mode -eq 'Armed') {
     Write-Host "Mode: Armed. A detection KILLS the process, BLOCKS the network$(if ($resp.quarantine) { ' and QUARANTINES the unsigned file' })." -ForegroundColor Green
+    $open = if ($learning) { (Get-STLearningProgress $learning).Open } else { 0 }
+    if ($open) { Write-Warn "$open signed program(s) recorded while learning were never reviewed. Armed mode stops them too. Open the Restore window and choose 'Review learned programs' first if you use them." }
+} elseif ($Mode -eq 'Learn') {
+    Write-Host "Mode: Learn. SpyCut gets to know this PC first; length: $(Format-STLearningDays $(if ($learning) { $learning.days } else { 0 }))." -ForegroundColor Green
+    Write-Host "  An unsigned program or a script that reads your passwords is KILLED and the network BLOCKED$(if ($resp.quarantine) { ', its file QUARANTINED' }): as in Armed mode."
+    Write-Host '  An unknown program with a valid signature is only recorded. Nothing is trusted without you.'
+    Write-Host '  Then SpyCut asks you to review the list in the Restore window and to switch to Armed. There you can also'
+    Write-Host '  change the length or switch at once. Skip learning: install.ps1 -Mode Armed'
+    Write-Host '  Only want to watch? install.ps1 -Mode Test (reports only, nothing is killed or blocked).'
 } else {
-    Write-Host "Mode: Test. Detections are reported (report behind the 'SpyCut reports' Desktop shortcut + message box), nothing is killed or blocked. Arm with: install.ps1 -Mode Armed" -ForegroundColor Green
+    Write-Host "Mode: Test. Detections are reported (report behind the 'SpyCut reports' Desktop shortcut + message box), nothing is killed or blocked. Protect this PC with: install.ps1 -Mode Learn (or -Mode Armed)" -ForegroundColor Green
 }
+
+# ---------------------------------------------------------------- what was here before (after the watcher is up: it takes a few seconds)
+Write-Host ''
+Write-Step 'Looking at what already starts with Windows (read-only: nothing is removed or disabled)'
+try {
+    $auto = @(Get-STAutostartAudit)
+    if ($auto.Count) {
+        Write-Warn "$($auto.Count) autostart entr$(if ($auto.Count -eq 1) { 'y starts' } else { 'ies start' }) an unsigned file from a folder any program can write to. Small tools do this, and so does malware. Do you know them?"
+        foreach ($a in @($auto | Select-Object -First 25)) { Write-Host "    [$($a.type)] $(ConvertTo-STDisplayText $a.name 120)  ->  $(ConvertTo-STDisplayText $a.file 300)  ($($a.signature))" }
+        if ($auto.Count -gt 25) { Write-Host "    ... and $($auto.Count - 25) more" }
+    } else { Write-Host '  No unsigned program in a user-writable folder starts with Windows.' }
+} catch { Write-Warn "autostart check failed: $($_.Exception.Message)" }
+$def = Get-STDefenderDetections
+if (@($def.Items).Count) {
+    Write-Warn "Microsoft Defender found $(@($def.Items).Count) threat(s) in the last 30 days:"
+    foreach ($d in @($def.Items | Select-Object -First 10)) { Write-Host "    $(([datetime]::Parse($d.utc, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd'))  $(ConvertTo-STDisplayText $d.name 120)$(if (-not $d.removed) { '  (action NOT completed)' })" }
+    Write-Host '    If one of them was a password stealer, change your passwords from another device.'
+} elseif ($def.Available) { Write-Host '  Microsoft Defender reported no detection in the last 30 days.' }
+Write-Host '  Recommended once, before you rely on SpyCut: a Microsoft Defender Offline scan (Windows Security >' -ForegroundColor Cyan
+Write-Host '  Virus & threat protection > Scan options). It restarts the PC. SpyCut cannot check whether you did it.' -ForegroundColor Cyan
+Write-Host ''
 Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
 Write-Host ''
 if (@($shortcuts | Where-Object { $_.ok }).Count) {

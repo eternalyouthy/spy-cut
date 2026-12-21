@@ -53,6 +53,10 @@ It refuses to run if SpyCut is installed. What it does:
   the WFP filters must stay throughout, the report must count the attempts with at most one
   message box per 30 s, and the restore afterwards must lift everything without the guard
   putting it back;
+* learning mode: a reinstall with `-LearnDays 9`; an unsigned program and a copy with `powershell.exe` still
+  get the full response; a signed program (signed with a temporary certificate that the machine trusts only
+  during the run) is recorded and not stopped; after the review it may read that app's data in Armed mode and is
+  stopped when it reads another app's;
 * uninstalls and checks that nothing is left (also no WFP provider, sublayer or filter).
 
 It prints median and p95 for **read → kill** and **read → block**, the median of each stage
@@ -87,6 +91,25 @@ That is what test 4 measures.
 6. `install.ps1 -NewRestoreShortcut`: the `SpyCut` shortcuts disappear, randomly named ones
    appear; `install.ps1` without it brings `SpyCut` back.
    `uninstall.ps1`: all shortcuts are gone.
+
+## 3a. Learning mode (manual, clean VM)
+
+1. First install with `install.cmd`. Expected: it asks how to start. Try a wrong answer (`99`): it asks again.
+   Answer `3`. The end of the install says *Learn, 3 days*, lists unsigned autostart programs (if any) and
+   recommends the Defender Offline scan.
+2. Restore window: a line *Learning phase: day 1 ...*, the list **Learn for:** shows 3 days. Choose another
+   length, close and reopen the window: it is kept. `status.ps1` shows the same.
+3. Read a browser's `Login Data` with a signed third-party program that is not in the catalog (an editor with a
+   valid signature, for example). Expected: no box, no lockdown; within seconds it is in the list of
+   **Review learned programs / switch to Armed**.
+4. Run `tests\sim\sim-copy-login-data.ps1`. Expected: the full response, as in Armed mode; the box and the report
+   say that the program may have been on this PC before.
+5. Review: the buttons need "I have read the list". A program in a user-writable folder is unchecked and asks once
+   more. **Trust checked programs and switch to Armed**: the program from step 3 reads the same file without an
+   alert, and is stopped when it reads another app's file.
+6. Proposal: set the length to 1 day, wait a day (or set the VM's clock forward). Expected: one message box, and a
+   reminder at the next logon, at most one per 8 hours.
+7. Uninstall, install again and answer `A`. Expected: Armed at once.
 
 ## 3b. A lockdown that cannot be undone by accident (manual, clean VM)
 
@@ -179,7 +202,7 @@ sensor sees them. The probe uses its own dummy files under `%TEMP%`, gives each 
 and deletes them at the end; no real profile is touched.
 
 ```powershell
-# elevated; SpyCut in Test mode or not installed (it refuses Armed unless -AllowArmed)
+# elevated; SpyCut in Test mode or not installed (it refuses Armed and Learn unless -AllowArmed)
 powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-backup-read.ps1
 ```
 

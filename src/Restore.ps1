@@ -14,6 +14,8 @@
         whitelists the program (path + signer; an unsigned program only in exactly this version,
         after typing a confirmation word) and restores the network.
       * "Keep offline" only records the decision.
+      * "Review learned programs" ends the learning phase: decide which of the recorded signed programs
+        to trust, and switch to Armed mode, at any time. The list next to it sets how long to learn.
 
     Every decision is appended to the report and logged. Nothing read from a report or from
     state.json is ever executed; it is only shown as plain text.
@@ -57,7 +59,7 @@ if ($single) { try { $owned = $single.WaitOne(0) } catch [Threading.AbandonedMut
 if (-not $owned) { [void](Show-Box 'The SpyCut Restore window is already open.'); exit 0 }
 
 try {
-    foreach ($m in 'Common', 'Discovery', 'Lockdown', 'Quarantine', 'Response', 'Restore') {
+    foreach ($m in 'Common', 'Discovery', 'Lockdown', 'Quarantine', 'Response', 'Restore', 'Learning', 'ReviewDialog') {
         Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
     }
     $paths = Get-STPaths
@@ -79,6 +81,7 @@ Write-STLog INFO "restore window opened by $who"
 
 # ------------------------------------------------------------------ data
 $script:Alerts = @(); $script:Quarantine = @(); $script:State = $null; $script:LockActive = $false
+$script:Mode = ''; $script:Learning = $null
 
 function Get-Selected {
     if ($lvAlerts.SelectedItems.Count -eq 0) { return $null }
@@ -123,6 +126,19 @@ function Update-Data {
         $lblStatus.Text = 'No active network lockdown: your network is not blocked by SpyCut. Below is the alert history.'
         $lblStatus.ForeColor = [Drawing.Color]::DarkGreen
     }
+    $script:Learning = Read-STLearning
+    try { $script:Mode = [string](Read-STJson $paths.Config).mode } catch { Write-STLog WARN "restore window: config.json unreadable: $_" }
+    $lp = if ($script:Learning) { Get-STLearningProgress $script:Learning } else { $null }
+    $open = if ($lp) { $lp.Open } else { 0 }
+    $isLearning = $script:Mode -eq 'Learn' -and $lp
+    $btnReview.Text = if ($isLearning) { 'Review learned programs / switch to Armed' } else { 'Review learned programs' }
+    $lblDays.Visible = $isLearning; $cmbDays.Visible = $isLearning
+    if ($isLearning) { Set-LearnDaysList $lp.Chosen }
+    $lblLearn.Text = if ($isLearning -and $lp.Due) { "Learning phase: ready to finish after $([math]::Floor($lp.Days)) days. $open signed program(s) wait for your decision." }
+                     elseif ($isLearning) { "Learning phase: day $([math]::Floor($lp.Days) + 1), $open signed program(s) recorded so far. You do not have to wait: switch to Armed whenever you like." }
+                     elseif ($open) { "$open signed program(s) recorded while learning were never reviewed: $(if ($script:Mode -eq 'Armed') { 'Armed mode stops them' } else { 'they are not trusted' })." }
+                     else { '' }
+    $learnRow.Visible = [bool]$lblLearn.Text
     $lvAlerts.BeginUpdate(); $lvAlerts.Items.Clear()
     for ($i = 0; $i -lt $script:Alerts.Count; $i++) {
         $a = $script:Alerts[$i]
@@ -204,21 +220,61 @@ function Add-Decision([string]$Action, [string]$IncidentId, [string[]]$Details) 
 function Show-ConfirmWord([string]$Warning, [string]$Image) {
     $f = New-Object Windows.Forms.Form
     $f.Text = 'SpyCut: confirm false positive'; $f.StartPosition = 'CenterParent'; $f.FormBorderStyle = 'FixedDialog'
-    $f.MinimizeBox = $false; $f.MaximizeBox = $false; $f.ClientSize = New-Object Drawing.Size(560, 250); $f.Font = $form.Font
+    $f.MinimizeBox = $false; $f.MaximizeBox = $false; $f.ClientSize = New-Object Drawing.Size(560, 310); $f.Font = $form.Font
     if ($form.Icon) { $f.Icon = $form.Icon; $f.ShowIcon = $true }
     $l = New-Object Windows.Forms.Label
-    $l.UseMnemonic = $false; $l.Location = New-Object Drawing.Point(12, 12); $l.Size = New-Object Drawing.Size(536, 150)
+    $l.UseMnemonic = $false; $l.Location = New-Object Drawing.Point(12, 12); $l.Size = New-Object Drawing.Size(536, 210)
     $l.Text = "$(ConvertTo-STDisplayText $Image 300)`r`n`r`n$Warning`r`n`r`nType $(Get-STConfirmWord) (capital letters) to whitelist it."
     $l.ForeColor = [Drawing.Color]::DarkRed
-    $t = New-Object Windows.Forms.TextBox; $t.Location = New-Object Drawing.Point(12, 172); $t.Width = 200
-    $ok = New-Object Windows.Forms.Button; $ok.Text = 'Whitelist'; $ok.Location = New-Object Drawing.Point(372, 210); $ok.DialogResult = 'OK'
-    $no = New-Object Windows.Forms.Button; $no.Text = 'Cancel'; $no.Location = New-Object Drawing.Point(462, 210); $no.DialogResult = 'Cancel'
+    $t = New-Object Windows.Forms.TextBox; $t.Location = New-Object Drawing.Point(12, 232); $t.Width = 200
+    $ok = New-Object Windows.Forms.Button; $ok.Text = 'Whitelist'; $ok.Location = New-Object Drawing.Point(372, 270); $ok.DialogResult = 'OK'
+    $no = New-Object Windows.Forms.Button; $no.Text = 'Cancel'; $no.Location = New-Object Drawing.Point(462, 270); $no.DialogResult = 'Cancel'
     $f.Controls.AddRange(@($l, $t, $ok, $no)); $f.AcceptButton = $ok; $f.CancelButton = $no
     $r = $f.ShowDialog($form)
     $typed = $t.Text; $f.Dispose()
     if ($r -ne 'OK') { return $false }
     if (-not (Test-STConfirmationWord $typed)) { [void](Show-Box "Not confirmed: you did not type $(Get-STConfirmWord). Nothing was changed." 'SpyCut' 'Warning'); return $false }
     return $true
+}
+
+function Set-LearnDaysList([int]$Current) {
+    $cmbDays.Items.Clear()
+    foreach ($d in @(@(0, 1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60) + $Current | Sort-Object -Unique)) {
+        $i = $cmbDays.Items.Add([pscustomobject]@{ Days = $d; Text = (Format-STLearningDays $d) })
+        if ($d -eq $Current) { $cmbDays.SelectedIndex = $i }
+    }
+}
+
+function On-LearnDaysChosen {
+    if (-not $cmbDays.SelectedItem) { return }
+    $d = [int]$cmbDays.SelectedItem.Days
+    if ($script:Learning -and $d -eq $script:Learning.days) { return }
+    Set-STLearningDays $d
+    Update-Data
+}
+
+function On-ReviewLearned {
+    if (-not $script:Learning) { return }
+    $learning = $script:Mode -eq 'Learn'
+    $lp = Get-STLearningProgress $script:Learning
+    $prog = if (-not $learning) { '' } elseif ($lp.Due) { "SpyCut has been learning for $([math]::Floor($lp.Days)) days: time to decide." }
+            else { "SpyCut has been learning for $([math]::Floor($lp.Days)) day(s). A program that runs only once a week or month may still be missing: finishing now is possible, but may cause more false alarms later." }
+    $ui = New-STReviewDialog -Rows @(Get-STLearningReview $script:Learning) -Learning:$learning -Progress $prog -Font $form.Font -Icon $form.Icon -PrimaryLook ${function:Set-PrimaryLook}
+    try { [void]$ui.Form.ShowDialog($form); $res = $ui.Result } finally { $ui.Form.Dispose() }
+    if (-not $res.Action) { return }
+    $form.UseWaitCursor = $true
+    try { $r = Complete-STLearningReview -Trust $res.Trust -Arm:($res.Action -eq 'arm') } finally { $form.UseWaitCursor = $false }
+    $lines = @($r.Trusted | ForEach-Object { "trusted: $($_.image) (signed by $(@($_.signers) -join ', ')) for $(@($_.apps) -join ', ')" })
+    $lines += @($r.Problems | ForEach-Object { "NOT trusted: $_" })
+    $lines += if ($r.Armed) { 'mode: Armed' } else { "mode: $($script:Mode) (unchanged)" }
+    Add-Decision 'learning review' $null $lines
+    $msg = "$(@($r.Trusted).Count) program(s) trusted."
+    if ($r.Problems.Count) { $msg += "`n`nNot trusted:`n  " + (($r.Problems | ForEach-Object { ConvertTo-STDisplayText $_ 400 }) -join "`n  ") }
+    $msg += if ($r.Armed) { "`n`nSpyCut is now in Armed mode: any other program that reads your saved passwords is stopped and the network is blocked." }
+            elseif ($res.Action -eq 'arm') { "`n`nBecause of that SpyCut did NOT switch to Armed mode. Open the review again, uncheck those programs and switch." }
+            elseif ($learning) { "`n`nSpyCut keeps learning. The learning period starts over; length: $(Format-STLearningDays $script:Learning.days)." } else { '' }
+    [void](Show-Box $msg 'SpyCut' $(if ($r.Problems.Count) { 'Warning' } else { 'Information' }))
+    Update-Data
 }
 
 # ------------------------------------------------------------------ actions
@@ -255,15 +311,18 @@ function On-FalsePositive {
         $sig = [SpyCut.Core.Authenticode]::Verify($probe); $status = [string]$sig.Status; $signer = $sig.SignerName
         if (-not ($q -and $q.inQuarantine)) { $uw = [SpyCut.Core.Acl]::IsUserWritable($probe) }      # quarantined files came from a user-writable folder (D24)
     }
+    # Trusted for the apps this alert was about; every app only if the alert names none.
+    $apps = @($a.appIds)
+    $scope = if ($apps.Count) { "the data listed in this alert's app(s) and nothing else: $((@($a.targets) | ForEach-Object { ConvertTo-STDisplayText $_ 120 } | Select-Object -First 5) -join '; ')" } else { 'the data of EVERY protected app' }
     $pol = Get-STFalsePositivePolicy -SigStatus $status -Signer $signer -UserWritable $uw -FileMissing $missing -RunsAnything $tool -Changed ([bool]($a.sha256 -and $sha -ne $a.sha256))
     if (-not $pol.Allowed) {
         [void](Show-Box "This program cannot be whitelisted: $($pol.Reason).`n`nYou can still use 'Restore network'." 'SpyCut' 'Warning')
         return
     }
     if ($pol.NeedsConfirmation) {
-        if (-not (Show-ConfirmWord -Warning $pol.Warning -Image $a.image)) { return }
+        if (-not (Show-ConfirmWord -Warning "$($pol.Warning)`r`n`r`nIt may then read $scope." -Image $a.image)) { return }
     } else {
-        $ans = Show-Box "Whitelist this program and restore the network?`n`n$(ConvertTo-STDisplayText $a.image 300)`nSigned by: $(ConvertTo-STDisplayText $signer 120)`n`nSpyCut will then allow this program (from this publisher, at this path) to read the data of EVERY protected app, not only the one in this alert." 'SpyCut' 'Question' 'YesNo'
+        $ans = Show-Box "Whitelist this program and restore the network?`n`n$(ConvertTo-STDisplayText $a.image 300)`nSigned by: $(ConvertTo-STDisplayText $signer 120)`n`nSpyCut will then allow this program (from this publisher, at this path) to read $scope." 'SpyCut' 'Question' 'YesNo'
         if ($ans -ne 'Yes') { return }
     }
     $form.UseWaitCursor = $true
@@ -281,8 +340,8 @@ function On-FalsePositive {
             foreach ($p in $qr.Problems) { $notes.Add("quarantine PROBLEM: $p") }
         }
         try {
-            $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed -ExpectedSha256 $sha
-            $notes.Add("whitelisted ($($w.Policy.Method)): $($a.image), signature $($w.Signature)")
+            $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed -ExpectedSha256 $sha -Apps $apps
+            $notes.Add("whitelisted ($($w.Policy.Method)): $($a.image), signature $($w.Signature), for $(if ($w.Entry.PSObject.Properties['apps']) { @($w.Entry.apps) -join ', ' } else { 'every app' })")
         } catch {
             $why = $_.Exception.Message
             $notes.Add("whitelist FAILED: $why")
@@ -334,8 +393,8 @@ $form.TopMost = $true
 if ([IO.File]::Exists($paths.Icon)) { try { $form.Icon = New-Object Drawing.Icon($paths.Icon) } catch { Write-STLog WARN "restore window: icon not loaded: $_" } }
 
 $layout = New-Object Windows.Forms.TableLayoutPanel
-$layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(10); $layout.ColumnCount = 1; $layout.RowCount = 9
-foreach ($h in @(@('AutoSize', 0), @('AutoSize', 0), @('Percent', 40), @('AutoSize', 0), @('Percent', 25), @('AutoSize', 0), @('Percent', 20), @('AutoSize', 0), @('AutoSize', 0))) {
+$layout.Dock = 'Fill'; $layout.Padding = New-Object Windows.Forms.Padding(10); $layout.ColumnCount = 1; $layout.RowCount = 10
+foreach ($h in @(@('AutoSize', 0), @('AutoSize', 0), @('AutoSize', 0), @('Percent', 40), @('AutoSize', 0), @('Percent', 25), @('AutoSize', 0), @('Percent', 20), @('AutoSize', 0), @('AutoSize', 0))) {
     [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]$h[0], [single]$h[1])))
 }
 
@@ -354,6 +413,15 @@ $header.add_Paint({ param($s, $e)
 $lblStatus = New-Object Windows.Forms.Label
 $lblStatus.UseMnemonic = $false; $lblStatus.AutoSize = $true; $lblStatus.MaximumSize = New-Object Drawing.Size(950, 0)
 $lblStatus.Font = New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold); $lblStatus.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 8)
+
+# Learning phase: one line and the way into the review; hidden when there is nothing to say.
+$learnRow = New-Object Windows.Forms.FlowLayoutPanel; $learnRow.AutoSize = $true; $learnRow.Dock = 'Fill'; $learnRow.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 8); $learnRow.Visible = $false
+$btnReview = New-Object Windows.Forms.Button; $btnReview.Text = 'Review learned programs'; $btnReview.AutoSize = $true
+$lblLearn = New-Object Windows.Forms.Label; $lblLearn.UseMnemonic = $false; $lblLearn.AutoSize = $true; $lblLearn.Padding = New-Object Windows.Forms.Padding(0, 6, 0, 0)
+$lblDays = New-Object Windows.Forms.Label; $lblDays.Text = 'Learn for:'; $lblDays.AutoSize = $true; $lblDays.Padding = New-Object Windows.Forms.Padding(8, 6, 0, 0)
+$cmbDays = New-Object Windows.Forms.ComboBox; $cmbDays.DropDownStyle = 'DropDownList'; $cmbDays.Width = 170; $cmbDays.DisplayMember = 'Text'; $cmbDays.Margin = New-Object Windows.Forms.Padding(3, 4, 3, 3)
+$learnRow.Controls.AddRange(@($btnReview, $lblDays, $cmbDays, $lblLearn))
+$learnRow.SetFlowBreak($cmbDays, $true)
 
 $lvAlerts = New-Object Windows.Forms.ListView
 $lvAlerts.View = 'Details'; $lvAlerts.FullRowSelect = $true; $lvAlerts.MultiSelect = $false; $lvAlerts.HideSelection = $false; $lvAlerts.Dock = 'Fill'
@@ -385,9 +453,9 @@ $btnKeep = New-Object Windows.Forms.Button; $btnKeep.Text = 'Keep offline'; $btn
 $buttons.Controls.AddRange(@($btnRestore, $btnFalse, $btnKeep))
 
 $layout.Controls.Add($header, 0, 0)
-$layout.Controls.Add($lblStatus, 0, 1); $layout.Controls.Add($lvAlerts, 0, 2); $layout.Controls.Add($row, 0, 3)
-$layout.Controls.Add($txtDetails, 0, 4); $layout.Controls.Add($lblQ, 0, 5); $layout.Controls.Add($lvQ, 0, 6)
-$layout.Controls.Add($chkRead, 0, 7); $layout.Controls.Add($buttons, 0, 8)
+$layout.Controls.Add($lblStatus, 0, 1); $layout.Controls.Add($learnRow, 0, 2); $layout.Controls.Add($lvAlerts, 0, 3); $layout.Controls.Add($row, 0, 4)
+$layout.Controls.Add($txtDetails, 0, 5); $layout.Controls.Add($lblQ, 0, 6); $layout.Controls.Add($lvQ, 0, 7)
+$layout.Controls.Add($chkRead, 0, 8); $layout.Controls.Add($buttons, 0, 9)
 $form.Controls.Add($layout)
 
 function Invoke-Safely([scriptblock]$Action) {
@@ -406,6 +474,8 @@ $btnOpen.add_Click({ Invoke-Safely {
 } })
 $btnRestore.add_Click({ Invoke-Safely { On-RestoreNetwork } })
 $btnFalse.add_Click({ Invoke-Safely { On-FalsePositive } })
+$cmbDays.add_SelectionChangeCommitted({ Invoke-Safely { On-LearnDaysChosen } })
+$btnReview.add_Click({ Invoke-Safely { On-ReviewLearned } })
 $btnKeep.add_Click({ Invoke-Safely { On-KeepOffline } })
 $form.add_Shown({ Invoke-Safely { Update-Data; $form.TopMost = $false; $form.Activate() } })
 

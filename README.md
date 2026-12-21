@@ -17,12 +17,13 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 
 > **Status: work in progress, milestone 4 of 5 toward v1.0.**
 > Detection, response and restore work: discovery, audit SACLs, the event watcher, the
-> watchdog and, in `-Mode Armed`, freeze + kill, network lockdown, quarantine, the Desktop
-> report and the alert message box, plus the [Restore window](#after-an-alert-the-restore-window)
-> behind the "SpyCut" Desktop shortcut. The default is still **Test mode**: every
-> detection gets a report (behind the `SpyCut reports` shortcut on the Desktop) and a message box, but nothing is killed or blocked.
-> CI runs an Armed-mode cycle (install, kill, lockdown, report, quarantine, restore,
-> uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
+> watchdog, freeze + kill, network lockdown, quarantine, reports and the alert message box,
+> plus the [Restore window](#after-an-alert-the-restore-window) behind the "SpyCut" Desktop
+> shortcut. A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
+> choose so): **unknown unsigned programs and scripts are killed and the network is cut from the
+> first minute.** To only watch, install with `-Mode Test`.
+> CI runs a full cycle (install, kill, lockdown, report, quarantine, restore, learning and its
+> review, uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
 > are swapped for rules that block only a test network, and the parts that need a desktop
 > (message box, Desktop reports, UAC, the Restore window, Remote Desktop, the adapter
 > fallback) do not run. Manual tests on a desktop VM and a 48 h field test on a real PC are
@@ -66,8 +67,10 @@ not replace it.
     seconds, get a report and a message box, but no kill and no lockdown.
   * **New profiles and apps** (a new browser profile, a newly installed messenger) are watched
     only after the next rediscovery: at logon, daily, or when you run `rediscover.ps1`.
-  * **A false positive you whitelist may read every protected app,** not only the one it was
-    reported for. Limiting it to one app comes with learning mode.
+  * **Learning mode does not stop signed programs.** While learning, an unknown program with a valid
+    signature is only recorded, even if its certificate was stolen. Armed mode stops it.
+  * **Programs you whitelisted before version 0.7.0 may read every protected app.** Newer entries are
+    limited to the apps the program was recorded or reported for.
   * **Data folders behind a junction or symbolic link are not watched.** Discovery lists them
     with a warning.
   * **Apps without a known signer:** for a catalog app whose builds are unsigned (some
@@ -96,7 +99,7 @@ automatically** (kill plus network cut) instead of only alerting.
 | Palo Alto Cortex XDR: Credential Gathering Protection | Commercial EDR module | Free, local, auditable |
 | scidrow-hunter (hobby project, Python) | Polls every ~5 s for unverified processes holding Chrome / Telegram files with an external connection, then kills them | Event-driven (sub-second target), more apps, cuts the network |
 
-## Install (milestone 4)
+## Install
 
 Requires Windows 10 22H2+ or Windows 11 and **Windows PowerShell 5.1** (`powershell.exe`,
 not PowerShell 7).
@@ -108,16 +111,29 @@ only):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 ```
 
-Install from an elevated prompt, covering all user profiles. It runs in **Test mode** by
-default: detections are reported (a report behind the `SpyCut reports` Desktop shortcut and a message box), nothing is killed or
-blocked:
+Recommended first: a **Microsoft Defender Offline scan** (Windows Security > Virus & threat
+protection > Scan options). SpyCut notices a stealer when it reads your data; it does not search
+the disk for one that is already there.
+
+Double-click **`install.cmd`** and confirm the Windows (UAC) prompt, or install from an elevated
+prompt. It covers all user profiles:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Or double-click **`install.cmd`** and confirm the Windows (UAC) prompt. Installing over an
-existing copy updates it and keeps its mode, whitelist and reports.
+A first install asks how to start:
+
+| Answer | Mode | What it means |
+|---|---|---|
+| Enter | **Learn**, automatic length | 7 to 14 days. Recommended. See [Learning mode](#learning-mode) |
+| `1` to `60` | **Learn** for that many days | Fewer than 7 days can miss a program that runs weekly |
+| `A` | **Armed** at once | Full protection now, also against unknown *signed* programs; expect more false alarms at first |
+
+Without the question: `-LearnDays 21`, `-Mode Learn`, `-Mode Armed`, or `-Mode Test` (reports and
+message boxes only; nothing is killed, blocked or learned). At the end, install lists unsigned programs in
+user-writable folders that start with Windows and what Defender found in the last 30 days. It only
+shows them. Installing over an existing copy updates it and keeps its mode, whitelist and reports.
 
 Check that it works. Run the simulator as your **normal** user (it copies Chrome's
 `Login Data` to a temporary folder from `powershell.exe` and deletes the copy again):
@@ -146,6 +162,42 @@ Remove everything (`-KeepReports` keeps alert reports):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
+### Learning mode
+
+Your PC has programs that SpyCut does not know and that read browser or messenger data for good
+reasons: backup, antivirus, sync clients, a password manager. Learning mode finds them before Armed
+mode would stop them. It is **not** a period in which everything is trusted:
+
+| Who reads your data | While learning |
+|---|---|
+| Unsigned program (or a broken signature) | **Stopped, network cut, quarantined**, as in Armed mode |
+| Script or script host (PowerShell, Python, `rundll32`, ...), however well signed | **Stopped, network cut**, as in Armed mode |
+| Program with a valid signature that SpyCut does not know | Recorded, not stopped |
+
+Nothing is trusted without you. If SpyCut trusted whatever it saw in the first days, a stealer that was
+already on the PC would be trusted forever. And if something unsigned is caught while learning, it may
+have been there before SpyCut: the report says so and starts with what to do about your passwords.
+
+When the time is up, a message box asks you to open the Restore window (the `SpyCut` shortcut) and
+choose **Review learned programs / switch to Armed**. You do not have to wait for that: the
+same button works from the first day, and the list next to it (**Learn for**) changes the length.
+The review shows each program, its publisher, and whose data it read:
+
+* checked for you: signed, in a folder only administrators can change;
+* unchecked, with a warning: signed, but in a folder any program can write to, or part of Windows
+  (Explorer reads files for whoever sits at the keyboard);
+* never listed: unsigned programs and script hosts. For those there is only the false-positive button of
+  the alert itself.
+
+A program you trust may read **only the apps it was seen reading**. A backup tool learned with
+Chrome that one day reads Telegram is an alert. SpyCut never switches to Armed by itself; until you
+decide, it keeps learning, and reminds you at logon.
+
+Tools that read browser cookies by design (cookie exporters, `yt-dlp --cookies-from-browser`) behave
+exactly like a stealer. Learning mode does not try to tell them apart: they are stopped. A standalone
+`.exe` can then be allowed as a false positive, in exactly that version. A script cannot: that would mean
+trusting `python.exe` or PowerShell for every script, a stealer's included.
+
 ### After an alert: the Restore window
 
 Install puts a shortcut named **SpyCut** on every user's Desktop. The gate is the Windows
@@ -163,8 +215,8 @@ tick **"I have read the report"**. Only then do the buttons work:
   rules, disabled adapters, firewall profiles it turned on. It clears the relaunch watch list.
   Quarantined files stay in quarantine.
 * **False positive: restore and whitelist this program** puts the file back from quarantine
-  (original location, permissions and Mark-of-the-Web), adds the program to the whitelist,
-  and restores the network.
+  (original location, permissions and Mark-of-the-Web), adds the program to the whitelist
+  for the apps named in the alert (not for the others), and restores the network.
   * A **validly signed** program is whitelisted by path **and** signer. If it lives in a
     user-writable folder, you must also type the confirmation word.
   * An **unsigned** program needs the typed confirmation word, after a strong warning. It is
@@ -192,7 +244,7 @@ mode** first (so the same false positive cannot lock you out again a second late
 that the lockdown has ended, removes SpyCut's block filters, disables SpyCut's firewall block
 rules, re-enables network adapters the lockdown disabled, and notes what it did in
 `%ProgramData%\SpyCut\reports`. `-KeepProtection` keeps the current mode. Re-arm later with
-`install.ps1 -Mode Armed`. `uninstall.ps1` also lifts a lockdown completely.
+`install.ps1 -Mode Armed` (or `-Mode Learn`). `uninstall.ps1` also lifts a lockdown completely.
 
 Turning Windows Firewall off, resetting it (`netsh advfirewall reset`) or re-enabling the
 network adapters does **not** bring the network back during a lockdown, whoever does it: see
@@ -212,7 +264,7 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   anything in it (the watcher runs code from it as SYSTEM). Users can read the code
   (`app\`, with `app\bin\SpyCut.Core.dll` compiled locally from `src\Core\*.cs`) and
   `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`), which are public anyway.
-  `data\` (config, state, signature cache, heartbeat), `logs\`, `reports\` (every user's
+  `data\` (config, state, signature cache, heartbeat, the list of learned programs), `logs\`, `reports\` (every user's
   incidents) and `quarantine\` are closed to users. `user-reports\<SID>\` holds each user's
   copy of the reports, readable by that user only, opened by the `SpyCut reports` shortcut
   on their Desktop. The watchdog checks this layout every 5 minutes and puts it back; it
@@ -235,7 +287,7 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   each process's parent, start time and command line. Previous values are restored on
   uninstall.
 * **Firewall block rules**, pre-created **disabled** in the group `SpyCut`. Only a detection
-  in Armed mode enables them. With `-KeepRdpFromLan` they leave TCP/UDP 3389 from private
+  in Armed or Learn mode enables them. With `-KeepRdpFromLan` they leave TCP/UDP 3389 from private
   address ranges open.
 * **Windows Filtering Platform (WFP) provider and sublayer** named `SpyCut`, persistent and
   empty. Only a lockdown adds SpyCut's block filters to them (plus permits for loopback and,
@@ -243,17 +295,18 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   uninstall removes the provider and sublayer too. `netsh wfp show filters` lists them.
 * **Event source** `SpyCut` in the Application log.
 * **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
-  used only in Armed mode.
+  used only in Armed and Learn mode.
 
 * **Restore shortcut** (`SpyCut.lnk`, or `<random words> NN.lnk` with `-RandomRestoreShortcut`)
   on the Desktop of every user profile.
   It starts `%ProgramData%\SpyCut\app\src\Restore.ps1` elevated. Uninstall removes it, but
   only links that really point at that script.
 
-### What happens on a detection (Armed mode)
+### What happens on a detection
 
-In Test mode (the default) SpyCut only writes the report and shows the message box; the
-report says what Armed mode *would* have done.
+This is Armed mode, and Learn mode for everything except unknown programs with a valid signature. In
+Test mode SpyCut only writes the report and shows the message box; the report says what Armed mode
+*would* have done.
 
 1. **Freeze.** The offending process and its children are suspended, children first, so
    paired processes cannot restart each other. From here on SpyCut acts only through the
@@ -330,7 +383,8 @@ script. Nothing that runs on the same PC can be final against that (see the thre
      in the folders it syncs;
    * a file with an unknown name in a watched folder is looked at: a password database under
      another name is still a password database;
-   * everything else is an alert.
+   * everything else is an alert (in Learn mode the program is suspended while its signature is
+     checked, and only recorded if that is valid).
 3. **App updated?** A whitelisted path whose binary changed (new timestamp, size or change number) has no
    valid cache entry yet. SpyCut **suspends** that process, verifies its signature
    offline within 10 s, then resumes it, so updates don't raise false alerts. If the
@@ -424,7 +478,8 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, report per user, alert message box | **done** (CI end-to-end; desktop-only parts not yet tested on a VM) |
 | 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; reboot during a lockdown and real traffic not yet tested on a VM) |
 | 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
-| 5 | Learning mode, "did anything leak?" network accounting, [alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
+| 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
+| 5 | "Did anything leak?" network accounting, a graphical installer built by GitHub Actions, [alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
 
