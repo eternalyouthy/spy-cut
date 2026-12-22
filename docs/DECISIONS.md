@@ -1352,6 +1352,31 @@ Considered and rejected: letting the period end in Armed by itself (nobody would
 the first weekly backup afterwards could cut the network); a separate "ask me each time" mode (a box per reader
 trains people to click yes, and a stealer's box looks the same).
 
+## D57: A setup window around the scripts, not a second installer
+
+`SpyCut-Setup.exe` lets the user choose in a window what `install.ps1` asks in the console. The rules:
+
+* **No installer logic in the exe.** `install.ps1` and `uninstall.ps1` stay the only code that changes the system. The exe
+  gets what it shows from `install.ps1 -Describe` (JSON, read-only), writes the choices to a JSON file, and
+  `SetupParams.psm1` turns known names with checked values into parameters. No choice reaches a command line.
+* **Unpacked where nobody can swap the scripts.** They run elevated, so `%TEMP%` is out: any program of the
+  user could replace a file between unpacking and running. The exe creates a new folder with a random name directly under
+  `%ProgramData%`, with an ACL for SYSTEM and Administrators only from the moment it exists, checks owner and
+  ACL, and deletes it at the end. The compiler's temporary files go there too. Profiler variables and the
+  user's `PSModulePath` are not passed on to the elevated PowerShell, and the exe loads libraries only from System32.
+* **WPF with the compiler that is part of Windows.** No packages. WinForms was the first plan; a dark theme there means
+  drawing every control by hand. The theme is a choice of two named halves (Dark, Light), not a switch: a
+  switch next to "Dark theme" leaves open what "on" means.
+* **Fewer choices than the script.** The window offers 3, 7 (preset) and 14 days. Everything from 1 to 60 days and
+  the automatic length stay in `install.ps1 -LearnDays` and the Restore window. Three days miss weekly programs;
+  that costs false alarms later, not protection.
+* **Closing is refused while it works.** Half an install is worse than waiting for a minute.
+* **No exe in the repository, no signature.** `build-installer.ps1` builds from the committed files, after the privacy
+  check. Without a certificate SmartScreen may warn; the scripts stay documented as the other way.
+
+Considered and rejected: rewriting the installer in C# (two installers to keep equal); an MSI (needs a
+toolset, and custom actions would run the same scripts); reading the answers from the console output.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

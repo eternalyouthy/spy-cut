@@ -793,7 +793,7 @@ function Invoke-STDiscovery {
         foreach ($r in @(Get-P $Catalog $grp.Name @())) {
             $detected = $true
             if ($grp.Source -eq 'thirdParty') {
-                $detected = [bool](@($allUninstall | Where-Object { $_ -and $_.DisplayName -match $r.detect }).Count)
+                $detected = Test-STReaderDetected -Reader $r -Uninstall $allUninstall
                 if (-not $detected) { continue }
             }
             $pats = New-Object System.Collections.Generic.List[string]
@@ -822,6 +822,20 @@ function Invoke-STDiscovery {
         readers       = $readers.ToArray()
         warnings      = $warnings.ToArray()
     }
+}
+
+function Test-STReaderDetected {
+    <# Is this antivirus / backup / sync tool of the catalog installed? By its entry under "Uninstall". #>
+    param([Parameter(Mandatory)]$Reader, [object[]]$Uninstall = @())
+    return [bool](@($Uninstall | Where-Object { $_ -and $_.DisplayName -match $Reader.detect }).Count)
+}
+
+function Get-STDetectedReaders {
+    <# The third-party readers install would ask about, without a full discovery (the setup window needs them at once). #>
+    param([Parameter(Mandatory)]$Catalog, [object[]]$Users = @())
+    $un = @((Get-STMachineHints $Catalog).Uninstall)
+    foreach ($u in @($Users)) { if ($u) { $h = Get-STUserHints -Catalog $Catalog -User $u.User; if ($h.ContainsKey('Uninstall')) { $un += @($h.Uninstall) } } }
+    return @(@(Get-P $Catalog 'thirdPartyReaders' @()) | Where-Object { Test-STReaderDetected -Reader $_ -Uninstall $un } | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; name = [string]$_.name; kind = [string](Get-P $_ 'kind' '') } })
 }
 
 function Get-STUserContexts {
@@ -915,6 +929,6 @@ function Format-STDiscoverySummary {
 
 Export-ModuleMember -Function Get-STCatalog, Test-STCatalog, Get-STItemSet, Expand-STTokens, Resolve-STWildPath,
     Get-STChromiumProfiles, Get-STGeckoProfiles, Resolve-STItems, ConvertTo-STArmTargets, Get-STMachineHints,
-    Get-STUserHints, Get-STPackageDirs, Get-STDirFromCommand, Find-STMarkerRoots, Get-STSignature, Get-STTrust,
+    Get-STUserHints, Test-STReaderDetected, Get-STDetectedReaders, Get-STPackageDirs, Get-STDirFromCommand, Find-STMarkerRoots, Get-STSignature, Get-STTrust,
     Resolve-STExecutables, Invoke-STDiscovery, Get-STUnknownAntivirus, Format-STDiscoverySummary,
     Get-STUserContexts, Import-STSigCache, Export-STSigCache

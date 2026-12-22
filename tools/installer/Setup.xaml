@@ -1,0 +1,271 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="SpyCut Setup" Width="960" Height="690" MinWidth="860" MinHeight="600" WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Display" Background="{DynamicResource Bg}" Foreground="{DynamicResource Text}">
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="44" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1" CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
+  <Window.Resources>
+    <Style x:Key="Focus"><Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+      <Rectangle RadiusX="10" RadiusY="10" Margin="-3" Stroke="{DynamicResource Accent}" StrokeThickness="2"/>
+    </ControlTemplate></Setter.Value></Setter></Style>
+
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Background" Value="{DynamicResource Card}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="Padding" Value="20,0"/><Setter Property="Height" Value="40"/>
+      <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="9" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource CardHover}"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="BtnMain" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="MinWidth" Value="150"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="{DynamicResource AccentFill}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+          <Border.Effect><DropShadowEffect Color="#0090FF" BlurRadius="22" ShadowDepth="0" Opacity="0.35"/></Border.Effect>
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource AccentFillHover}"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.4"/><Setter TargetName="b" Property="Effect" Value="{x:Null}"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="BtnDanger" TargetType="Button" BasedOn="{StaticResource Btn}"><Setter Property="Foreground" Value="{DynamicResource Err}"/><Setter Property="BorderBrush" Value="{DynamicResource Err}"/></Style>
+    <Style x:Key="BtnLink" TargetType="Button" BasedOn="{StaticResource Btn}"><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Padding" Value="12,0"/></Style>
+    <Style x:Key="Caption" TargetType="Button">
+      <Setter Property="Width" Value="46"/><Setter Property="Height" Value="34"/><Setter Property="Focusable" Value="False"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+      <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="Transparent"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource CardHover}"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+
+    <!-- mode card -->
+    <Style x:Key="Card" TargetType="RadioButton">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,0,10"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1.5" CornerRadius="12" Padding="16,13">
+          <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition/></Grid.ColumnDefinitions>
+            <Grid Width="18" Height="18" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,1,0,0">
+              <Ellipse x:Name="ring" Stroke="{DynamicResource Muted}" StrokeThickness="1.5"/>
+              <Ellipse x:Name="dot" Width="8" Height="8" Fill="#FFFFFF" Visibility="Collapsed"/>
+            </Grid>
+            <ContentPresenter Grid.Column="1"/>
+          </Grid>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource CardHover}"/></Trigger>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="b" Property="Background" Value="{DynamicResource AccentSoft}"/>
+            <Setter TargetName="ring" Property="Stroke" Value="{DynamicResource AccentFill}"/><Setter TargetName="ring" Property="Fill" Value="{DynamicResource AccentFill}"/><Setter TargetName="dot" Property="Visibility" Value="Visible"/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <!-- length chip -->
+    <Style x:Key="Chip" TargetType="RadioButton">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="GroupName" Value="days"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Height="32" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="16" Padding="14,0">
+          <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource Accent}"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource AccentFill}"/><Setter TargetName="b" Property="BorderBrush" Value="{DynamicResource AccentFill}"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <!-- one half of the Dark | Light choice -->
+    <Style x:Key="Segment" TargetType="RadioButton">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+        <Border x:Name="b" Height="30" Background="Transparent" CornerRadius="7"><ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource Text}"/></Trigger>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource AccentFill}"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <!-- switch row -->
+    <Style x:Key="Switch" TargetType="CheckBox">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,9"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+        <Grid Background="Transparent"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <ContentPresenter VerticalAlignment="Center" Margin="0,0,18,0"/>
+          <Border x:Name="track" Grid.Column="1" Width="42" Height="24" CornerRadius="12" Background="{DynamicResource Off}" VerticalAlignment="Center">
+            <Ellipse x:Name="knob" Width="18" Height="18" Fill="#FFFFFF" HorizontalAlignment="Left" Margin="3,0"/>
+          </Border>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="track" Property="Background" Value="{DynamicResource AccentFill}"/><Setter TargetName="knob" Property="HorizontalAlignment" Value="Right"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="track" Property="Opacity" Value="0.5"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <!-- slim scroll bar -->
+    <Style TargetType="ScrollBar"><Setter Property="Width" Value="10"/><Setter Property="MinWidth" Value="10"/><Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track" IsDirectionReversed="True"><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border CornerRadius="3" Margin="2,0" Background="{DynamicResource Off}"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track>
+      </ControlTemplate></Setter.Value></Setter></Style>
+    <Style x:Key="H1" TargetType="TextBlock"><Setter Property="FontFamily" Value="Segoe UI Variable Display, Segoe UI"/><Setter Property="FontSize" Value="26"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+    <Style x:Key="H2" TargetType="TextBlock"><Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Margin" Value="2,16,0,8"/></Style>
+    <Style x:Key="T" TargetType="TextBlock"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="14.5"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+    <Style x:Key="D" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="Margin" Value="0,3,0,0"/><Setter Property="LineHeight" Value="19"/></Style>
+    <Style x:Key="Box" TargetType="Border"><Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="12"/><Setter Property="Padding" Value="18,8"/></Style>
+    <Style x:Key="Rule" TargetType="Border"><Setter Property="Height" Value="1"/><Setter Property="Background" Value="{DynamicResource Line}"/></Style>
+  </Window.Resources>
+
+  <Border x:Name="Frame" BorderBrush="{DynamicResource Line}" BorderThickness="1">
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="268"/><ColumnDefinition/></Grid.ColumnDefinitions>
+
+    <!-- brand side -->
+    <Border Background="{DynamicResource Side}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+      <Grid ClipToBounds="True">
+        <Ellipse Width="460" Height="460" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="-100,-150,-100,0" Fill="{DynamicResource Glow}" IsHitTestVisible="False"/>
+        <DockPanel Margin="28,46,24,22" LastChildFill="True">
+          <StackPanel DockPanel.Dock="Bottom">
+            <Border Background="{DynamicResource Bg}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="3">
+              <UniformGrid Columns="2">
+                <RadioButton x:Name="ThemeDark" Style="{StaticResource Segment}" GroupName="theme" AutomationProperties.Name="Dark theme"><StackPanel Orientation="Horizontal">
+                  <Path Data="M9,7.6 A5,5 0 1 1 4.4,1 A4,4 0 0 0 9,7.6 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" VerticalAlignment="Center" Margin="0,1,7,0"/><TextBlock Text="Dark"/></StackPanel></RadioButton>
+                <RadioButton x:Name="ThemeLight" Style="{StaticResource Segment}" GroupName="theme" AutomationProperties.Name="Light theme"><StackPanel Orientation="Horizontal">
+                  <Path Data="M7,3.8 A3.2,3.2 0 1 1 6.99,3.8 Z M7,0 L7,1.6 M7,12.4 L7,14 M0,7 L1.6,7 M12.4,7 L14,7 M2.1,2.1 L3.2,3.2 M10.8,10.8 L11.9,11.9 M2.1,11.9 L3.2,10.8 M10.8,3.2 L11.9,2.1" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.3" VerticalAlignment="Center" Margin="0,1,7,0"/><TextBlock Text="Light"/></StackPanel></RadioButton>
+              </UniformGrid>
+            </Border>
+            <TextBlock x:Name="VersionText" Foreground="{DynamicResource Muted}" FontSize="11.5" Margin="0,14,0,0" TextWrapping="Wrap"/>
+          </StackPanel>
+          <StackPanel>
+            <Viewbox Width="92" Height="92" HorizontalAlignment="Left" Margin="-10,0,0,14">
+              <Canvas Width="64" Height="64">
+                <Canvas.Effect><DropShadowEffect Color="#0090FF" BlurRadius="16" ShadowDepth="0" Opacity="0.45"/></Canvas.Effect>
+                <Path x:Name="LogoUpper" Fill="{DynamicResource LogoTop}" Data="M55,19.5 L55,13 L32,5 L9,13 L9,30 C9,34.259 9.806,38.034 11.258,41.371 Z"/>
+                <Path x:Name="LogoLower" Fill="#0090FF" Data="M55,25.5 L55,30 C55,45 45,54 32,59 C24.535,56.129 18.059,51.939 13.898,46.051 Z"/>
+              </Canvas>
+            </Viewbox>
+            <TextBlock Text="SpyCut" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="32" FontWeight="Bold"/>
+            <TextBlock Style="{StaticResource D}" Margin="0,6,0,34" Text="Cuts password stealers off when they reach for your data."/>
+            <StackPanel x:Name="Steps"/>
+          </StackPanel>
+        </DockPanel>
+      </Grid>
+    </Border>
+
+    <!-- content side -->
+    <Grid Grid.Column="1">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Panel.ZIndex="5">
+        <Button x:Name="MinBtn" Style="{StaticResource Caption}" AutomationProperties.Name="Minimize"><Path Data="M0,0 L10,0" Stroke="{DynamicResource Muted}" StrokeThickness="1.2"/></Button>
+        <Button x:Name="CloseBtn" Style="{StaticResource Caption}" AutomationProperties.Name="Close"><Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="{DynamicResource Muted}" StrokeThickness="1.2"/></Button>
+      </StackPanel>
+
+      <!-- 1: choose -->
+      <DockPanel x:Name="PageChoose" Margin="36,44,26,24">
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,16,10,0" LastChildFill="False">
+          <Button x:Name="InstallBtn" DockPanel.Dock="Right" Style="{StaticResource BtnMain}" Content="Install" IsDefault="True"/>
+          <Button x:Name="RemoveBtn" DockPanel.Dock="Left" Style="{StaticResource BtnLink}" Margin="-12,0,0,0" Content="Uninstall..." Visibility="Collapsed"/>
+          <TextBlock x:Name="ScanText" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="{DynamicResource Muted}" Text="Looking at this PC..."/>
+        </DockPanel>
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,10,14">
+          <TextBlock x:Name="ChooseTitle" Style="{StaticResource H1}" Text="How should SpyCut start?"/>
+          <TextBlock x:Name="ChooseSub" Style="{StaticResource D}" Text="You can change all of this later. SpyCut never connects to the internet."/>
+        </StackPanel>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel Margin="0,0,10,4">
+          <RadioButton x:Name="ModeKeep" Style="{StaticResource Card}" GroupName="mode" Visibility="Collapsed"><StackPanel>
+            <TextBlock x:Name="KeepTitle" Style="{StaticResource T}" Text="Keep the current mode"/>
+            <TextBlock Style="{StaticResource D}" Text="Updates SpyCut. Mode, trusted programs and reports stay as they are."/>
+          </StackPanel></RadioButton>
+          <RadioButton x:Name="ModeLearn" Style="{StaticResource Card}" GroupName="mode" IsChecked="True"><StackPanel>
+            <TextBlock Style="{StaticResource T}"><Run Text="Learn this PC first"/><Run Text="  recommended" FontSize="12" Foreground="{DynamicResource Accent}"/></TextBlock>
+            <TextBlock Style="{StaticResource D}" Text="Unsigned programs and scripts are stopped from the first minute. Unknown signed programs are only noted: you decide later which to trust."/>
+            <StackPanel x:Name="DaysRow" Orientation="Horizontal" Margin="0,12,0,2">
+              <RadioButton x:Name="Days3" Style="{StaticResource Chip}" Content="3 days"/>
+              <RadioButton x:Name="Days7" Style="{StaticResource Chip}" Content="7 days" IsChecked="True"/>
+              <RadioButton x:Name="Days14" Style="{StaticResource Chip}" Content="14 days"/>
+            </StackPanel>
+          </StackPanel></RadioButton>
+          <RadioButton x:Name="ModeArmed" Style="{StaticResource Card}" GroupName="mode"><StackPanel>
+            <TextBlock Style="{StaticResource T}" Text="Full protection now"/>
+            <TextBlock Style="{StaticResource D}" Text="Skips learning. Every unknown program that reads your passwords is stopped and the network is cut, signed ones too. Expect more false alarms at first."/>
+          </StackPanel></RadioButton>
+          <RadioButton x:Name="ModeTest" Style="{StaticResource Card}" GroupName="mode"><StackPanel>
+            <TextBlock Style="{StaticResource T}" Text="Only watch and report"/>
+            <TextBlock Style="{StaticResource D}" Text="For trying it out. Nothing is stopped or blocked, so this does not protect you."/>
+          </StackPanel></RadioButton>
+
+          <TextBlock x:Name="ReadersHead" Style="{StaticResource H2}" Text="PROGRAMS FOUND ON THIS PC" Visibility="Collapsed"/>
+          <Border x:Name="ReadersBox" Style="{StaticResource Box}" Visibility="Collapsed"><StackPanel>
+            <TextBlock Style="{StaticResource D}" Margin="0,8,0,4" Text="They may scan browser and messenger files. Turn on the ones you use and trust."/>
+            <StackPanel x:Name="Readers"/>
+          </StackPanel></Border>
+
+          <TextBlock Style="{StaticResource H2}" Text="OPTIONS"/>
+          <Border Style="{StaticResource Box}"><StackPanel>
+            <CheckBox x:Name="OptQuarantine" Style="{StaticResource Switch}" IsChecked="True"><StackPanel>
+              <TextBlock Style="{StaticResource T}" FontSize="13.5" Text="Quarantine stopped programs"/><TextBlock Style="{StaticResource D}" Text="Moves an unsigned program away so nothing can start it again. You can put it back."/></StackPanel></CheckBox>
+            <Border x:Name="LogRule" Style="{StaticResource Rule}"/>
+            <CheckBox x:Name="OptLog" Style="{StaticResource Switch}" IsChecked="True"><StackPanel>
+              <TextBlock Style="{StaticResource T}" FontSize="13.5" Text="Larger Windows Security log (256 MB)"/><TextBlock Style="{StaticResource D}" Text="SpyCut adds events to it. At the current size, older history is lost quickly. Undone on uninstall."/></StackPanel></CheckBox>
+            <Border Style="{StaticResource Rule}"/>
+            <CheckBox x:Name="OptRdp" Style="{StaticResource Switch}"><StackPanel>
+              <TextBlock Style="{StaticResource T}" FontSize="13.5" Text="Keep Remote Desktop reachable from the local network"/><TextBlock x:Name="RdpText" Style="{StaticResource D}" Text="When SpyCut cuts the network, it cuts remote access too, unless this is on."/></StackPanel></CheckBox>
+            <Border Style="{StaticResource Rule}"/>
+            <CheckBox x:Name="OptRandom" Style="{StaticResource Switch}"><StackPanel>
+              <TextBlock Style="{StaticResource T}" FontSize="13.5" Text="Inconspicuous name for the Restore shortcut"/><TextBlock Style="{StaticResource D}" Text="A random name instead of &quot;SpyCut&quot; on the Desktop. It is shown at the end."/></StackPanel></CheckBox>
+          </StackPanel></Border>
+          <Border x:Name="ToolsBox" Style="{StaticResource Box}" Margin="0,12,0,0" Padding="18,12" Visibility="Collapsed"><TextBlock x:Name="ToolsText" TextWrapping="Wrap" Foreground="{DynamicResource Warn}"/></Border>
+        </StackPanel></ScrollViewer>
+      </DockPanel>
+
+      <!-- 1b: confirm uninstall -->
+      <DockPanel x:Name="PageRemove" Margin="36,44,36,24" Visibility="Collapsed">
+        <DockPanel DockPanel.Dock="Bottom" LastChildFill="False">
+          <Button x:Name="RemoveGo" DockPanel.Dock="Right" Style="{StaticResource BtnDanger}" Content="Uninstall SpyCut"/>
+          <Button x:Name="RemoveBack" DockPanel.Dock="Right" Style="{StaticResource Btn}" Margin="0,0,10,0" Content="Back" IsCancel="True"/>
+        </DockPanel>
+        <StackPanel>
+          <TextBlock Style="{StaticResource H1}" Text="Uninstall SpyCut?"/>
+          <TextBlock Style="{StaticResource D}" Text="Your PC is no longer watched. Everything SpyCut changed in Windows is put back, and an active network block is lifted."/>
+          <Border Style="{StaticResource Box}" Margin="0,22,0,0"><StackPanel>
+            <CheckBox x:Name="KeepReports" Style="{StaticResource Switch}" IsChecked="True"><StackPanel>
+              <TextBlock Style="{StaticResource T}" FontSize="13.5" Text="Keep the alert reports"/><TextBlock Style="{StaticResource D}" Text="Settings, trusted programs and quarantined files are deleted either way."/></StackPanel></CheckBox>
+          </StackPanel></Border>
+        </StackPanel>
+      </DockPanel>
+
+      <!-- 2: work, 3: result -->
+      <DockPanel x:Name="PageRun" Margin="36,44,36,24" Visibility="Collapsed">
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,16,0,0" LastChildFill="False">
+          <Button x:Name="DoneBtn" DockPanel.Dock="Right" Style="{StaticResource BtnMain}" Content="Close" Visibility="Collapsed"/>
+          <Button x:Name="LogBtn" DockPanel.Dock="Left" Style="{StaticResource BtnLink}" Margin="-12,0,0,0" Content="Show details"/>
+          <Button x:Name="CopyBtn" DockPanel.Dock="Left" Style="{StaticResource BtnLink}" Content="Copy details" Visibility="Collapsed"/>
+        </DockPanel>
+        <Grid DockPanel.Dock="Top" x:Name="ResultMark" Width="60" Height="60" HorizontalAlignment="Left" Margin="0,4,0,14" Visibility="Collapsed">
+          <Ellipse x:Name="MarkFill" Opacity="0.16"/>
+          <Path x:Name="MarkPath" StrokeThickness="3.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Grid>
+        <TextBlock x:Name="RunTitle" DockPanel.Dock="Top" Style="{StaticResource H1}" Text="Installing SpyCut"/>
+        <TextBlock x:Name="RunText" DockPanel.Dock="Top" Style="{StaticResource D}" Text="Starting..."/>
+        <Border x:Name="BarTrack" DockPanel.Dock="Top" Height="6" CornerRadius="3" Background="{DynamicResource Line}" Margin="0,22,0,0"><Border x:Name="Bar" CornerRadius="3" HorizontalAlignment="Left" Width="0" Background="{DynamicResource AccentFill}"/></Border>
+        <Grid Margin="0,20,0,0">
+          <ScrollViewer x:Name="FactsView" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="Facts"/></ScrollViewer>
+          <Border x:Name="LogView" Style="{StaticResource Box}" Padding="4" Visibility="Collapsed">
+            <RichTextBox x:Name="Log" IsReadOnly="True" Background="Transparent" Foreground="{DynamicResource Muted}" BorderThickness="0" FontFamily="Cascadia Mono, Consolas" FontSize="12" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Details"/>
+          </Border>
+        </Grid>
+      </DockPanel>
+    </Grid>
+    <Image x:Name="Fade" Grid.ColumnSpan="2" IsHitTestVisible="False" Visibility="Collapsed" Stretch="Fill"/>
+  </Grid>
+  </Border>
+</Window>

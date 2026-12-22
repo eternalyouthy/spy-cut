@@ -111,6 +111,19 @@ That is what test 4 measures.
    reminder at the next logon, at most one per 8 hours.
 7. Uninstall, install again and answer `A`. Expected: Armed at once.
 
+## 3aa. Setup window (manual, clean VM or Windows Sandbox)
+
+Build with `tools\installer\build-installer.ps1` (`-WorkingTree` for uncommitted code) and copy the exe into the VM.
+
+1. Start it: UAC asks, the window opens dark. Switch to Light and back: every text stays readable.
+2. Install with 7 days of learning. While it runs, try to close the window: it stays open and says why.
+3. The last page says "SpyCut is running" and names the Restore shortcut that is on the Desktop.
+4. Close it. `%ProgramData%` has no `SpyCut-setup-*` folder left.
+5. Start it again: it offers to keep the current mode, and "Uninstall...". Change only the quarantine option:
+   mode and whitelist stay.
+6. Uninstall with "Keep the alert reports" on: only the reports folders are left in `%ProgramData%\SpyCut`.
+7. `SpyCut-Setup.exe /quiet /mode:test /log:<file>`: no window, exit code 0, the installer's output is in the file.
+
 ## 3b. A lockdown that cannot be undone by accident (manual, clean VM)
 
 CI runs these steps with a TEST-NET-only scope. On a VM, check that real traffic stays blocked.

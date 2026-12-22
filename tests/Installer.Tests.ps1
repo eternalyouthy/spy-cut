@@ -1,0 +1,115 @@
+# SpyCut-Setup.exe: the choices of the window -> settings.json -> install.ps1 parameters, and the built exe itself.
+# The exe is built once into the temp folder and loaded as a library: nothing is installed. Synthetic data only.
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Import-Module (Join-Path $repo 'tools\installer\SetupParams.psm1') -Force -DisableNameChecking
+$e2e = $env:SPYCUT_E2E -eq '1' -and (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+function New-Settings([string]$Json) { $Json | ConvertFrom-Json }
+
+Describe 'Setup settings to install.ps1 parameters' {
+    It 'passes only what was chosen: a reinstall keeps the rest' {
+        $p = ConvertTo-SetupParameters (New-Settings '{}')
+        ($p.Keys | Sort-Object) -join ',' | Should Be 'NonInteractive,SecurityLogSizeMB'
+        $p.SecurityLogSizeMB | Should Be -1
+    }
+    It 'maps every setting' {
+        $p = ConvertTo-SetupParameters (New-Settings '{"mode":"Learn","learnDays":21,"acceptReaders":["dropbox"],"raiseSecurityLog":true,"keepRdpFromLan":false,"quarantine":false,"randomShortcut":true}')
+        $p.Mode | Should Be 'Learn'; $p.LearnDays | Should Be 21; @($p.AcceptReaders).Count | Should Be 1; $p.SecurityLogSizeMB | Should Be 256
+        $p.KeepRdpFromLan | Should Be $false; $p.NoQuarantine | Should Be $true; $p.RandomRestoreShortcut | Should Be $true
+    }
+    It 'refuses anything unexpected' {
+        foreach ($bad in '{"mode":"armed; calc"}', '{"mode":"learn"}', '{"learnDays":61}', '{"learnDays":"7"}', '{"learnDays":-1}', '{"acceptReaders":["a b"]}', '{"acceptReaders":["-Mode"," "]}',
+            '{"keepRdpFromLan":"yes"}', '{"quarantine":1}', '{"file":"x"}', '{"mode":"Armed","learnDays":7}') {
+            { ConvertTo-SetupParameters (New-Settings $bad) } | Should Throw
+        }
+    }
+    It 'uses only parameters install.ps1 has' {
+        $have = (Get-Command (Join-Path $repo 'install.ps1')).Parameters.Keys
+        $p = ConvertTo-SetupParameters (New-Settings '{"mode":"Learn","learnDays":0,"acceptReaders":["dropbox"],"raiseSecurityLog":true,"keepRdpFromLan":true,"quarantine":true,"randomShortcut":true}')
+        foreach ($k in $p.Keys) { $have -contains $k | Should Be $true }
+    }
+}
+
+Describe 'SpyCut-Setup.exe' {
+    $exe = Join-Path ([IO.Path]::GetTempPath()) ('spycut-setup-test-' + [guid]::NewGuid().ToString('N') + '.exe')
+    $build = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\installer\build-installer.ps1') -WorkingTree -OutFile $exe 2>&1
+    $asm = if (Test-Path -LiteralPath $exe) { [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe)) }
+    Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue
+    $parse = { param([string[]]$a) [SpyCut.Setup.Options]::Parse($a) }
+
+    It 'builds with the compiler that is part of Windows' { if (-not $asm) { throw "$build" } }
+    It 'carries exactly the files an install needs' {
+        Add-Type -AssemblyName System.IO.Compression
+        $z = New-Object IO.Compression.ZipArchive($asm.GetManifestResourceStream('payload.zip'))
+        $names = @($z.Entries | ForEach-Object { $_.FullName }); $z.Dispose()
+        foreach ($n in 'install.ps1', 'uninstall.ps1', 'emergency-restore.cmd', 'LICENSE', 'src/targets.json', 'tools/installer/run-setup.ps1', 'tools/installer/SetupParams.psm1') { $names -contains $n | Should Be $true }
+        foreach ($f in Get-ChildItem (Join-Path $repo 'src') -Recurse -File) { $names -contains $f.FullName.Substring($repo.Length + 1).Replace('\', '/') | Should Be $true }
+        @($names | Where-Object { $_ -match '^(tests|docs|dist)/|AGENTS|HANDOFF|\.local\.|\.\.|config\.json$' }).Count | Should Be 0
+    }
+    It 'asks for administrator rights' {
+        [IO.File]::ReadAllText((Join-Path $repo 'tools\installer\Setup.manifest')) -match 'requireAdministrator' | Should Be $true
+    }
+    It 'reads the silent switches' {
+        $o = & $parse @('/quiet', '/mode:learn', '/learndays:21', '/accept:dropbox,veeam', '/keeprdp', '/noquarantine')
+        $o.Quiet | Should Be $true; $o.Mode | Should Be 'Learn'; $o.Quarantine | Should Be $false
+        $p = ConvertTo-SetupParameters ($o.ToJson() | ConvertFrom-Json)
+        $p.LearnDays | Should Be 21; @($p.AcceptReaders) -join ',' | Should Be 'dropbox,veeam'; $p.KeepRdpFromLan | Should Be $true; $p.NoQuarantine | Should Be $true
+        $p.ContainsKey('RandomRestoreShortcut') | Should Be $false
+    }
+    It 'refuses wrong switches' {
+        foreach ($bad in '/mode:max', '/mode', '/learndays:61', '/learndays:x', '/quiet:yes', '/format', 'install') { { & $parse @($bad) } | Should Throw }
+        { & $parse @('/mode:armed', '/learndays:7') } | Should Throw
+    }
+    It 'reads the description of the PC, one or many entries' {
+        $i = [SpyCut.Setup.PcInfo]::Parse('{"version":"1.2.3","installed":{"version":"1.2.2","mode":"Learn","learnDays":21,"keepRdpFromLan":true,"quarantine":false,"restoreShortcut":"SpyCut","randomShortcut":false,"acceptedReaders":"dropbox","watcherRunning":true},"readers":[{"id":"dropbox","name":"Dropbox","kind":"sync"}],"rdpEnabled":false,"overRdp":true,"remoteTools":"Anydesk","securityLogMB":20}')
+        $i.Installed | Should Be $true; $i.LearnDays | Should Be 21; $i.Quarantine | Should Be $false; $i.Accepted[0] | Should Be 'dropbox'; $i.Readers[0].Id | Should Be 'dropbox'; $i.RemoteTools[0] | Should Be 'Anydesk'
+        $n = [SpyCut.Setup.PcInfo]::Parse('{"version":"1.2.3","installed":null,"readers":[],"remoteTools":null}')
+        $n.Installed | Should Be $false; $n.Readers.Count | Should Be 0; $n.SecurityLogMB | Should Be 256
+    }
+    It 'offers 3, 7 and 14 days, 7 preset, and keeps the mode of an installed copy' {
+        if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'run the tests with powershell -STA (the default)' }
+        Add-Type -AssemblyName PresentationFramework
+        $new = { $w = New-Object SpyCut.Setup.SetupWindow((New-Object SpyCut.Setup.Options)); $w.Apply([SpyCut.Setup.PcInfo]::Parse($args[0])); $w }
+        $w = & $new '{"version":"1.2.3","installed":null,"readers":[],"securityLogMB":20}'
+        ($w.Read().ToJson() | ConvertFrom-Json).learnDays | Should Be 7
+        foreach ($d in 3, 14) { $w.Window.FindName("Days$d").IsChecked = $true; $w.Read().LearnDays | Should Be $d }
+        $w.Window.FindName('ModeArmed').IsChecked = $true
+        $j = $w.Read().ToJson() | ConvertFrom-Json
+        $j.mode | Should Be 'Armed'; $null -eq $j.PSObject.Properties['learnDays'] | Should Be $true
+        $w = & $new '{"version":"1.2.3","installed":{"version":"1.2.2","mode":"Learn","learnDays":21,"quarantine":false},"readers":[],"securityLogMB":256}'
+        $j = $w.Read().ToJson() | ConvertFrom-Json
+        $null -eq $j.PSObject.Properties['mode'] | Should Be $true; $null -eq $j.PSObject.Properties['learnDays'] | Should Be $true; $j.quarantine | Should Be $false
+    }
+    It 'gives both themes the same colours to fill, readable text included' {
+        Add-Type -AssemblyName PresentationCore
+        $c = [SpyCut.Setup.SetupWindow].GetField('Colors', [Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
+        $lum = { param($hex) $k = [Windows.Media.ColorConverter]::ConvertFromString($hex); $v = @($k.R, $k.G, $k.B | ForEach-Object { $x = $_ / 255; if ($x -le 0.03928) { $x / 12.92 } else { [Math]::Pow(($x + 0.055) / 1.055, 2.4) } }); 0.2126 * $v[0] + 0.7152 * $v[1] + 0.0722 * $v[2] }
+        foreach ($t in 1, 2) {
+            $h = @{}; for ($r = 0; $r -lt $c.GetLength(0); $r++) { $h[$c[$r, 0]] = $c[$r, $t] }
+            foreach ($fg in 'Text', 'Muted', 'Accent', 'Ok', 'Warn', 'Err') { foreach ($bg in 'Bg', 'Side', 'Card', 'CardHover') {
+                $a = & $lum $h[$fg]; $b = & $lum $h[$bg]
+                $ratio = ([Math]::Max($a, $b) + 0.05) / ([Math]::Min($a, $b) + 0.05)
+                if ($ratio -lt 4.5) { throw "$fg on $bg, theme ${t}: contrast $([Math]::Round($ratio, 2))" }
+            } }
+        }
+    }
+    It 'unpacks into a folder closed to normal users and removes it' -Skip:(-not $e2e) {
+        $p = New-Object SpyCut.Setup.Payload
+        try {
+            Test-Path -LiteralPath (Join-Path $p.Root 'install.ps1') | Should Be $true
+            $p.Root.StartsWith([Environment]::GetFolderPath('CommonApplicationData')) | Should Be $true
+            foreach ($f in $p.Root, (Join-Path $p.Root 'install.ps1'), (Join-Path $p.Root 'src\Setup.psm1')) {
+                $rules = (Get-Acl -LiteralPath $f).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+                @($rules | Where-Object { $_.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544' }).Count | Should Be 0
+            }
+        } finally { $p.Dispose() }
+        Test-Path -LiteralPath $p.Root | Should Be $false
+    }
+}
+
+Describe 'install.ps1 -Describe' {
+    It 'writes one JSON object and changes nothing' {
+        $j = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'install.ps1') -Describe) -join "`n" | ConvertFrom-Json
+        foreach ($k in 'version', 'installed', 'readers', 'rdpEnabled', 'overRdp', 'remoteTools', 'securityLogMB') { $null -ne $j.PSObject.Properties[$k] | Should Be $true }
+    }
+}

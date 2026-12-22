@@ -115,7 +115,21 @@ Recommended first: a **Microsoft Defender Offline scan** (Windows Security > Vir
 protection > Scan options). SpyCut notices a stealer when it reads your data; it does not search
 the disk for one that is already there.
 
-Double-click **`install.cmd`** and confirm the Windows (UAC) prompt, or install from an elevated
+**With a window.** Build `SpyCut-Setup.exe` from the checkout (it needs nothing that Windows does not have) and
+start it. You choose the mode, 3, 7 or 14 days of learning, trusted programs and other options in the
+window. It also updates and uninstalls:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\installer\build-installer.ps1
+```
+
+The file lands in `dist\`. It only unpacks the scripts of this repository into a folder that normal programs cannot
+change, runs `install.ps1` there and deletes the folder again; this repository contains no exe. It is not
+code-signed, so Windows SmartScreen or Smart App Control may warn about it or block it, for example after copying it to
+another PC. Then use the scripts. Without a window: `SpyCut-Setup.exe /quiet /mode:learn /learndays:7`, or
+`/uninstall /quiet` (more switches: start it with a wrong one, such as `/help`).
+
+**With the scripts.** Double-click **`install.cmd`** and confirm the Windows (UAC) prompt, or install from an elevated
 prompt. It covers all user profiles:
 
 ```powershell
@@ -479,7 +493,8 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; reboot during a lockdown and real traffic not yet tested on a VM) |
 | 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
-| 5 | "Did anything leak?" network accounting, a graphical installer built by GitHub Actions, [alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
+| 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
+| 5 | "Did anything leak?" network accounting, [alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
 

@@ -45,6 +45,9 @@
 .PARAMETER DryRun
     Discovery + summary only; writes nothing and needs no elevation. Without elevation only the
     current user is scanned (other users' registry hives cannot be loaded).
+.PARAMETER Describe
+    Writes one JSON object about this PC (installed version and settings, detected third-party readers,
+    Remote Desktop, Security log size) and changes nothing. SpyCut-Setup.exe fills its window from it.
 .PARAMETER AcceptReaders
     Ids of detected third-party readers (antivirus/backup/sync) to whitelist without asking.
 .PARAMETER SecurityLogSizeMB
@@ -68,6 +71,7 @@ param(
     [switch]$NoQuarantine,
     [ValidateRange(0, 3)][int]$MaxAncestorKill = -1,
     [switch]$DryRun,
+    [switch]$Describe,
     [string[]]$AcceptReaders = @(),
     [ValidateRange(-1, 4096)][int]$SecurityLogSizeMB = 0,
     [switch]$NonInteractive,
@@ -97,6 +101,26 @@ foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown', '
 }
 
 $admin = Test-STAdmin
+if ($Describe) {
+    $rdp = Get-STRdpStatus
+    $info = [ordered]@{ version = Get-STVersion; installed = $null
+        readers = @(Get-STDetectedReaders -Catalog (Get-STCatalog -Path (Join-Path $repo 'src\targets.json')) -Users (Get-STUserContexts -CurrentUserOnly:(-not $admin)))
+        rdpEnabled = [bool]$rdp.Enabled; overRdp = [bool]$rdp.OverRdp; remoteTools = @(Get-STRemoteAccessTools); securityLogMB = [int]((Get-STSecurityLogMaxBytes) / 1MB) }
+    $c = $null
+    try { $c = Read-STJson (Get-STPaths).Config } catch { }          # closed to normal users, or damaged: treated as "not known"
+    if ($c -and $c.PSObject.Properties['mode']) {
+        $r = if ($c.PSObject.Properties['response']) { $c.response } else { $null }
+        $get = { param($n, $d) if ($r -and $r.PSObject.Properties[$n]) { $r.$n } else { $d } }
+        $l = Read-STLearning
+        $t = Get-STTask 'Watcher'
+        $sc = [string](& $get 'restoreShortcut' '')
+        $info.installed = [ordered]@{ version = [string]$c.version; mode = [string]$c.mode; learnDays = $(if ($l) { [int]$l.days } else { 0 })
+            keepRdpFromLan = [bool](& $get 'keepRdpFromLan' $false); quarantine = [bool](& $get 'quarantine' $true)
+            restoreShortcut = $sc; randomShortcut = [bool]($sc -and $sc -ne (Get-STDefaultShortcutName))
+            acceptedReaders = @($c.whitelist.acceptedReaders); watcherRunning = [bool]($t -and $t.State -eq 4) }
+    }
+    return ([pscustomobject]$info | ConvertTo-Json -Depth 5)
+}
 if (-not $DryRun -and -not $admin) { throw 'Installation needs an elevated prompt (Run as administrator). Use -DryRun to only see what would be monitored.' }
 
 function Write-Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
@@ -439,12 +463,14 @@ if (@($def.Items).Count) {
 Write-Host '  Recommended once, before you rely on SpyCut: a Microsoft Defender Offline scan (Windows Security >' -ForegroundColor Cyan
 Write-Host '  Virus & threat protection > Scan options). It restarts the PC. SpyCut cannot check whether you did it.' -ForegroundColor Cyan
 Write-Host ''
-Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
-Write-Host ''
+if (Test-Path -LiteralPath (Join-Path $repo 'tests\sim')) {
+    Write-Host 'Try it: powershell -File tests\sim\sim-copy-login-data.ps1   then   powershell -File status.ps1' -ForegroundColor Green
+    Write-Host ''
+}
 if (@($shortcuts | Where-Object { $_.ok }).Count) {
     Write-Host "RESTORE SHORTCUT: after a lockdown, double-click  '$newName'  on your Desktop (it asks for administrator rights)." -ForegroundColor Cyan
     if ($newName -ne $default) { Write-Host '  Its name is random on purpose and is shown only now. A new name: install.ps1 -NewRestoreShortcut' -ForegroundColor Cyan }
 }
-Write-Host 'EMERGENCY (false positive, no Restore shortcut): double-click emergency-restore.cmd in this folder,' -ForegroundColor Yellow
-Write-Host "or from an elevated prompt: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $paths.App 'emergency-restore.ps1')`"" -ForegroundColor Yellow
+Write-Host 'EMERGENCY (false positive, no Restore shortcut): double-click' -ForegroundColor Yellow
+Write-Host "  $(Join-Path $paths.App 'emergency-restore.cmd')" -ForegroundColor Yellow
 Write-Host '(Turning the firewall off or resetting it does not lift a lockdown: SpyCut blocks again at once. Only these ways do.)' -ForegroundColor Yellow
