@@ -154,10 +154,30 @@ function Write-STShortcutFile {
     } catch { return $_.Exception.Message }
 }
 
+function Test-STSameLink {
+    <#
+        True if the .lnk at $Path does the same as the one in $Bytes. Compared are the fields, not the bytes: a link also
+        holds the file times of its target. An update leaves such a link alone, so its icon stays where the user put it.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
+    $tmp = Join-Path (Get-STPaths).Data ("compare-{0}.lnk" -f [guid]::NewGuid().ToString('N'))
+    Assert-STRuntimePath $tmp
+    try {
+        [IO.File]::WriteAllBytes($tmp, $Bytes)
+        if ((Test-STLinkRunAsFlag ([IO.File]::ReadAllBytes($Path))) -ne (Test-STLinkRunAsFlag $Bytes)) { return $false }
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $a, $b = foreach ($p in $Path, $tmp) { $l = $shell.CreateShortcut($p); @($l.TargetPath, $l.Arguments, $l.WorkingDirectory, $l.IconLocation, $l.Description, $l.WindowStyle) -join "`n" }
+            return $a -eq $b
+        } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    } catch { return $false }
+    finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
 function Install-STRestoreShortcuts {
     <#
-        Creates the shortcut on every user's Desktop. Returns records for state.json
-        ([{userSid, user, path, ok, error}]); the caller stores them so uninstall removes exactly these.
+        Creates the shortcut on every user's Desktop; one that is there and right is left alone (kept). Returns records for
+        state.json ([{userSid, user, path, ok, kept, error}]); the caller stores them so uninstall removes exactly these.
     #>
     param([Parameter(Mandatory)][string]$Name, [object[]]$Targets)      # $Targets: tests only (default: every user profile)
     if (-not (Test-STShortcutName $Name)) { throw "invalid shortcut name: $Name" }
@@ -170,8 +190,9 @@ function Install-STRestoreShortcuts {
         if ([IO.File]::Exists($t.path) -and -not (Test-STOurShortcut $t.path)) {
             $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $null; ok = $false; error = "a different file named $(Split-Path -Leaf $t.path) is already there" }; continue
         }
-        $err = Write-STShortcutFile -Path $t.path -Bytes $bytes
-        $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $t.path; ok = (-not $err); error = $err }
+        $kept = [IO.File]::Exists($t.path) -and (Test-STSameLink -Path $t.path -Bytes $bytes)
+        $err = if (-not $kept) { Write-STShortcutFile -Path $t.path -Bytes $bytes }
+        $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $t.path; ok = (-not $err); kept = $kept; error = $err }
     }
     return $out
 }
@@ -248,22 +269,25 @@ function Test-STOurReportsShortcut {
 function Install-STReportShortcuts {
     <#
         Install: creates every user's report folder (Initialize-STUserReportDir) and a "SpyCut reports"
-        shortcut to it on that user's Desktop. A different file of that name is never replaced.
-        Returns records for state.json ([{userSid, user, path, ok, error}]).
+        shortcut to it on that user's Desktop. One that is there and right is left alone (kept); a different file of that
+        name is never replaced. Returns records for state.json ([{userSid, user, path, ok, kept, error}]).
     #>
     param([object[]]$Targets)      # tests only (default: every user profile)
     $name = $script:ReportsShortcutName
     if (-not $PSBoundParameters.ContainsKey('Targets')) { $Targets = @(Get-STShortcutTargets -Name $name) }
     $out = @()
     foreach ($t in $Targets) {
-        $err = $null
+        $err = $null; $kept = $false
         if (-not $t.path) { $err = $t.skip }
         elseif ([IO.File]::Exists($t.path) -and -not (Test-STOurReportsShortcut $t.path)) { $err = "a different file named $(Split-Path -Leaf $t.path) is already there" }
         else {
-            try { $dir = Initialize-STUserReportDir -Sid $t.userSid; $err = Write-STShortcutFile -Path $t.path -Bytes (New-STFolderLinkBytes -Folder $dir) }
-            catch { $err = $_.Exception.Message }
+            try {
+                $bytes = New-STFolderLinkBytes -Folder (Initialize-STUserReportDir -Sid $t.userSid)
+                $kept = [IO.File]::Exists($t.path) -and (Test-STSameLink -Path $t.path -Bytes $bytes)
+                if (-not $kept) { $err = Write-STShortcutFile -Path $t.path -Bytes $bytes }
+            } catch { $err = $_.Exception.Message }
         }
-        $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $(if ($err) { $null } else { $t.path }); ok = (-not $err); error = $err }
+        $out += [pscustomobject]@{ userSid = $t.userSid; user = $t.user; path = $(if ($err) { $null } else { $t.path }); ok = (-not $err); kept = $kept; error = $err }
     }
     return $out
 }
@@ -859,7 +883,7 @@ function Add-STFalsePositiveWhitelist {
 }
 
 Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Set-STLinkRunAsFlag,
-    Test-STLinkRunAsFlag, Get-STDefaultShortcutName, New-STRestoreLinkBytes,
+    Test-STLinkRunAsFlag, Test-STSameLink, Get-STDefaultShortcutName, New-STRestoreLinkBytes,
     Get-STReportsShortcutName, New-STFolderLinkBytes, Test-STOurReportsShortcut, Install-STReportShortcuts, Sync-STReportShortcutsForSessions, Remove-STReportShortcuts, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
     Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
     New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Test-STSameWhitelistIdentity, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,

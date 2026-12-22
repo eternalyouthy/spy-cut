@@ -529,6 +529,9 @@ of install, and changed with `install.ps1 -NewRestoreShortcut`.
   file. The logon task (SYSTEM) re-adds a missing shortcut for logged-on users, writing as
   that user (same impersonated write as the Desktop reports). It never writes as SYSTEM
   into a user folder.
+* An update leaves a shortcut alone that is there and right (this one and `SpyCut reports`), so its icon stays where the
+  user put it. It is written only if it is missing, or if what it starts, its icon or its run-as-administrator flag
+  differ from what this version would write.
 * Uninstall removes the recorded links and any `<name>.lnk` on a user Desktop, but only if
   the link really starts SpyCut's `Restore.ps1`.
 

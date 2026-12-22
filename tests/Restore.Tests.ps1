@@ -79,7 +79,23 @@ Describe 'Shortcut install never replaces a file of the user''s own' {
         $r = @(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg)
         $r[0].ok | Should Be $true
         Test-STOurShortcut $mine | Should Be $true
-        (@(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg))[0].ok | Should Be $true    # its own link is replaced
+    }
+    It 'an update leaves a shortcut that is right alone, and repairs one that is not' {
+        $old = [datetime]'2020-01-02T03:04:05Z'
+        [IO.File]::SetLastWriteTimeUtc($mine, $old)
+        $r = @(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg)
+        $r[0].ok | Should Be $true; $r[0].kept | Should Be $true; $r[0].path | Should Be $mine      # still recorded, so uninstall finds it
+        [IO.File]::GetLastWriteTimeUtc($mine) | Should Be $old.ToUniversalTime()
+        # no longer asks for administrator rights
+        $b = [IO.File]::ReadAllBytes($mine); $b[0x15] = $b[0x15] -band 0xDF; [IO.File]::WriteAllBytes($mine, $b)
+        $r = @(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg)
+        $r[0].ok | Should Be $true; $r[0].kept | Should Be $false
+        Test-STLinkRunAsFlag ([IO.File]::ReadAllBytes($mine)) | Should Be $true
+        # starts something else first
+        $sh = New-Object -ComObject WScript.Shell; $l = $sh.CreateShortcut($mine); $good = $l.TargetPath; $l.TargetPath = "$env:SystemRoot\notepad.exe"; $l.Save()
+        (@(Install-STRestoreShortcuts -Name 'SpyCut' -Targets $tg))[0].kept | Should Be $false
+        $sh.CreateShortcut($mine).TargetPath | Should Be $good
+        @(Get-ChildItem (Join-Path $TestDrive 'pd\SpyCut\data') -Filter '*.lnk').Count | Should Be 0
     }
     It 'creates the report folder and a "SpyCut reports" shortcut to it, and removes only its own' {
         $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
@@ -94,6 +110,9 @@ Describe 'Shortcut install never replaces a file of the user''s own' {
         Test-STOurShortcut $lnk | Should Be $false                                              # not mistaken for the Restore shortcut
         $sh = New-Object -ComObject WScript.Shell
         $sh.CreateShortcut($lnk).TargetPath | Should Be $dir
+        $r[0].kept | Should Be $false
+        Test-STSameLink -Path $lnk -Bytes (New-STFolderLinkBytes -Folder $dir) | Should Be $true       # an update leaves it alone
+        Test-STSameLink -Path $lnk -Bytes (New-STFolderLinkBytes -Folder $desk) | Should Be $false
         # a different file of that name stays
         $other = Join-Path $desk 'x\SpyCut reports.lnk'; New-Item -ItemType Directory -Force (Split-Path $other) | Out-Null
         $l = $sh.CreateShortcut($other); $l.TargetPath = "$env:SystemRoot\notepad.exe"; $l.Save()

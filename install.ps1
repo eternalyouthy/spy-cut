@@ -351,7 +351,7 @@ $shortcuts = @()
 try {
     $shortcuts = @(Install-STRestoreShortcuts -Name $newName)
     foreach ($s in $shortcuts) {
-        if ($s.ok) { Write-Host "  $($s.user): created" } else { Write-Warn "$($s.user): no shortcut ($($s.error))" }
+        if ($s.ok) { Write-Host "  $($s.user): $(if ($s.kept) { 'already there' } else { 'created' })" } else { Write-Warn "$($s.user): no shortcut ($($s.error))" }
     }
 } catch {
     Write-Warn "could not create the Restore shortcut ($($_.Exception.Message)). Use emergency-restore.cmd after a lockdown."
@@ -363,7 +363,7 @@ $reportLinks = @()
 try {
     $reportLinks = @(Install-STReportShortcuts)
     foreach ($s in $reportLinks) {
-        if ($s.ok) { Write-Host "  $($s.user): created" } else { Write-Warn "$($s.user): no reports shortcut ($($s.error))" }
+        if ($s.ok) { Write-Host "  $($s.user): $(if ($s.kept) { 'already there' } else { 'created' })" } else { Write-Warn "$($s.user): no reports shortcut ($($s.error))" }
     }
 } catch {
     Write-Warn "could not create the report folders ($($_.Exception.Message)). Reports stay in $($paths.Reports) (administrators only)."
