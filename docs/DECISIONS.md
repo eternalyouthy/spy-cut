@@ -83,6 +83,7 @@ D49 (when one app may read another app's data).
 **Keeping the tool itself safe**
 
 * [D62](#d62-being-stopped-or-blinded-is-an-alert) Being stopped or blinded is an alert
+* [D63](#d63-tampering-with-the-auditing-is-undone-when-it-happens) Tampering with the auditing is undone when it happens
 * [D4](#d4--install-folder-layout-and-acl) Install folder layout and ACL
 * [D42](#d42--users-may-read-the-install-folder-nobody-else-may-change-it) Users may read the install folder; nobody else may change it
 * [D5](#d5--runtime-data-can-never-be-written-into-the-repository) Runtime data can never be written into the repository
@@ -1086,9 +1087,30 @@ Until then an entry may read every protected app, and the Restore window says so
 
 ## D50 — Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
 
-*Status: planned, not implemented yet.*
+*Implemented in 0.11.0* (`src/Core/Starvation.cs`, `src/Core/Siblings.cs`). As built, where it differs from the plan or adds to it:
 
-An attacker can try to widen the window between a credential read and the lockdown without touching
+* **Order.** The offender's tree is frozen first, then the siblings are looked for and frozen, then the kill and the lockdown.
+  Signatures, hashes and traffic of the siblings are judged only after the network is cut: until then they are merely held.
+* **Siblings of a thief that has already gone** are found, too, through the process map. Reading and exiting at once while another
+  program sends is the obvious way to be fast.
+* **The same folder is no link if it is a shared one** (Downloads, Desktop, Documents, Temp, the roots of the profile and of
+  a drive). Two unrelated programs often lie there side by side. The placeholder address `about:internet`, which private
+  browser windows write for every download, is no link either.
+* **Every program of Windows counts as a barrier here, script hosts and shells included.** What a developer starts from one PowerShell
+  window has nothing else in common. A script that starts two helpers from different folders is therefore not caught this way.
+* **Processor time** counts from half a second on, and only above 50 % of one core since the start: every program is busy while it starts.
+* Only the sibling itself is killed, not what it has started; by then the network is off. Siblings are not looked for after a
+  relaunch or for a program started on a copied session.
+* **Late events.** Three in a row over at least half a second, each later than 500 ms, or one later than 2 s, on top of what is normal on this PC
+  (100 ms with the flush of the Security log, 1 s without). Not counted: the first minute, the first three minutes after boot, sleep and
+  changes of the clock. Late events alone never cut the network, however often they come, because a big update or a game can cause them. They
+  do so in Armed mode together with another sign of tampering within 30 minutes, or if a read was just being answered and the
+  network is still open. The first report comes without a message box.
+* **The outliers of read → block.** One of ten trials once took 523 ms. The time was spent switching the firewall rules on, the second
+  layer, while the WFP filters of the first were already in place. Reports now hold both times (`eventToBlockMs`,
+  `eventToLockdownMs`). The methods of the response are compiled when the watcher starts, not during the first response.
+
+**The plan.** An attacker can try to widen the window between a credential read and the lockdown without touching
 SpyCut directly: saturate the CPU with normal-priority threads, push the watcher out of RAM, or flood
 the Security log so the real 4663 waits in a backlog. Meanwhile a sibling process started by the same
 loader uploads what was read. Once our WFP filters are in place the kernel enforces them regardless of
@@ -1531,9 +1553,36 @@ than the watchdog); recognising the test process by its name or path (both can b
 
 Known gaps: an administrator who studies SpyCut can fake a heartbeat or an announced change. The signature cache and
 `targets.json` are guarded only by the permissions of their folder. After a stop it can take up to 5 minutes until the watchdog
-notices. The watchdog repairs a changed audit policy or a removed audit entry within 5 minutes, the self-test within 20;
-reacting to the events of Windows about these changes at once is not built yet. An `emergency-restore.ps1` from before 0.10.0 does not
+notices. A changed audit policy or a removed audit entry is undone at once since 0.11.0 (D63). An `emergency-restore.ps1` from before 0.10.0 does not
 announce its change of the mode, so the watcher undoes it: use the copy in `%ProgramData%\SpyCut\app`.
+
+## D63: Tampering with the auditing is undone when it happens
+
+Until 0.10.0 only the watchdog repaired a changed audit policy or a removed audit entry, so SpyCut could be blind for up to 5 minutes. The
+watcher now also subscribes to the events Windows writes about such changes. Fields and behaviour were checked on build 26100:
+
+| Event | Written when | What SpyCut does |
+|---|---|---|
+| 4719 | a subcategory of the audit policy changes, on or off | turns *File System* / *Process Creation* success auditing on again if it is off, in the event callback itself; alert |
+| 4907 | the audit entries of an object change | puts our entry back if it is gone from a watched file or folder; one alert for all of them after 2 s |
+| 1102 | the Security log is cleared | alert; the subscription goes on delivering |
+
+* **The result counts, not who did it.** The plan was to ignore changes by our own processes, recognised by process ID and start time. That
+  is not needed: a change that leaves the auditing on raises nothing, whoever made it. So nobody has to be trusted, and install, rediscovery
+  and the watchdog raise no alert.
+* **A removed audit entry is no sign of an attack by itself.** Installers and repair tools can do it. It is repaired and reported, but it
+  kills nothing and does not count for the preventive lockdown. `icacls /reset` and a file being replaced write no 4907. The settings are
+  read from the disk before the repair, because a rediscovery may just have given up that file.
+* **The record numbers go on after a clear** (build 26100), so the old check "the newest number is smaller than the last one seen" does not
+  notice it there. It stays as a fallback for other builds; the two do not report the same clear twice.
+* **A loop does not fill the Desktop.** Every change is undone and logged, but reported at once only the first time, then at most every 10
+  minutes with the count.
+* These events are taken from the live subscription only, not from the replay after a restart: the watchdog and the start of the
+  watcher look at the state itself.
+
+Known gap: 4719 and 4907 come from *Audit Policy Change* auditing, which Windows has on by default. SpyCut does not turn that one
+on: it is a setting of the PC that the detection does not need. If it is off, also after `auditpol /clear` (which raises the alert about the audit
+policy), a removed audit entry is found by the watchdog (5 minutes) or the self-test (20 minutes). 4719 itself came in every test.
 
 ## Open items
 

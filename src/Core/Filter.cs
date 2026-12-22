@@ -347,6 +347,12 @@ namespace SpyCut.Core
             return false;
         }
 
+        /// <summary>Does this very file or folder carry an audit entry of ours (not: does it lie inside an armed folder)?</summary>
+        public bool IsArmedObject(string path)
+        {
+            return !string.IsNullOrEmpty(path) && (_files.ContainsKey(path) || _filesDirs.ContainsKey(path) || _allDirs.ContainsKey(path));
+        }
+
         /// <summary>Finds the target an object belongs to. filteredOut = inside an armed folder but not a sensitive name.</summary>
         public TargetHit MatchObject(string obj, out bool filteredOut)
         {

@@ -182,6 +182,11 @@ What the automatic run cannot show. Do it on a real PC or a VM that can sleep, i
    last sign of life, and a new watcher.
 4. Turn the power off without shutting down (VM: "power off"). No alert after the start.
 5. Reinstall over a running SpyCut. No alert.
+6. In an elevated prompt: `auditpol /set /subcategory:"{0CCE921D-69AE-11D9-BED3-505054503030}" /success:disable`. Within seconds a message box and
+   a report; `auditpol /get /subcategory:"{0CCE921D-69AE-11D9-BED3-505054503030}"` shows *Success* again. CI does the same.
+7. Work normally with something heavy (a game, a big update, a compiler) for an hour. A report "SpyCut sees events late" is allowed,
+   but should be rare; note it if it comes. The network must stay on. `lagP95Ms` and `lagMaxMs` in
+   `%ProgramData%\SpyCut\data\heartbeat.json` show the delay of the events.
 
 ## 3c. Telegram started on a copy of the session (manual, Test mode)
 

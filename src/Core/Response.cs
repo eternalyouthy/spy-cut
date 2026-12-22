@@ -166,13 +166,14 @@ namespace SpyCut.Core
         public string CommandLine;
         public DateTime? CreatedUtc;
         public int ParentPid;
-        public string Role;               // offender | descendant | ancestor | creator
+        public string Role;               // offender | descendant | ancestor | creator | sibling
         public int Depth;
         public bool Frozen;
         public bool Killed;
         public string SigStatus;
         public string Signer;
         public string Note;
+        public bool Belongs;              // sibling: judged to belong to the thief (killed, or would be)
     }
 
     public sealed class ResponseResult
@@ -189,6 +190,7 @@ namespace SpyCut.Core
         public List<ActionRecord> Actions = new List<ActionRecord>();
         public double EventToFreezeMs = -1, EventToKillMs = -1, EventToLockdownMs = -1, FreezeToKillMs = -1;
         public double EventToReceiveMs = -1, ReceiveToStartMs = -1;   // event log delivery; queue wait before the responder started
+        public double EventToBlockMs = -1;   // the first layer that holds (WFP); EventToLockdownMs = all layers done
         public bool OffenderGone;
         public bool OffenderProtected;
         public bool Killed;
@@ -207,7 +209,7 @@ namespace SpyCut.Core
         }
     }
 
-    public sealed class Responder
+    public sealed partial class Responder
     {
         public bool Armed;
         public bool KillAncestors = true;
@@ -326,8 +328,15 @@ namespace SpyCut.Core
                 if (known != null && SameImage(known.Image, expectedImage)) { r.Offender.CommandLine = known.CommandLine; r.Offender.ParentPid = known.ParentPid; r.Offender.ParentImage = known.ParentImage; }
                 r.Key = KeyOf(pid, null, expectedImage);
                 r.Act(Armed ? "kill" : "would kill", pid + " " + expectedImage, false, "process already gone");
-                LockdownStep(r);
-                if (Armed && !string.IsNullOrEmpty(expectedImage)) HotlistGone(r, expectedImage, known);
+                // Reading and leaving at once while another program of the same loader sends is the obvious way to be fast.
+                var others = known != null && SameImage(known.Image, expectedImage) ? HoldSiblings(r.Trigger, pid, known.Image, known.CreatedUtc, known.ParentPid, held) : null;
+                try
+                {
+                    LockdownStep(r);
+                    if (Armed && !string.IsNullOrEmpty(expectedImage)) HotlistGone(r, expectedImage, known);
+                    if (others != null) JudgeSiblings(r, others);
+                }
+                finally { if (others != null) Release(r, others); }
                 return;
             }
             held.Add(off);
@@ -355,6 +364,9 @@ namespace SpyCut.Core
                 foreach (var a in anc) Proc.Freeze(a);
             }
             DateTime frozenAt = DateTime.UtcNow;
+            SiblingSet sib = null;
+            try { if (!r.OffenderProtected) sib = HoldSiblings(r.Trigger, pid, off.Image, off.CreatedUtc, off.ParentPid, held); }
+            catch (Exception ex) { r.Act("siblings", null, false, ex.Message); }
 
             // ---- 2. snapshot while frozen
             r.Offender = Proc.SnapshotHeld(off);
@@ -388,10 +400,19 @@ namespace SpyCut.Core
             }
             LockdownStep(r);
 
+            // ---- 3b. other programs of the same loader: killed with a reason, otherwise let go when all is done (D50)
             // ---- 4. parent candidates: verify, then kill or resume (one level at a time). A parent candidate that
             //         was frozen with the tree must never stay frozen: whatever happens below, it is thawed unless killed.
-            try { RunAncestors(r, off, anc, held); }
-            finally { foreach (var a in anc) if (a.Frozen && !a.Killed && !Proc.HasExited(a)) Proc.Thaw(a); }
+            try
+            {
+                if (sib != null) { try { JudgeSiblings(r, sib); } catch (Exception ex) { r.Act("siblings", null, false, ex.Message); } }
+                RunAncestors(r, off, anc, held);
+            }
+            finally
+            {
+                foreach (var a in anc) if (a.Frozen && !a.Killed && !Proc.HasExited(a)) Proc.Thaw(a);
+                if (sib != null) Release(r, sib);
+            }
         }
 
         void RunAncestors(ResponseResult r, Held off, List<Held> anc, List<Held> held)
@@ -462,10 +483,12 @@ namespace SpyCut.Core
             if (!LockdownEnabled || Lockdown == null) { r.Act("lock down network", null, false, "lockdown disabled in this run"); return; }
             r.LockdownAttempted = true;
             r.LockdownAlreadyActive = LockdownActive;
+            double before = (DateTime.UtcNow - r.EventUtc).TotalMilliseconds;
             var lr = Lockdown.Apply();
             r.Lockdown = lr;
             r.LockdownOk = lr.Ok;
             r.EventToLockdownMs = (DateTime.UtcNow - r.EventUtc).TotalMilliseconds;
+            if (lr.Ok) r.EventToBlockMs = lr.BlockMs >= 0 ? before + lr.BlockMs : r.EventToLockdownMs;
             // Guard first, flag second: the watcher's periodic state check must never see the flag of a lockdown
             // whose guard is not armed yet. A partial result (one rule on, the rest failed) is guarded too.
             if (Guard != null) { try { Guard.ArmFrom(lr); } catch { } }

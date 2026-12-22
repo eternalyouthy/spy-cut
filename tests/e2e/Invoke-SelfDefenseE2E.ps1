@@ -4,10 +4,11 @@
     covers only TEST-NET addresses.
 
     No alert:  a planned restart, a crash of the watcher itself, an uninstall.
-    Alert:     the watcher killed; frozen; its trace session stopped; config.json edited by hand; the watchdog turned off.
+    Alert:     the watcher killed; frozen; its trace session stopped; config.json edited by hand; the watchdog turned off;
+               auditing turned off, an auditing entry removed, the Security log cleared (D63); events that arrive late (D50).
     Network:   not cut for the first stop, cut when a second sign follows within 30 minutes.
 
-    Needs elevation and SPYCUT_E2E=1. Refuses to run where SpyCut is installed. Takes about 10 minutes.
+    Needs elevation and SPYCUT_E2E=1. Refuses to run where SpyCut is installed. Takes about 12 minutes.
 #>
 [CmdletBinding()]
 param()
@@ -19,7 +20,7 @@ if (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('CommonAppli
 foreach ($m in 'Common', 'Engine', 'Arming', 'Lockdown', 'Response', 'Restore', 'SelfDefense') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'needs elevation' }
 Import-STCore
-Add-Type -Namespace SpyCutE2E -Name Nt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h);'
+Add-Type -Namespace SpyCutE2E -Name Nt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h); [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr h);'
 $ps = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
 $ci = $env:GITHUB_ACTIONS -eq 'true'
 $failures = New-Object Collections.Generic.List[string]
@@ -44,6 +45,10 @@ function Restore-Net {
 }
 
 $paths = $null; $seen = @()
+# Something to watch: a dummy Chrome profile, created only where none exists and deleted at the end.
+$chrome = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'; $loginData = Join-Path $chrome 'Default\Login Data'; $madeDirs = @(); $madeFiles = @()
+$d = $env:LOCALAPPDATA; foreach ($part in 'Google', 'Chrome', 'User Data', 'Default') { $d = Join-Path $d $part; if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d); $madeDirs += $d } }
+foreach ($f in (Join-Path $chrome 'Local State'), (Join-Path $chrome 'Default\Preferences'), $loginData) { if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText($f, '{}'); $madeFiles += $f } }
 try {
     Step 'Installing (Armed), lockdown scoped to TEST-NET'
     $ErrorActionPreference = 'Continue'
@@ -126,6 +131,55 @@ try {
     Check (Wait-For { Test-Locked } 10) 'together they cut the network'
     Restore-Net; Clear-Signals
 
+    Step 'Auditing turned off: on again within seconds, not at the next watchdog run'
+    Reset-Round
+    function Measure-Back([scriptblock]$Undo, [scriptblock]$IsBack) { & $Undo; $sw = [Diagnostics.Stopwatch]::StartNew(); while (-not (& $IsBack) -and $sw.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 10 }; return $(if (& $IsBack) { [int]$sw.ElapsedMilliseconds } else { -1 }) }
+    $times = [ordered]@{}
+    foreach ($n in 'FileSystem', 'ProcessCreation') {
+        $g = [string](Get-STAuditGuid $n)
+        $times[$n] = Measure-Back { & auditpol.exe /set "/subcategory:$g" /success:disable | Out-Null } { [int](Get-STAuditSetting $g) -band 1 }
+        Check ($times[$n] -ge 0 -and $times[$n] -lt 5000) "$n auditing is on again ($($times[$n]) ms)"
+    }
+    Check (Wait-For { @(Get-NewAlerts 'tamper-audit').Count } 20) 'alert: the auditing was turned off'
+    $a = @(Get-NewAlerts 'tamper-audit'); if ($a.Count) { Check ($a[0].Text -match 'Changed by: ') 'the report says who, as far as Windows tells' }
+
+    Step 'Auditing entry of a watched file removed: set again within seconds, alert, no sign of an attack by itself'
+    $files = @(Get-STDesiredTargets (Read-STJson $paths.Config)); $files = @($files | ForEach-Object { $_ } | Where-Object { $_.path -eq $loginData })
+    Check ($files.Count -ge 1) 'the dummy Login Data is watched'
+    if ($files.Count) {
+        Enable-STSecurityPrivilege
+        # Windows reports this only with "Audit Policy Change" auditing, which is on by default.
+        $apc = '{0CCE922F-69AE-11D9-BED3-505054503030}'; $apcOld = [int](Get-STAuditSetting $apc)
+        if (-not ($apcOld -band 1)) { Write-Host '       "Audit Policy Change" auditing was off on this PC; on for this step'; Set-STAuditSetting $apc ($apcOld -bor 1) }
+        $times['sacl'] = Measure-Back { $sec = [IO.File]::GetAccessControl($loginData, 'Audit'); foreach ($r in @($sec.GetAuditRules($true, $false, [Security.Principal.SecurityIdentifier]))) { [void]$sec.RemoveAuditRule($r) }; [IO.File]::SetAccessControl($loginData, $sec) } { (Test-STTargetSacl $files[0]) -eq $true }
+        Check ($times['sacl'] -ge 0 -and $times['sacl'] -lt 5000) "the entry is back ($($times['sacl']) ms)"
+        Check (Wait-For { @(Get-NewAlerts 'tamper-sacl').Count } 20) 'alert: the watch on a file was removed'
+        if (-not ($apcOld -band 1)) { Set-STAuditSetting $apc $apcOld }
+    }
+
+    Step 'Security log cleared: alert within seconds, SpyCut goes on seeing'
+    & wevtutil.exe cl Security
+    Check (Wait-For { @(Get-NewAlerts 'tamper-log').Count } 9) 'alert: the Security log was cleared'
+    $n0 = [long](Read-Beat).received4688; 1..5 | ForEach-Object { & cmd.exe /c exit }
+    Check (Wait-For { [long](Read-Beat).received4688 -gt $n0 } 70) 'process starts are still seen after the log was cleared'
+    Check (@(Get-NewAlerts 'tamper-log').Count -eq 1 -and @(Get-NewAlerts 'tamper-audit').Count -eq 1) 'one report each'
+    Check (-not (Test-Locked)) 'none of this alone cuts the network'
+    Clear-Signals
+
+    Step 'SpyCut held up for three seconds: reported; with another sign the network is cut'
+    function Invoke-HoldUp { $q = [Diagnostics.Process]::GetProcessById([int](Read-Beat).pid); [void][SpyCutE2E.Nt]::NtSuspendProcess($q.Handle); try { 1..5 | ForEach-Object { & cmd.exe /c exit }; Start-Sleep -Seconds 3 } finally { [void][SpyCutE2E.Nt]::NtResumeProcess($q.Handle) } }
+    $h = Read-Beat; Check ([bool]$h.highPriority -and [bool]$h.responderPriority -and [int]$h.keptMB -gt 0) "the watcher runs with high priority and keeps $($h.keptMB) MB of memory"
+    Write-Host "       delay of events: median $($h.lagP50Ms) ms, p95 $($h.lagP95Ms) ms, max $($h.lagMaxMs) ms"
+    Reset-Round; Invoke-HoldUp
+    Check (Wait-For { @(Get-NewAlerts 'tamper-starved').Count } 20) 'report: events arrive late'
+    Check (-not (Test-Locked)) 'a busy PC alone does not cut the network'
+    Start-Sleep -Seconds 62                 # counted once a minute
+    & wevtutil.exe cl Security; Start-Sleep -Seconds 3
+    Invoke-HoldUp
+    Check (Wait-For { Test-Locked } 20) 'late events and a cleared log together cut the network'
+    Restore-Net; Clear-Signals
+    if ($ci) { Write-Host ('::notice::Self-defence E2E, back after (ms): ' + (($times.Keys | ForEach-Object { "$_ $($times[$_])" }) -join '; ') + "; delay of events median $($h.lagP50Ms), p95 $($h.lagP95Ms), max $($h.lagMaxMs)") }
+
 } catch { Check $false "stopped: $_ $($_.ScriptStackTrace)" }
 finally {
     if ($paths) {
@@ -139,6 +193,8 @@ finally {
         Remove-Item -LiteralPath $paths.Root -Recurse -Force -ErrorAction SilentlyContinue          # only the kept reports of this run
         if ($code -ne 0) { $out | Select-Object -Last 15 | ForEach-Object { Write-Host "  | $_" } }
     }
+    foreach ($f in $madeFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    for ($i = $madeDirs.Count - 1; $i -ge 0; $i--) { Remove-Item -LiteralPath $madeDirs[$i] -Recurse -Force -ErrorAction SilentlyContinue }
 }
 Write-Host ('finished after {0:mm\:ss}' -f $clock.Elapsed)
 if ($failures.Count) { Write-Host "FAILED ($($failures.Count)):" -ForegroundColor Red; foreach ($f in $failures) { Write-Host "  - $f" -ForegroundColor Red; if ($ci) { Write-Host "::error::self-defence E2E: $f" } }; exit 1 }

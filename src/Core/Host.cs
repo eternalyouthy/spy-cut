@@ -553,6 +553,7 @@ namespace SpyCut.Core
         public bool WfpAttempted, WfpOk, FirewallOk;
         public int WfpFilters;
         public double WfpMs;
+        public double BlockMs = -1;        // until the first layer that holds was in place
         public string WfpError, FirewallError;
     }
 

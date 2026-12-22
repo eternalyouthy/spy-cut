@@ -23,7 +23,7 @@ namespace SpyCut.Core
 {
     public sealed class PumpItem
     {
-        public string Type;            // alert | crossapp | candidate | verified | verify-failed | relaunch | error
+        public string Type;            // alert | crossapp | candidate | verified | verify-failed | relaunch | error | audit-off | sacl | log-cleared | starved
         public RawEvent Event;
         public Decision Decision;
         public ProcSnapshot Snapshot;
@@ -34,6 +34,7 @@ namespace SpyCut.Core
         public HotEntry Hot;              // relaunch: the hotlist entry that matched
         public int Count = 1;             // candidate: reads this item stands for (repeats are grouped)
         public SigInfo Signature;         // candidate: signer and folder, as checked
+        public LagReport Lag;             // starved: how late the events were
         public GuardAttempt Guard;        // lockdown-undo / lockdown-ended: what the lockdown guard saw and did
         public DateTime QueuedUtc = DateTime.UtcNow;
     }
@@ -42,7 +43,7 @@ namespace SpyCut.Core
     {
         sealed class VerifyJob { public RawEvent Event; public Decision Decision; public bool Suspended; public DateTime? Created; public ProcSnapshot Snapshot;
                                  public readonly ConcurrentQueue<RawEvent> More = new ConcurrentQueue<RawEvent>(); }     // learning: reads that arrived meanwhile
-        sealed class RespondJob { public string Type; public RawEvent Event; public Decision Decision; public bool Suspended; public HotEntry Hot; public string Message; public bool HashCheck; public KeyClaim Claim; }
+        sealed class RespondJob { public string Type; public RawEvent Event; public Decision Decision; public bool Suspended; public HotEntry Hot; public string Message; public bool HashCheck; public KeyClaim Claim; public DateTime IdleSinceUtc; }
 
         static readonly EventLogPropertySelector Selector = new EventLogPropertySelector(new[] {
             "Event/EventData/Data[@Name='SubjectUserSid']",
@@ -56,7 +57,8 @@ namespace SpyCut.Core
             "Event/EventData/Data[@Name='NewProcessId']",
             "Event/EventData/Data[@Name='NewProcessName']",
             "Event/EventData/Data[@Name='CommandLine']",
-            "Event/EventData/Data[@Name='ParentProcessName']" });
+            "Event/EventData/Data[@Name='ParentProcessName']",
+            "Event/EventData/Data[@Name='ClientProcessId']" });          // 4719, newer Windows only
 
         public readonly BlockingCollection<PumpItem> Queue = new BlockingCollection<PumpItem>(new ConcurrentQueue<PumpItem>(), 20000);
         readonly BlockingCollection<VerifyJob> _verify = new BlockingCollection<VerifyJob>(2000);
@@ -160,6 +162,9 @@ namespace SpyCut.Core
         public bool RespondEnabled = true;           // live alerts go through the responder (freeze/kill in Armed, analysis in Test)
         public int VerifyTimeoutMs = 10000;
         public string LastError;
+        /// <summary>How late events arrive (D50).</summary>
+        public readonly LagMeter Lag = new LagMeter();
+        volatile bool _responding, _answering;       // anything; the read of protected data
         public readonly ProcMap Map = new ProcMap();
         public readonly Hotlist Hot = new Hotlist();
         public readonly Responder Responder;
@@ -305,7 +310,17 @@ namespace SpyCut.Core
             try { e = Parse(rec); e.ReceivedUtc = got; }
             catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = ex.Message; return; }
             finally { rec.Dispose(); }
+            var late = Lag.NoteDelivery(e.TimeUtc, got);
             Process(e);
+            if (late != null) Starved(late, false);
+        }
+
+        static bool IsRead(RespondJob job) { return job.Type == "alert" || job.Type == "verify-failed"; }
+
+        void Starved(LagReport late, bool reading)
+        {
+            late.ReadPending = reading || _answering;
+            TryEnqueue(new PumpItem { Type = "starved", Lag = late });
         }
 
         static string Str(object o) { return o == null ? null : o.ToString(); }
@@ -332,13 +347,81 @@ namespace SpyCut.Core
                 RecordId = rec.RecordId ?? 0,
                 TimeUtc = (rec.TimeCreated ?? DateTime.Now).ToUniversalTime()
             };
+            if (rec.Id == LogCleared) { ReadLogCleared(rec.ToXml(), e); return e; }
             IList<object> v = rec.GetPropertyValues(Selector);
             e.SubjectSid = Str(v[0]); e.SubjectUser = Str(v[1]); e.SubjectDomain = Str(v[2]);
             e.LogonId = v[3] is ulong ? "0x" + ((ulong)v[3]).ToString("X") : Str(v[3]);
             e.ObjectName = Str(v[4]); e.AccessMask = ToLong(v[5]); e.ProcessId = (int)ToLong(v[6]); e.ProcessName = Str(v[7]);
             e.NewProcessId = (int)ToLong(v[8]); e.NewProcessName = Str(v[9]); e.CommandLine = Str(v[10]); e.ParentProcessName = Str(v[11]);
+            if (rec.Id == AuditPolicyChanged) e.ProcessId = (int)ToLong(v[12]);
             return e;
         }
+
+        // ---------------------------------------------------------------- somebody works on what SpyCut needs to see (D63)
+        public const int AuditPolicyChanged = 4719, AuditEntryChanged = 4907, LogCleared = 1102;
+        /// <summary>Only the watcher repairs and reports these; tests and tools that change the settings themselves do not.</summary>
+        public bool WatchTampering;
+        /// <summary>The watcher's response thread runs before all normal programs.</summary>
+        public bool RaisePriority;
+        public long TamperEvents, AuditRepairs;
+        public static readonly Guid FileSystemAudit = new Guid("0CCE921D-69AE-11D9-BED3-505054503030");
+        public static readonly Guid ProcessCreationAudit = new Guid("0CCE922B-69AE-11D9-BED3-505054503030");
+        public Func<Guid, int> QueryAudit = AuditPolicy.Query;                   // replaceable for tests
+        public Func<Guid, int, int> SetAudit = AuditPolicy.Set;
+        readonly HashSet<string> _saclPending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>1102 keeps its fields in UserData, where the selector does not reach.</summary>
+        public static void ReadLogCleared(string xml, RawEvent e)
+        {
+            Func<string, string> get = n => { var m = System.Text.RegularExpressions.Regex.Match(xml ?? "", "<" + n + ">([^<]*)</" + n + ">"); return m.Success ? System.Net.WebUtility.HtmlDecode(m.Groups[1].Value) : null; };
+            e.SubjectSid = get("SubjectUserSid"); e.SubjectUser = get("SubjectUserName"); e.SubjectDomain = get("SubjectDomainName"); e.LogonId = get("SubjectLogonId");
+            e.ProcessId = (int)ToLong(get("ClientProcessId"));
+        }
+
+        /// <summary>The auditing SpyCut depends on is off: on again. Returns what was off; an entry ending in "!" could not be repaired.</summary>
+        string[] RepairAudit()
+        {
+            var l = new List<string>();
+            foreach (var kv in new[] { new KeyValuePair<string, Guid>("FileSystem", FileSystemAudit), new KeyValuePair<string, Guid>("ProcessCreation", ProcessCreationAudit) })
+            {
+                int v = QueryAudit(kv.Value);
+                if (v < 0 || (v & 1) != 0) continue;
+                l.Add(kv.Key + (SetAudit(kv.Value, v | 1) == 0 ? "" : "!"));
+            }
+            return l.ToArray();
+        }
+
+        /// <summary>
+        /// What counts is the result, not who did it: a change that leaves the auditing on (install, watchdog, our own
+        /// repair) raises nothing, so no process has to be trusted. The audit policy is repaired right here; a lost audit
+        /// entry of a file by the main loop, which knows the settings.
+        /// </summary>
+        void Tampering(RawEvent e)
+        {
+            if (!WatchTampering || e.Replayed) return;
+            Interlocked.Increment(ref TamperEvents);
+            if (e.ProcessId > 4 && string.IsNullOrEmpty(e.ProcessName)) { var p = Map.Get(e.ProcessId); if (p != null) e.ProcessName = p.Image; }
+            if (e.EventId == LogCleared) { TryEnqueue(new PumpItem { Type = "log-cleared", Event = e }); return; }
+            if (e.EventId == AuditPolicyChanged)
+            {
+                string[] off;
+                try { off = RepairAudit(); }
+                catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = "audit policy: " + ex.Message; return; }
+                if (off.Length == 0) return;
+                Interlocked.Increment(ref AuditRepairs);
+                TryEnqueue(new PumpItem { Type = "audit-off", Event = e, Message = string.Join(",", off) });
+                return;
+            }
+            if (e.ProcessId == SelfPid || string.IsNullOrEmpty(e.ObjectName)) return;
+            string o = PathNorm.Normalize(e.ObjectName);
+            if (!_filter.IsArmedObject(o)) return;                  // files inside a watched folder inherit from it: the folder's own event counts
+            lock (_saclPending) if (!_saclPending.Add(o)) return;    // already waiting to be looked at
+            e.ObjectName = o;
+            if (!TryEnqueue(new PumpItem { Type = "sacl", Event = e })) SaclTaken(o);
+        }
+
+        /// <summary>The main loop looks at this object now; a change from here on is a new one.</summary>
+        public void SaclTaken(string path) { lock (_saclPending) _saclPending.Remove(path); }
 
         /// <summary>Filter one event and act on the verdict. Public so tests can feed synthetic events.</summary>
         public void Process(RawEvent e)
@@ -355,6 +438,7 @@ namespace SpyCut.Core
                 e.Live = false;                      // still needed for the PID map, but no second relaunch or session-copy alert
             }
             if (e.EventId == 4688) { ProcessCreated(e); return; }
+            if (e.EventId == AuditPolicyChanged || e.EventId == AuditEntryChanged || e.EventId == LogCleared) { Tampering(e); return; }
             if (Canary.Note(e)) return;              // our own test file (D62)
             if (e.ProcessId == SelfPid) { Interlocked.Increment(ref SelfReads); return; }
             Interlocked.Increment(ref Received4663);
@@ -478,7 +562,7 @@ namespace SpyCut.Core
                     };
                     if (RespondEnabled)
                     {
-                        if (_respond.TryAdd(new RespondJob { Type = "session-copy", Event = e, Decision = d, Message = d.Reason })) continue;
+                        if (AddResponse(new RespondJob { Type = "session-copy", Event = e, Decision = d, Message = d.Reason })) continue;
                         LastError = "response queue full (session-copy)";
                     }
                     TryEnqueue(new PumpItem { Type = "session-copy", Event = e, Decision = d, Message = d.Reason });
@@ -490,7 +574,7 @@ namespace SpyCut.Core
         void QueueRelaunch(RawEvent e, HotEntry hit, bool hashCheck)
         {
             var job = new RespondJob { Type = "relaunch", Event = e, Hot = hit, HashCheck = hashCheck };
-            if (!_respond.TryAdd(job)) { Interlocked.Increment(ref Overflow); LastError = "response queue full (relaunch)"; }
+            if (!AddResponse(job)) { Interlocked.Increment(ref Overflow); LastError = "response queue full (relaunch)"; }
         }
 
         /// <summary>A live alert goes to the responder (once per offender); everything else is reported directly.</summary>
@@ -504,7 +588,7 @@ namespace SpyCut.Core
                 if (TryClaim(pk, created.HasValue ? created.Value.Ticks : 0, out claim))
                 {
                     // claimed; the incident key is filled in by the responder
-                    if (_respond.TryAdd(new RespondJob { Type = type, Event = e, Decision = d, Suspended = suspended, Message = msg, Claim = claim })) return;
+                    if (AddResponse(new RespondJob { Type = type, Event = e, Decision = d, Suspended = suspended, Message = msg, Claim = claim })) return;
                     KeyClaim dummy; _keys.TryRemove(pk, out dummy);
                     msg = (msg == null ? "" : msg + "; ") + "response queue full";
                     failed = claim; claim = null;
@@ -516,10 +600,21 @@ namespace SpyCut.Core
             Release(failed);
         }
 
+        bool AddResponse(RespondJob job)
+        {
+            // Only a wait for an idle responder says something about the PC; behind another response it is normal.
+            if (!_responding && _respond.Count == 0) job.IdleSinceUtc = DateTime.UtcNow;
+            return _respond.TryAdd(job);
+        }
+
         void RespondLoop()
         {
+            if (RaisePriority) OwnPriority.RaiseThisThread();
             foreach (var job in _respond.GetConsumingEnumerable())
             {
+                _responding = true; _answering = IsRead(job);
+                LagReport late = null;
+                if (job.IdleSinceUtc != default(DateTime)) { var now = DateTime.UtcNow; late = Lag.NoteQueue((now - job.IdleSinceUtc).TotalMilliseconds, now); }
                 try
                 {
                     var e = job.Event;
@@ -572,7 +667,8 @@ namespace SpyCut.Core
                     Interlocked.Increment(ref Errors); LastError = "responder: " + ex.Message;
                     TryEnqueue(new PumpItem { Type = "error", Event = job.Event, Decision = job.Decision, Message = "response failed: " + ex.Message });
                 }
-                finally { Release(job.Claim); }
+                finally { Release(job.Claim); _responding = _answering = false; }
+                if (late != null) Starved(late, IsRead(job));
                 PruneKeys();
             }
         }
@@ -766,10 +862,11 @@ namespace SpyCut.Core
             TryEnqueue(new PumpItem { Type = type, Event = e, Decision = d, Snapshot = snap, Held = held, IncidentKey = key, Message = msg ?? (d != null ? d.Reason : null) });
         }
 
-        void TryEnqueue(PumpItem item)
+        bool TryEnqueue(PumpItem item)
         {
-            if (Queue.TryAdd(item)) Interlocked.Increment(ref Enqueued);
-            else Interlocked.Increment(ref Overflow);
+            bool ok = Queue.TryAdd(item);
+            if (ok) Interlocked.Increment(ref Enqueued); else Interlocked.Increment(ref Overflow);
+            return ok;
         }
     }
 

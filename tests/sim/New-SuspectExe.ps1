@@ -24,6 +24,11 @@
                                               process reads the file once after 2 s, then sleeps
       suspect.exe respawn <sec> [child args]  keep a copy of itself running (default child: sleep <sec>);
                                               start a new one whenever the previous copy dies
+      suspect.exe start2 <sec> <exe1> <args1> <exe2> <args2>
+                                              start two other programs (a loader with two helpers), then sleep
+      suspect.exe spin <sec> [threads]        keep the processor busy at normal priority (default: every core)
+      suspect.exe flood <file> <sec>          open and read <file> as often as possible (floods the Security log
+                                              if the file is audited)
 
     Delete the folder afterwards (the simulators do).
 .OUTPUTS
@@ -136,6 +141,19 @@ public static class Suspect
                     gap.Restart();
                 }
                 return 0;
+            }
+            else if (mode == "start2")
+            {
+                sec = int.Parse(a[1]);
+                for (int i = 2; i < 6; i += 2) Process.Start(new ProcessStartInfo(a[i], a[i + 1]) { UseShellExecute = false, CreateNoWindow = true });
+            }
+            else if (mode == "spin" || mode == "flood")
+            {
+                sec = int.Parse(a[mode == "spin" ? 1 : 2]);
+                var end = DateTime.UtcNow.AddSeconds(sec);
+                int threads = mode == "spin" && a.Length > 2 ? int.Parse(a[2]) : Environment.ProcessorCount;
+                for (int i = 0; i < threads; i++)
+                    new Thread(() => { while (DateTime.UtcNow < end) { if (mode == "spin") Thread.SpinWait(20000); else ReadOnce(a[1]); } }) { IsBackground = true }.Start();
             }
             else if (mode == "respawn")
             {

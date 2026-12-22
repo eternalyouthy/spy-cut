@@ -133,10 +133,13 @@ function New-STWatcherQuery {
         the ProcessName exclusions only make sense for 4663, and a "Data[@Name='ProcessName']!=..."
         test is FALSE for 4688 (which has no ProcessName field), so a shared expression would
         silently drop every process-creation event.
+        -Tampering: also audit policy changed (4719), auditing entry changed (4907), log cleared (1102), for the live
+        subscription (D63).
     #>
-    param([string]$LogName = 'Security', [string[]]$ExcludeProcess = @(), [int64]$AfterRecordId = 0, [int]$MaxAgeMs = 0, [switch]$NoProcessCreation)
+    param([string]$LogName = 'Security', [string[]]$ExcludeProcess = @(), [int64]$AfterRecordId = 0, [int]$MaxAgeMs = 0, [switch]$NoProcessCreation, [switch]$Tampering)
     $sel = @(New-STWatcherXPath -EventIds 4663 -ExcludeProcess $ExcludeProcess -AfterRecordId $AfterRecordId -MaxAgeMs $MaxAgeMs)
     if (-not $NoProcessCreation) { $sel += New-STWatcherXPath -EventIds 4688 -AfterRecordId $AfterRecordId -MaxAgeMs $MaxAgeMs }
+    if ($Tampering) { $sel += New-STWatcherXPath -EventIds 4719, 4907, 1102 -AfterRecordId $AfterRecordId -MaxAgeMs $MaxAgeMs }
     $log = [Security.SecurityElement]::Escape($LogName)
     $body = ($sel | ForEach-Object { "<Select Path=`"$log`">$([Security.SecurityElement]::Escape($_))</Select>" }) -join ''
     return "<QueryList><Query Id=`"0`" Path=`"$log`">$body</Query></QueryList>"
@@ -149,6 +152,7 @@ function Get-STResponseOptions {
     [pscustomobject][ordered]@{
         killAncestors   = [bool](Get-Prop $r 'killAncestors' $true)
         maxAncestorKill = [int](Get-Prop $r 'maxAncestorKill' 1)
+        siblings        = [bool](Get-Prop $r 'siblings' $true)       # other programs of the same loader (D50)
         quarantine      = [bool](Get-Prop $r 'quarantine' $true)
         keepRdpFromLan  = [bool](Get-Prop $r 'keepRdpFromLan' $false)
         firewallRules   = @(Get-Prop $r 'firewallRules' @())
@@ -201,6 +205,18 @@ function New-STLayeredLockdown {
     return $layered
 }
 
+function Get-STSharedFolders {
+    <# Folders where unrelated programs lie side by side: two programs there have nothing in common because of that. #>
+    $l = @([Environment]::GetFolderPath('CommonApplicationData'), [Environment]::GetFolderPath('CommonDesktopDirectory'), [IO.Path]::GetTempPath(), (Join-Path (Get-STMachineFolders).SystemRoot 'Temp'))
+    foreach ($u in @(Get-STUserProfiles)) {
+        $l += $u.ProfilePath; $l += 'Desktop', 'Documents', 'Downloads', 'AppData\Roaming', 'AppData\Local', 'AppData\Local\Temp', 'AppData\Local\Programs' | ForEach-Object { Join-Path $u.ProfilePath $_ }
+        # Moved folders (OneDrive) only for who is logged on: programs of others do not run, and their registry stays closed.
+        if (-not (Test-Path -LiteralPath "Registry::HKEY_USERS\$($u.Sid)")) { continue }
+        try { $f = Get-STUserFolders -User $u; $l += $f.Desktop, $f.Documents, $f.Downloads, $f.AppData, $f.LocalAppData } catch { Write-STLog WARN "folders of a user not read: $_" }
+    }
+    return @($l | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Select-Object -Unique)
+}
+
 function Set-STPumpOptions {
     <# Applies mode + response options to a running pump (start-up and config reload). #>
     param([Parameter(Mandatory)]$Pump, [Parameter(Mandatory)]$Config, [string]$SystemRoot)
@@ -212,6 +228,8 @@ function Set-STPumpOptions {
     $rs.Armed = $armed
     $rs.KillAncestors = $o.killAncestors -and $o.maxAncestorKill -gt 0
     $rs.MaxAncestorKill = [math]::Max(0, [math]::Min(3, $o.maxAncestorKill))
+    $rs.Siblings = $o.siblings
+    $rs.SharedFolders = [string[]]@(Get-STSharedFolders)
     $rs.Lockdown = New-STLayeredLockdown $o
     if ($rs.Guard) { Set-STGuardOptions -Guard $rs.Guard -Options $o }
     [void](Set-STSessionCopyRoots -Watch $Pump.Sessions -Config $Config)      # never let its count leak into this function's output
@@ -246,6 +264,9 @@ function New-STHeartbeat {
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
         backlogReplayed = $Pump.BacklogReplayed; backlogKnown = $Pump.BacklogKnown; backlogError = $Pump.BacklogError
+        lagP50Ms = $Pump.Lag.Percentile(0.5); lagP95Ms = $Pump.Lag.Percentile(0.95); lagMaxMs = [math]::Round($Pump.Lag.Max, 1); lagReports = $Pump.Lag.Reports    # D50
+        highPriority = [SpyCut.Core.OwnPriority]::High; responderPriority = [SpyCut.Core.OwnPriority]::Responder; keptMB = [SpyCut.Core.OwnPriority]::KeptMB
+        tamperEvents = $Pump.TamperEvents; auditRepairs = $Pump.AuditRepairs
         selfReads = $Pump.SelfReads; learning = $Pump.Learning; learnedReads = $Pump.Candidates
         sessionCopy = [pscustomobject][ordered]@{ roots = $Pump.Sessions.Count; checks = $Pump.Sessions.Checks; candidates = $Pump.Sessions.Candidates; hits = $Pump.Sessions.Hits; lastError = $Pump.Sessions.LastError }
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
@@ -261,4 +282,4 @@ function New-STHeartbeat {
 }
 
 Export-ModuleMember -Function New-STFilter, Get-STXPathExclusions, New-STWatcherXPath, New-STWatcherQuery, Get-STHeartbeatPath, New-STHeartbeat,
-    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots, New-STLayeredLockdown
+    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots, Get-STSharedFolders, New-STLayeredLockdown

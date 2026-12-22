@@ -348,6 +348,124 @@ Describe 'Self-test of the sensors' {
     }
 }
 
+Describe 'Noticed at once: auditing off, log cleared, auditing entry removed (D63)' {
+    $audit = [SpyCut.Core.Pump]::FileSystemAudit; $create = [SpyCut.Core.Pump]::ProcessCreationAudit
+    # A pump with a pretended audit policy: nothing of this PC is read or changed.
+    function New-TamperPump {
+        $script:policy = @{ $audit = 1; $create = 1 }; $script:sets = @(); $script:setResult = 0
+        $f = New-Object SpyCut.Core.TargetFilter
+        $f.AddFileTarget('X:\u\alice\Chrome\Default\Login Data', -1, 'chrome', 'passwords')
+        $f.AddDirTarget('X:\u\alice\tdata', 'all', $null, -1, 'telegram', 'session')
+        $p = New-Object SpyCut.Core.Pump($f, $null, 'X:\Windows'); $p.WatchTampering = $true
+        $p.QueryAudit = [Func[guid, int]]{ param($g) $script:policy[$g] }
+        $p.SetAudit = [Func[guid, int, int]]{ param($g, $v) $script:sets += $v; if ($script:setResult -eq 0) { $script:policy[$g] = $v }; $script:setResult }
+        return $p
+    }
+    function New-Event([int]$Id, [string]$Object, [int]$By = 77) {
+        $e = New-Object SpyCut.Core.RawEvent; $e.EventId = $Id; $e.TimeUtc = [datetime]::UtcNow; $e.RecordId = 5; $e.ObjectName = $Object
+        $e.ProcessId = $By; $e.SubjectUser = 'alice'; $e.SubjectDomain = 'TESTPC'; $e.SubjectSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        return $e
+    }
+    function Take($Pump) { $i = $null; if ($Pump.Queue.TryTake([ref]$i, 0)) { return $i } }
+
+    It 'auditing turned off: on again before anybody else is asked, the failure bit kept' {
+        $p = New-TamperPump; $script:policy[$audit] = 2
+        $p.Process((New-Event 4719))
+        $script:policy[$audit] | Should Be 3; $script:sets.Count | Should Be 1
+        $i = Take $p; $i.Type | Should Be 'audit-off'; $i.Message | Should Be 'FileSystem'; $p.AuditRepairs | Should Be 1
+        $script:policy[$audit] = 0; $script:policy[$create] = 0; $p.Process((New-Event 4719)); (Take $p).Message | Should Be 'FileSystem,ProcessCreation'
+    }
+    It 'a change that leaves it on, or concerns other auditing, is nothing: our own repair, install, a policy refresh' {
+        $p = New-TamperPump; $p.Process((New-Event 4719)); $script:policy[$create] = 3; $p.Process((New-Event 4719))
+        Take $p | Should BeNullOrEmpty; $script:sets.Count | Should Be 0
+    }
+    It 'says so if it cannot be turned on again, and does nothing if the policy cannot be read' {
+        $p = New-TamperPump; $script:policy[$audit] = 0; $script:setResult = 5; $p.Process((New-Event 4719)); (Take $p).Message | Should Be 'FileSystem!'
+        $p = New-TamperPump; $script:policy[$audit] = -5; $p.Process((New-Event 4719)); Take $p | Should BeNullOrEmpty; $script:sets.Count | Should Be 0
+    }
+    It 'auditing entries: only of watched objects themselves, once until looked at, never our own change, no kill' {
+        $p = New-TamperPump
+        $p.Process((New-Event 4907 'X:\u\alice\other.txt')); $p.Process((New-Event 4907 'X:\u\alice\tdata\sub\x')); Take $p | Should BeNullOrEmpty
+        $p.Process((New-Event 4907 'X:\u\alice\TDATA' ([SpyCut.Core.Proc]::CurrentPid))); Take $p | Should BeNullOrEmpty
+        $p.Process((New-Event 4907 'X:\u\alice\TDATA')); $p.Process((New-Event 4907 'X:\u\alice\tdata'))
+        $i = Take $p; $i.Type | Should Be 'sacl'; Take $p | Should BeNullOrEmpty
+        $p.SaclTaken($i.Event.ObjectName); $p.Process((New-Event 4907 'X:\u\alice\tdata')); (Take $p).Type | Should Be 'sacl'
+        $p.PendingResponses | Should Be 0; $p.Received4663 | Should Be 0
+    }
+    It 'the log cleared; nothing at all unless the watcher asked for it, nor from a replay' {
+        $p = New-TamperPump; $p.Process((New-Event 1102)); (Take $p).Type | Should Be 'log-cleared'
+        $e = New-Event 1102; $e.Replayed = $true; $p.Process($e); Take $p | Should BeNullOrEmpty
+        $p.WatchTampering = $false; $script:policy[$audit] = 0; foreach ($id in 1102, 4719, 4907) { $p.Process((New-Event $id 'X:\u\alice\tdata')) }
+        Take $p | Should BeNullOrEmpty; $script:policy[$audit] | Should Be 0
+    }
+    It 'reads who cleared the log from both versions of the event' {
+        $e = New-Object SpyCut.Core.RawEvent
+        [SpyCut.Core.Pump]::ReadLogCleared('<Event><UserData><LogFileCleared xmlns="x"><SubjectUserSid>S-1-5-18</SubjectUserSid><SubjectUserName>a&amp;b</SubjectUserName><SubjectDomainName>TESTPC</SubjectDomainName><SubjectLogonId>0x3e7</SubjectLogonId><ClientProcessId>77</ClientProcessId></LogFileCleared></UserData></Event>', $e)
+        "$($e.SubjectDomain)\$($e.SubjectUser) $($e.ProcessId)" | Should Be 'TESTPC\a&b 77'
+        [SpyCut.Core.Pump]::ReadLogCleared('<Event/>', $e); $e.SubjectUser | Should BeNullOrEmpty; $e.ProcessId | Should Be 0
+    }
+    It 'the live subscription asks for these events, the replay does not' {
+        New-STWatcherQuery -Tampering | Should Match 'EventID=4719'
+        New-STWatcherQuery -Tampering | Should Match 'EventID=1102'
+        New-STWatcherQuery -AfterRecordId 7 | Should Not Match '4719'
+        $w = Read-STText (Join-Path $repo 'src\Watcher.ps1')
+        @([regex]::Matches($w, 'New-STWatcherQuery -Tampering')).Count | Should Be 2
+        $w | Should Match '\$backlogQuery = New-STWatcherQuery -ExcludeProcess'
+    }
+    It 'a loop fills neither the Desktop nor the report: the first at once, then one in ten minutes with the number' {
+        $s = @{}
+        Get-STReportDue -Seen $s -What 'a' -NowMs 1000 | Should Be 1
+        1..30 | ForEach-Object { Get-STReportDue -Seen $s -What 'a' -NowMs (1000 + $_) | Should Be 0 }
+        Get-STReportDue -Seen $s -What 'b' -NowMs 1005 | Should Be 1
+        Get-STReportDue -Seen $s -What 'a' -NowMs 700000 | Should Be 31
+    }
+    InModuleScope SelfDefense {
+        Mock Write-STSystemAlert { if ($Signal) { Add-STTamperSignal -Kind "tamper-$Signal" -Cause $Signal }; $script:shown += [pscustomobject]@{ Title = $Title; Kind = $Kind; Signal = $Signal; Details = $Details -join "`n" }; return 'X:\r\SpyCut_ALERT_1.txt' }
+        Mock Invoke-STPreventiveLockdown { $script:cuts++; [pscustomobject]@{ Ok = $true; Error = ''; Method = 'wfp' } }
+        Mock Add-STLockdownIncident { }
+        $armed = [pscustomobject]@{ mode = 'Armed' }
+        function Use-Fresh([string]$Name) {
+            Set-STInstallRootOverride (Join-Path $TestDrive "$Name\SpyCut"); New-Item -ItemType Directory -Path (Get-STPaths).Data -Force | Out-Null
+            $script:shown = @(); $script:cuts = 0; return [pscustomobject]@{ Seen = @{}; Sacl = @(); SaclDueMs = 0; LogClearedMs = 0 }
+        }
+        function New-By([string]$Object) { $e = New-Object SpyCut.Core.RawEvent; $e.ProcessId = 77; $e.ProcessName = 'X:\t\auditpol.exe'; $e.SubjectUser = 'alice'; $e.SubjectDomain = 'TESTPC'; $e.ObjectName = $Object; return $e }
+        try {
+            It 'reports who turned the auditing off, once, and remembers every time' {
+                $s = Use-Fresh 'd63a'; $i = [pscustomobject]@{ Message = 'FileSystem'; Event = (New-By) }
+                Invoke-STAuditOffItem -State $s -Item $i -Config $armed; Invoke-STAuditOffItem -State $s -Item $i -Config $armed
+                $script:shown.Count | Should Be 1; $script:shown[0].Title | Should Match 'file reads'; $script:shown[0].Title | Should Match 'on again at once'; $script:shown[0].Details | Should Match 'auditpol\.exe \(PID 77\), account TESTPC\\alice'
+                @(Get-STTamperSignals).Count | Should Be 2; $script:cuts | Should Be 0
+                Invoke-STAuditOffItem -State (Use-Fresh 'd63b') -Item ([pscustomobject]@{ Message = 'FileSystem!'; Event = (New-By) }) -Config $armed
+                $script:shown[0].Title | Should Match 'could NOT'
+            }
+            It 'after SpyCut was stopped it cuts the network' {
+                $s = Use-Fresh 'd63c'; Add-STTamperSignal -Kind 'tamper-stopped' -Cause 'watcher'
+                Invoke-STAuditOffItem -State $s -Item ([pscustomobject]@{ Message = 'FileSystem'; Event = (New-By) }) -Config $armed
+                $script:cuts | Should Be 1
+            }
+            It 'a cleared log is reported once, by the event or by the record numbers' {
+                $s = Use-Fresh 'd63d'
+                Invoke-STLogClearedItem -State $s -Item ([pscustomobject]@{ Event = (New-By) }) -Config $armed; Invoke-STLogClearedItem -State $s -Config $armed
+                $script:shown.Count | Should Be 1; $script:shown[0].Signal | Should Be 'log'; @(Get-STTamperSignals).Count | Should Be 1
+                Invoke-STLogClearedItem -State (Use-Fresh 'd63e') -Config $armed; $script:shown.Count | Should Be 1
+            }
+            It 'a lost auditing entry is set again and reported, as no sign of an attack' {
+                $s = Use-Fresh 'd63f'; $script:have = @{ 'X:\a' = $false; 'X:\b' = $true; 'X:\c' = $null; 'X:\d' = $false }; $script:set = @()
+                Mock Get-STDesiredTargets { , @('X:\a', 'X:\b', 'X:\c' | ForEach-Object { [pscustomobject]@{ path = $_; kind = 'file'; inherit = 'none'; app = 'chrome' } }) }
+                Mock Test-STTargetSacl { $script:have[$Target.path] }
+                Mock Set-STTargetSacl { $script:set += $Target.path; [pscustomobject]@{ ok = $true; error = $null } }
+                Save-STJson -InputObject $armed -Path (Get-STPaths).Config
+                # b: ours is still there. c: the file is gone. d: rediscovery has given it up.
+                foreach ($o in 'X:\a', 'X:\b', 'X:\c', 'X:\d') { Invoke-STSaclItem -State $s -Item ([pscustomobject]@{ Event = (New-By $o) }) }
+                ($script:set -join ',') | Should Be 'X:\a'; $script:shown.Count | Should Be 0; $s.SaclDueMs | Should BeGreaterThan 0
+                Send-STSaclAlert -State $s
+                $script:shown.Count | Should Be 1; $script:shown[0].Kind | Should Be 'tamper-sacl'; $script:shown[0].Details | Should Match 'X:\\a'; $script:shown[0].Details | Should Not Match 'X:\\b'
+                @(Get-STTamperSignals).Count | Should Be 0; $s.SaclDueMs | Should Be 0
+            }
+        } finally { Set-STInstallRootOverride $null }
+    }
+}
+
 Describe 'Honest status' {
     function New-Beat([double]$Test = 595, [hashtable]$With = @{}) {
         $u = (At $Test).ToString('o'); $s = @{ files = $u; processes = $u; network = $u; names = $u; failed = @(); problem = ''; lastTestUtc = $u }; foreach ($k in $With.Keys) { $s[$k] = $With[$k] }

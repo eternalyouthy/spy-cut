@@ -4,6 +4,7 @@
       * why did the last run of the watcher end? A stop nobody announced is an alert
       * signs of tampering close together, or a stop that repeats: the network is cut (Armed mode)
       * the sensors are tested end to end every 10-20 minutes
+      * auditing turned off, the Security log cleared, events that arrive late: handled when it happens (D63, D50)
       * config.json changed by anyone but SpyCut: reported and undone
       * one honest status line: when were the sensors last seen working?
     The decisions are plain functions of their arguments, so they can be tested without a running SpyCut.
@@ -249,7 +250,9 @@ function Test-STTamperLockdown {
         if (@($list | Where-Object { $_.Cause -eq [string]$s.cause -and ($t - $_.Utc).TotalMinutes -lt 2 }).Count) { continue }
         $list += [pscustomobject]@{ Utc = $t; Kind = [string]$s.kind; Cause = [string]$s.cause }
     }
-    $core = @($list | Where-Object { $script:CoreKinds -contains $_.Kind })
+    # Late events alone may be a busy PC, however often; together with any other sign they count like being blinded (D50).
+    $other = @($list | Where-Object { $_.Kind -ne 'tamper-starved' }).Count
+    $core = @($list | Where-Object { $script:CoreKinds -contains $_.Kind -or ($other -and $_.Kind -eq 'tamper-starved') })
     if (-not $core.Count) { return $no }
     if (@($core | Where-Object { $_.Kind -eq 'tamper-restart' }).Count) { return [pscustomobject]@{ Lock = $true; Why = 'SpyCut was stopped and its watcher could not be started again' } }
     if ($list.Count -ge 2) { return [pscustomobject]@{ Lock = $true; Why = "$($list.Count) signs of tampering with SpyCut within $($script:RepeatMinutes) minutes" } }
@@ -290,11 +293,12 @@ function Get-STTamperAdvice {
 }
 
 function Invoke-STTamperCheck {
-    <# After any sign of tampering: cut the network if the rule says so. Returns { Lock; Why; Result }. #>
-    param([Parameter(Mandatory)]$Config, $Pump)
+    <# After any sign of tampering: cut the network if the rule says so. -Because: a reason of its own (Armed mode only). Returns { Lock; Why; Result }. #>
+    param([Parameter(Mandatory)]$Config, $Pump, [string]$Because)
     $state = $null; try { $state = Read-STJson (Get-STPaths).State } catch { }
     $d = Test-STTamperLockdown -Signals (Get-STTamperSignals) -Setting (Get-STSelfDefenseOptions $Config).lockdownOnStop -Mode ([string]$Config.mode) `
             -LockActive (Test-STLockdownActive $state) -EndedUtc (Get-Prop (Get-Prop $state 'lockdown') 'endedUtc')
+    if ($Because -and -not $d.Lock -and [string]$Config.mode -eq 'Armed' -and -not (Test-STLockdownActive $state) -and (Get-STSelfDefenseOptions $Config).lockdownOnStop -ne 'never') { $d = [pscustomobject]@{ Lock = $true; Why = $Because } }
     $d | Add-Member -NotePropertyName Result -NotePropertyValue $null
     if ($d.Lock) {
         $d.Result = Invoke-STPreventiveLockdown -Options (Get-STResponseOptions $Config) -Pump $Pump
@@ -326,6 +330,131 @@ function Send-STTamperLockdown {
     $f = Write-STSystemAlert -Title $(if ($d.Result.Ok) { 'SpyCut cut the network as a precaution.' } else { 'SpyCut is being tampered with and could not cut the network.' }) -Details $net.Details -Kind 'tamper-lockdown' -Advice (Get-STTamperAdvice) -BoxExtra $net.Box -BoxMinutes 5
     if ($d.Result.Ok) { Add-STLockdownIncident ([IO.Path]::GetFileNameWithoutExtension($f)) }
     return [bool]$d.Result.Ok
+}
+
+# ------------------------------------------------------------------ noticed at once, not at the next watchdog run (D63, D50)
+function Get-STReportDue {
+    <#
+        Something that is done to SpyCut in a loop must not fill the Desktop: the first time is reported at once, then at most
+        once in 10 minutes. Returns how often it happened since the last report, this time included; 0 = no report now.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Seen, [Parameter(Mandatory)][string]$What, [Parameter(Mandatory)][long]$NowMs, [int]$Minutes = 10)
+    if (-not $Seen.ContainsKey($What)) { $Seen[$What] = @{ Next = [long]::MinValue; Count = 0 } }
+    $e = $Seen[$What]
+    $e.Count++
+    if ($NowMs -lt $e.Next) { return 0 }
+    $n = $e.Count; $e.Count = 0; $e.Next = $NowMs + $Minutes * 60000
+    return $n
+}
+
+function Format-STActor {
+    <# Who did it, as far as the event says. Untrusted text: one line, cut to length. #>
+    param($RawEvent)
+    $user = (@($RawEvent.SubjectDomain, $RawEvent.SubjectUser) | Where-Object { $_ }) -join '\'
+    $prog = if ($RawEvent.ProcessName) { "$($RawEvent.ProcessName) (PID $($RawEvent.ProcessId))" } elseif ($RawEvent.ProcessId -gt 4) { "PID $($RawEvent.ProcessId)" } else { '' }
+    if (-not $user -and -not $prog) { return 'unknown' }
+    return Format-STOneLine -Max 300 "$(if ($prog) { $prog } else { 'an unknown program' })$(if ($user) { ", account $user" })"
+}
+
+function Invoke-STAuditOffItem {
+    <# The pump has already turned the auditing on again: report it, and cut the network if signs add up. #>
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Config, $Pump)
+    $names = @{ FileSystem = 'file reads'; ProcessCreation = 'process starts' }
+    $parts = @([string]$Item.Message -split ',' | Where-Object { $_ })
+    $failed = @($parts | Where-Object { $_.EndsWith('!') })
+    $what = @($parts | ForEach-Object { $names[$_.TrimEnd('!')] }) -join ' and '
+    $who = Format-STActor $Item.Event
+    Write-STLog ALERT "auditing of $what was turned off by $who; $(if ($failed.Count) { 'turning it on again FAILED' } else { 'on again' })"
+    $n = Get-STReportDue -Seen $State.Seen -What 'audit' -NowMs ([SpyCut.Core.AwakeClock]::AwakeMs)
+    if ($n) {
+        [void](Write-STSystemAlert "The Windows auditing of $what was turned off. $(if ($failed.Count) { 'SpyCut could NOT turn it on again and is blind now.' } else { 'SpyCut turned it on again at once.' })" (@(
+            'Without it SpyCut is blind.', "Changed by: $who") + @(if ($n -gt 1) { "It happened $n times since the last report." })) -Signal audit)
+    } else { Add-STTamperSignal -Kind 'tamper-audit' -Cause 'audit' }
+    [void](Send-STTamperLockdown -Config $Config -Pump $Pump)
+}
+
+function Invoke-STLogClearedItem {
+    <# The Security log was cleared. -Item: event 1102; without it, the record numbers gave it away. #>
+    param([Parameter(Mandatory)]$State, $Item, [Parameter(Mandatory)]$Config, $Pump)
+    $ms = [SpyCut.Core.AwakeClock]::AwakeMs
+    if (-not $Item -and $State.LogClearedMs -and $ms - $State.LogClearedMs -lt 60000) { return }        # the event was here first
+    $State.LogClearedMs = $ms
+    $who = if ($Item) { Format-STActor $Item.Event } else { 'unknown' }
+    Write-STLog ALERT "the Security log was cleared by $who"
+    $n = Get-STReportDue -Seen $State.Seen -What 'log' -NowMs $ms
+    if ($n) {
+        [void](Write-STSystemAlert 'The Windows Security log was cleared.' (@(
+            'If you did not clear it yourself, something on this PC may be hiding its tracks.', "Cleared by: $who", 'SpyCut keeps watching.') + @(if ($n -gt 1) { "It happened $n times since the last report." })) -Signal log)
+    } else { Add-STTamperSignal -Kind 'tamper-log' -Cause 'log' }
+    [void](Send-STTamperLockdown -Config $Config -Pump $Pump)
+}
+
+function Invoke-STSaclItem {
+    <#
+        The auditing entry of a watched file or folder was changed. If ours is gone, it is put back at once; the report
+        follows two seconds later, for all of them together. No sign of an attack by itself: an installer or a repair
+        tool can do that, so it neither kills anything nor counts for a lockdown.
+    #>
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Item, $Pump)
+    $path = [string]$Item.Event.ObjectName
+    if ($Pump) { $Pump.SaclTaken($path) }
+    # The settings on disk, not the loaded ones: a rediscovery may just have given up this target.
+    $all = Get-STDesiredTargets (Read-STJson (Get-STPaths).Config)
+    foreach ($t in @($all | Where-Object { $_.path -eq $path })) {
+        if ((Test-STTargetSacl $t) -ne $false) { continue }              # still there, or the file itself is gone
+        $r = Set-STTargetSacl $t
+        $who = Format-STActor $Item.Event
+        Write-STLog WARN "auditing entry of $path was removed by $who; $(if ($r.ok) { 'set again' } else { "NOT set again: $($r.error)" })"
+        $State.Sacl += [pscustomobject]@{ Path = $path; Who = $who; Ok = [bool]$r.ok }
+        if (-not $State.SaclDueMs) { $State.SaclDueMs = [SpyCut.Core.AwakeClock]::AwakeMs + 2000 }
+    }
+}
+
+function Send-STSaclAlert {
+    param([Parameter(Mandatory)]$State)
+    $l = @($State.Sacl); $State.Sacl = @(); $State.SaclDueMs = 0
+    if (-not $l.Count -or -not (Get-STReportDue -Seen $State.Seen -What 'sacl' -NowMs ([SpyCut.Core.AwakeClock]::AwakeMs))) { return }
+    $bad = @($l | Where-Object { -not $_.Ok }).Count
+    $paths = @($l | ForEach-Object { $_.Path } | Select-Object -Unique)
+    $d = @('Without this entry Windows does not tell SpyCut who reads the data.', "Removed by: $(@($l | ForEach-Object { $_.Who } | Select-Object -Unique -First 3) -join '; ')") +
+         @($paths | Select-Object -First 10) + @(if ($paths.Count -gt 10) { "... and $($paths.Count - 10) more" }) +
+         @('An installer or a repair tool can cause this, too. If you used none, take it seriously.')
+    [void](Write-STSystemAlert "SpyCut's watch on $($paths.Count) file$(if ($paths.Count -ne 1) { 's or folders' } else { ' or folder' }) was removed. $(if ($bad) { "$bad could NOT be watched again." } else { 'SpyCut is watching again.' })" $d -Kind 'tamper-sacl')
+}
+
+function Get-STTopCpu {
+    <# The programs that used the processor most during a short moment. For the reader of a report only: no verdict about them. #>
+    param([int]$SampleMs = 500, [int]$Count = 5)
+    $a = [SpyCut.Core.Proc]::CpuTimes(); $sw = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Milliseconds $SampleMs
+    $b = [SpyCut.Core.Proc]::CpuTimes(); $ms = $sw.Elapsed.TotalMilliseconds
+    $l = @(foreach ($id in $b.Keys) { if ($id -ne $PID -and $a.ContainsKey($id)) { [pscustomobject]@{ Id = $id; Share = ($b[$id] - $a[$id]) / $ms } } })
+    return @($l | Where-Object { $_.Share -ge 0.05 } | Sort-Object Share -Descending | Select-Object -First $Count | ForEach-Object {
+        Format-STOneLine -Max 300 "$([math]::Round($_.Share * 100)) % of one processor core: $([SpyCut.Core.Proc]::GetImagePath($_.Id)) (PID $($_.Id))" })
+}
+
+function Invoke-STStarvedItem {
+    <#
+        Events reach SpyCut late. Reported without a message box the first time: a PC can simply be busy. The network is cut
+        (Armed) if a theft was being answered at that moment and it is still open, or with another sign of tampering.
+    #>
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Config, $Pump)
+    $lag = $Item.Lag
+    $before = @(Get-STTamperSignals | Where-Object { $_.kind -eq 'tamper-starved' -and ([datetime]::UtcNow - (ConvertTo-STUtcDate $_.utc)).TotalMinutes -lt $script:RepeatMinutes }).Count
+    Add-STTamperSignal -Kind 'tamper-starved' -Cause 'starved'
+    $open = $lag.ReadPending -and $Pump -and -not $Pump.Responder.LockdownActive
+    $d = Invoke-STTamperCheck -Config $Config -Pump $Pump -Because $(if ($open) { 'a program was reading protected data while something slowed SpyCut down' } else { '' })
+    $late = "$([math]::Round($lag.LagMs / 1000, 1).ToString([Globalization.CultureInfo]::InvariantCulture)) s"
+    $n = Get-STReportDue -Seen $State.Seen -What 'starved' -NowMs ([SpyCut.Core.AwakeClock]::AwakeMs)
+    Write-STLog WARN "events reach SpyCut late: up to $late, $($lag.Events) in a row ($($lag.Where))"
+    if (-not $n -and -not $d.Lock) { return }
+    $net = Get-STLockLines $d $Config
+    $top = @(Get-STTopCpu)
+    $f = Write-STSystemAlert -Title "SpyCut sees events late: up to $late.$(if ($d.Lock -and $d.Result.Ok) { ' Your network is now off.' })" -Kind 'tamper-starved' -NoBox:(-not $before -and -not $d.Lock) -BoxExtra $net.Box -Details (@(
+        'Normally they arrive within a fraction of a second. A program that overloads the PC on purpose can delay the moment when a theft is stopped.',
+        'A very busy PC (a big update, a game, a video being rendered) can cause this, too.') + $net.Details +
+        @(if ($top.Count) { 'Busiest programs right now (not necessarily bad):'; $top | ForEach-Object { "    $_" } }))
+    if ($d.Lock -and $d.Result.Ok) { Add-STLockdownIncident ([IO.Path]::GetFileNameWithoutExtension($f)) }
 }
 
 function Get-STLockLines($Decision, $Config) {
@@ -661,6 +790,7 @@ function New-STSelfDefenseState {
         Test = New-Object SpyCut.Core.SelfTest($Pump, $Net); Sensors = (New-STSelfTestState -Previous $Sensors -NowMs $c.awakeMs -FirstDelayMs $first)
         Canary = $canary.Path; StartedUtc = $StartedUtc; StartedMs = $c.awakeMs; AwakeMs = $c.awakeMs; Utc = [datetime]::UtcNow
         Repair = $null; Reported = ''; Interruptions = 0; CutAt = 0; NextWatchdogMs = $c.awakeMs + 120000; Watchdog = 'ok'; WatchdogReported = $false
+        Seen = @{}; Sacl = @(); SaclDueMs = 0; LogClearedMs = 0
     }
 }
 
@@ -686,6 +816,8 @@ function Invoke-STSelfDefenseRound {
             'Without it, reports cannot say whether stolen data left this PC. Detection and response do not depend on it.',
             "SpyCut's trace session was ended from outside. $(if ($Net.Running) { 'It has been started again.' } else { "It could not be started again yet: $($Net.LastError)" })"))
     }
+
+    if ($State.SaclDueMs -and $ms -ge $State.SaclDueMs) { Send-STSaclAlert -State $State }
 
     $r = $State.Test.Take()
     if ($r) { $beat = $true; Complete-STSelfTest -State $State -Result $r -Pump $Pump -Net $Net -Config $Config -Query $Query -NowMs $ms }
@@ -763,4 +895,5 @@ Export-ModuleMember -Function Get-STRunPath, Get-STCrashPath, Get-STWatchdogBeat
     Select-STStopSuspects, Get-STStopContext, Get-STSelfDefenseOptions, Test-STTamperLockdown, Invoke-STPreventiveLockdown, Invoke-STTamperCheck,
     Send-STTamperAlert, Send-STTamperLockdown, Send-STRunEndAlert, Send-STFrozenAlert, Test-STAllThreadsSuspended, Get-STWatchdogCondition,
     Compare-STConfig, Confirm-STConfig, Send-STConfigAlert, New-STSelfTestState, Step-STSelfTest, Get-STSelfTestInterval, Get-STSensorRecord,
-    Initialize-STCanary, Start-STSelfTest, Repair-STSensors, Get-STSensorStatus, Read-STSensorStatus, New-STSelfDefenseState, Invoke-STSelfDefenseRound
+    Initialize-STCanary, Start-STSelfTest, Repair-STSensors, Get-STSensorStatus, Read-STSensorStatus, New-STSelfDefenseState, Invoke-STSelfDefenseRound,
+    Get-STReportDue, Format-STActor, Invoke-STAuditOffItem, Invoke-STLogClearedItem, Invoke-STSaclItem, Send-STSaclAlert, Get-STTopCpu, Invoke-STStarvedItem

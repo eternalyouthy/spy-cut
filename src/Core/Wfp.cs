@@ -630,6 +630,7 @@ namespace SpyCut.Core
             if (r.Ok) r.Warning = errs.Count > 0 ? string.Join("; ", errs.ToArray()) : null;
             else r.Error = string.Join("; ", errs.ToArray());
             r.Ms = sw.Elapsed.TotalMilliseconds;
+            if (r.Ok) r.BlockMs = r.WfpOk ? r.WfpMs : r.Ms;
             return r;
         }
     }

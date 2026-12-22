@@ -127,6 +127,10 @@ $guard.StatePath = $paths.State
 $guard.MessageBoxes = $true             # never in tests (D25)
 $pump.Responder.Guard = $guard
 $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
+# Something that overloads the PC must not buy a thief time: before normal programs, with memory of our own (D50).
+if (-not [SpyCut.Core.OwnPriority]::RaiseProcess(64)) { Write-Out WARN "priority or memory not raised: $([SpyCut.Core.OwnPriority]::Error)" }
+$pump.RaisePriority = $true
+[void][SpyCut.Core.OwnPriority]::Prepare([type[]]@([SpyCut.Core.Responder], [SpyCut.Core.Proc], [SpyCut.Core.Policy], [SpyCut.Core.LayeredLockdown], [SpyCut.Core.FirewallLockdown], [SpyCut.Core.Wfp], [SpyCut.Core.TcpTable], [SpyCut.Core.Acl]))
 $guard.Start()
 foreach ($w in @($guard.SubscriptionError, $guard.FirewallLogError, $guard.InterfaceError) | Where-Object { $_ }) { Write-Out WARN "lockdown guard: $w (it still checks every second)" }
 if ($options.lockdownTestNetOnly) { Write-Out WARN 'config response.lockdownTestNetOnly is set: a lockdown blocks only TEST-NET addresses (end-to-end tests). Reinstall to protect this PC.' }
@@ -164,7 +168,8 @@ $netRestarts = 0
 # delivered nothing on a real Windows 11 (4688 still arrived), so every restart left SpyCut blind to reads.
 # The backlog since the last run is read separately with an ordinary reader; live events up to the newest
 # record at start are skipped (the reader has them).
-$query = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg)
+$query = New-STWatcherQuery -Tampering -ExcludeProcess (Get-STXPathExclusions $cfg)
+$pump.WatchTampering = $true
 if ($after -gt 0) { try { $pump.SkipLiveUpToRecordId = [SpyCut.Core.Pump]::NewestRecordId('Security') } catch { $pump.SkipLiveUpToRecordId = 0 } }
 try { $pump.Start($query, $false) }
 catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; Set-STStopReason failed "event subscription failed: $_"; exit 5 }
@@ -189,6 +194,7 @@ function Start-Flusher {
     $flusher.Stop()
     $flusher.IntervalMs = [int]$options.securityLogFlushMs
     if ($flusher.IntervalMs -gt 0) { $flusher.Start() }
+    $pump.Lag.UsualMs = if ($flusher.IntervalMs -gt 0) { $flusher.IntervalMs } else { 1000 }        # Windows hands events over once a second by itself
 }
 Start-Flusher
 $flushWarned = $false
@@ -223,6 +229,10 @@ try {
                     }
                     'error'    { Write-Out WARN "pump: $($item.Message)" }
                     'lockdown-undo' { [void](Add-STLockdownAttempt -Attempt $item.Guard -Pump $pump); if ($Console) { Write-Host "    lockdown undo #$($item.Guard.Number): $($item.Message)" } }
+                    'audit-off'   { Invoke-STAuditOffItem -State $defense -Item $item -Config $cfg -Pump $pump }
+                    'log-cleared' { Invoke-STLogClearedItem -State $defense -Item $item -Config $cfg -Pump $pump }
+                    'sacl'        { Invoke-STSaclItem -State $defense -Item $item -Pump $pump }
+                    'starved'     { Invoke-STStarvedItem -State $defense -Item $item -Config $cfg -Pump $pump }
                     'lockdown-ended' { Write-Out INFO "lockdown guard stood down: the lockdown was ended by $($item.Guard.Disarmed) ($($item.Message))" }
                     default {
                         if ($item.Response) {
@@ -250,10 +260,9 @@ try {
                 if ($seen -gt 0) {
                     $newest = [SpyCut.Core.Pump]::NewestRecordId('Security')
                     if ($newest -ge 0 -and $newest -lt $seen) {
-                        $pump.Resubscribe((New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg)))
+                        $pump.Resubscribe((New-STWatcherQuery -Tampering -ExcludeProcess (Get-STXPathExclusions $cfg)))
                         Write-Out WARN "the Security log was cleared (newest record $newest < $seen seen): subscription renewed"
-                        Write-STSystemAlert 'The Windows Security log was cleared.' @('If you did not clear it yourself, something on this PC may be hiding its tracks.', 'SpyCut renewed its event subscription and keeps watching.') -Signal log | Out-Null
-                        [void](Send-STTamperLockdown -Config $cfg -Pump $pump)
+                        Invoke-STLogClearedItem -State $defense -Config $cfg -Pump $pump
                     }
                 }
             } catch { Write-STLog WARN "Security log check failed: $_" }
@@ -291,7 +300,7 @@ try {
         }
 
         if (-not $flushWarned -and $flusher.StoppedReason) {
-            $flushWarned = $true
+            $flushWarned = $true; $pump.Lag.UsualMs = 1000
             Write-Out WARN "Security log flush is off ($($flusher.StoppedReason)): events reach the watcher with the default delay of up to about 1 s"
         }
 

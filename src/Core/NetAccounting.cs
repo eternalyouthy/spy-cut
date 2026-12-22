@@ -236,6 +236,19 @@ namespace SpyCut.Core
             return false;
         }
 
+        /// <summary>Bytes this process sent since then to anything but this PC itself.</summary>
+        public long SentBytes(int pid, DateTime sinceUtc)
+        {
+            long since = sinceUtc.Ticks, n = 0;
+            lock (_lock)
+                foreach (var kv in _flows)
+                {
+                    if (kv.Key.Pid != pid || (!kv.Key.Collected && IPAddress.IsLoopback(kv.Key.Address))) continue;
+                    foreach (var b in kv.Value.Buckets) if (b.Last >= since) n += b.Bytes;
+                }
+            return n;
+        }
+
         /// <summary>Did this process ask for this name? (self-test)</summary>
         public bool HasName(int pid, string name)
         {
@@ -781,6 +794,8 @@ namespace SpyCut.Core
                 if (m.Role == "offender" || m.Role == "descendant") add(m.Pid, m.Image, m.CreatedUtc);
             if (l.Count == 0 && r.Offender != null)
                 add(r.Offender.Pid, r.Offender.Image, r.Offender.CreatedUtc == default(DateTime) ? (DateTime?)null : r.Offender.CreatedUtc);
+            // What another program of the same loader sent is a leak, too, if SpyCut judged it to belong to the thief.
+            foreach (var m in r.Members) if (m.Role == "sibling" && m.Belongs) add(m.Pid, m.Image, m.CreatedUtc);
             foreach (var m in r.Members)
                 if (m.Role == "ancestor" && m.SigStatus != "Valid" && !l.Exists(x => x.Pid == m.Pid))
                     l.Add(new LeakMember { Pid = m.Pid, Image = m.Image, FromUtc = m.CreatedUtc.HasValue ? m.CreatedUtc.Value.AddSeconds(-1) : DateTime.MinValue });

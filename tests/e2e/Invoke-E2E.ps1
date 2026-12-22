@@ -26,6 +26,8 @@
       5a. did anything leak: the trials (which send nothing) must be reported as such; a program that sends
          zero bytes to a listener of this harness on this machine's own address, before and after its read,
          and one whose child does the sending: the report's numbers must match what the listener received;
+      5d. under load: the same trial while a program keeps every core busy; and a loader whose one helper reads
+         while the other sends to the listener: both must be stopped (D50);
       5c. learning mode: a reinstall with -LearnDays; an unsigned reader and powershell.exe still get the
          full response; a validly signed reader (signed here with a temporary certificate this machine
          trusts only for the run) is recorded, not stopped; after the review and the switch to Armed it may
@@ -138,7 +140,7 @@ $shortcutPaths = @()
 $simTasks = New-Object Collections.Generic.List[string]
 $testCert = $null
 $flushInfo = $null
-$leakNotes = @()
+$leakNotes = @(); $loadNote = $null
 try {
     # ------------------------------------------------------------------ 3. install
     Step 'Installing SpyCut in Armed mode'
@@ -239,7 +241,9 @@ try {
             receiveToStart = $wait                                                          # filter + responder queue
             startToFreeze = [math]::Round([double]$r.eventToFreezeMs - $recv - $wait, 1)   # open handles, tree walk, suspend
             freezeToKill = [double]$r.freezeToKillMs                                        # snapshot, TCP table, TerminateProcess + wait
-            killToBlock = $(if ($r.eventToLockdownMs -ge 0) { [math]::Round([double]$r.eventToLockdownMs - [double]$r.eventToKillMs, 1) } else { $null })
+            killToBlock = $(if ($r.eventToBlockMs -ge 0) { [math]::Round([double]$r.eventToBlockMs - [double]$r.eventToKillMs, 1) } else { $null })          # the first layer (WFP) holds
+            blockToAllLayers = $(if ($r.eventToBlockMs -ge 0) { [math]::Round([double]$r.eventToLockdownMs - [double]$r.eventToBlockMs, 1) } else { $null })   # the firewall rules, too
+            eventToBlock = $(if ($r.eventToBlockMs -ge 0) { [double]$r.eventToBlockMs } else { $null })
         }
     }
     function Restore-Network {
@@ -360,6 +364,52 @@ public sealed class E2ESink
             Check ($nw.bytesAfterRead -gt 0 -and @($nw.destinations | Where-Object { $_.pid -ne $j.process.pid -and $_.bytesAfterRead -gt 0 }).Count -gt 0) 'leakchild: the traffic of the child counts for the program'
         }
         Check (@($nw.destinations | Where-Object { $_.remote -eq "${own}:$($sink.Port)" }).Count -gt 0) "${case}: the report names the listener's address"
+        Restore-Network
+    }
+
+    Step 'All processor cores busy: the response is not slower for it'
+    $busyDir = New-SimDir
+    $spin = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $busyDir -Name 'spinner.exe'
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    $loaded = @()
+    foreach ($n in 1..4) {
+        $dir = New-SimDir
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+        # The harness needs a turn, too, to start the program and to look.
+        $sp = Start-Sim $spin 'spin 60'; $self.PriorityClass = 'High'
+        try { Start-Sleep -Seconds 2; $t = Invoke-Trial -N (80 + $n) -Exe $exe } finally { $self.PriorityClass = 'Normal'; $spun = -not $sp.HasExited; if ($spun) { $sp.Kill(); [void]$sp.WaitForExit(5000) } }
+        Check ($t.killed -and $t.blocked) "load ${n}: killed and blocked ($($t.killMs) / $($t.blockMs) ms after the read)"
+        Check $spun "load ${n}: the busy program itself is none of SpyCut's business"
+        [void](Wait-Quarantine $exe)
+        $rep = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $exe, 'OrdinalIgnoreCase') })
+        if ($rep.Count) { $t.stages = Get-Stages -Trial $t -ReportJson $rep[0].json }
+        if ($t.stages) { Write-Host ('       stages (ms): ' + (($t.stages.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')) }
+        $loaded += $t
+        Restore-Network
+    }
+    $loadKill = Get-Pct ([double[]]@($loaded | Where-Object { $null -ne $_.killMs } | ForEach-Object { $_.killMs })) 0.5
+    $loadBlock = Get-Pct ([double[]]@($loaded | Where-Object { $_.stages } | ForEach-Object { $_.stages.eventToBlock })) 0.5
+    $loadNote = "all cores busy (normal priority): read->kill median $loadKill ms, event->first block median $loadBlock ms"
+    Write-Host "       $loadNote"
+    Check ($null -ne $loadKill -and $loadKill -lt 1000) 'load: killed within a second'
+
+    Step 'A loader with two helpers: one reads, the other sends; both are stopped'
+    if ($own) {
+        $dirs3 = @((New-SimDir), (New-SimDir), (New-SimDir))
+        $loaderExe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dirs3[0] -Name 'loader.exe'
+        $readerExe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dirs3[1] -Name 'reader.exe'
+        $senderExe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dirs3[2] -Name 'sender.exe'
+        $sink = New-Object E2ESink($own)
+        # "leak" with nothing to send: connect, wait a second, read.
+        [void](Start-Sim $loaderExe "start2 40 `"$senderExe`" `"send $own $($sink.Port) 40`" `"$readerExe`" `"leak \`"$target\`" $own $($sink.Port) 0 0 40`"")
+        Check (Wait-For { $script:j = Get-ReportJson $readerExe; $script:j -and @($script:j.quarantine).Count -ge 2 }) 'siblings: the reader was reported'
+        Check (@($dirs3 | ForEach-Object { Get-SimProcs $_ }).Count -eq 0) 'siblings: reader, sender and loader are gone'
+        $sb = @(if ($script:j) { $script:j.response.members | Where-Object { $_.role -eq 'sibling' } })
+        Check ($sb.Count -eq 1 -and $sb[0].killed -and [string]$sb[0].note -match 'sending data') "siblings: the report says why the sender was killed$(if ($sb.Count) { " ($($sb[0].note))" })"
+        Check (-not (Test-Path -LiteralPath $senderExe)) 'siblings: the sender is in quarantine'
+        Check (Wait-For { $script:j = Get-ReportJson $readerExe; $script:j -and $script:j.network }) 'siblings: the report has network numbers'
+        if ($script:j -and $script:j.network) { Check ($script:j.network.bytesAfterRead -gt 0) "siblings: what the sender sent counts ($($script:j.network.bytesAfterRead) bytes after the read, $($script:j.network.verdict))" }
+        $sink.Stop()
         Restore-Network
     }
 
@@ -710,6 +760,7 @@ if ($ci) {
     Write-Host ('::notice::E2E latency on {0} ({1} trials): read->kill median {2} ms, p95 {3} ms, max {4} ms; read->block median {5} ms, p95 {6} ms, max {7} ms' -f
         $summary.os, $kill.Count, $summary.readToKillMs.median, $summary.readToKillMs.p95, $summary.readToKillMs.max,
         $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $summary.readToBlockMs.max)
+    if ($loadNote) { Write-Host "::notice::E2E $loadNote" }
     foreach ($x in $leakNotes) { Write-Host "::notice::E2E $x" }
     if ($flushInfo) { Write-Host ('::notice::E2E Security log flush: every {0} ms, running {1}, {2} flushes, {3} failures{4}' -f $flushInfo.intervalMs, $flushInfo.running, $flushInfo.flushes, $flushInfo.failures, $(if ($flushInfo.stopped) { "; stopped: $($flushInfo.stopped)" } else { '' })) }
     if ($stageMedians.Count) { Write-Host ('::notice::E2E stage medians (ms): ' + (($stageMedians.Keys | ForEach-Object { "$_ $($stageMedians[$_])" }) -join ', ')) }

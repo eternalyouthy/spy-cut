@@ -183,6 +183,29 @@ namespace SpyCut.Core
             return GetProcessTimes(h, out c, out e, out k, out u) ? (DateTime?)DateTime.FromFileTimeUtc(c) : null;
         }
 
+        /// <summary>CPU time used so far, in ms; -1 if unknown.</summary>
+        static double CpuOf(IntPtr h)
+        {
+            long c, e, k, u;
+            return GetProcessTimes(h, out c, out e, out k, out u) ? (k + u) / 10000.0 : -1;
+        }
+
+        public static double CpuMs(Held h) { return h == null || h.Handle == IntPtr.Zero ? -1 : CpuOf(h.Handle); }
+
+        /// <summary>CPU time (ms) of every process that can be asked, by process ID.</summary>
+        public static Dictionary<int, double> CpuTimes()
+        {
+            var d = new Dictionary<int, double>();
+            foreach (var p in ListAll())
+            {
+                if (p.Pid <= 4) continue;
+                IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.Pid);
+                if (h == IntPtr.Zero) continue;
+                try { double ms = CpuOf(h); if (ms >= 0) d[p.Pid] = ms; } finally { CloseHandle(h); }
+            }
+            return d;
+        }
+
         static int ParentOf(IntPtr h)
         {
             int sz = Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)); int ret;

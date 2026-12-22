@@ -338,6 +338,9 @@ Test mode SpyCut only writes the report and shows the message box; the report sa
    user-writable folder, started before the child, and is not a system process such as
    `explorer.exe` or `svchost.exe` (checked by path **and** Microsoft signature, never by
    name). `-MaxAncestorKill` sets how many levels (default 1, 0 = never).
+   Other programs that the same loader started at about the same time are held, too, if they are unsigned and lie in a
+   user-writable folder. They are killed if they were sending data, kept the processor busy or belong together
+   with the thief (same program, same folder of its own, same download address); otherwise they go on, and the report names them.
 3. **Network lockdown**: SpyCut adds its own block filters to the Windows Filtering Platform
    and switches the pre-created firewall block rules on (tens of ms). Loopback keeps working.
    If neither can be used, network adapters are disabled instead.
@@ -441,6 +444,11 @@ The report names the last sign of life and the commands and programs that ran ar
   using the network. Nothing leaves the PC. If the watcher does not see all of it twice in a row, it repairs what
   it can, tests again and tells you the result. This also catches an event log that still "runs" but records nothing.
 * Something else stopped SpyCut's network accounting, or turned the watchdog off.
+* The Windows auditing that SpyCut depends on was turned off, its audit entry was removed from a watched file, or the
+  Security log was cleared. SpyCut notices this when it happens and repairs what can be repaired at once. (A removed audit
+  entry alone is reported, but does not count as a sign of tampering: installers can cause it.)
+* Events reach SpyCut late, because something overloads the PC. That can be harmless (a big update, a game), so the
+  first time there is only a report, and it never cuts the network by itself.
 * `config.json` (the mode and the trusted programs) was changed by anything but SpyCut. The change is undone.
   This includes edits by hand: use the Restore window, or run `install.ps1` again with other parameters.
 
@@ -576,7 +584,7 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
 | 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
-| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
+| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon | |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
 

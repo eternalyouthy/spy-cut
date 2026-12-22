@@ -131,6 +131,7 @@ function ConvertFrom-STResponse {
         trigger = $r.Trigger; armed = $r.Armed; key = $r.Key
         eventUtc = ConvertTo-STIso $r.EventUtc; startUtc = ConvertTo-STIso $r.StartUtc; endUtc = ConvertTo-STIso $r.EndUtc
         eventToFreezeMs = [math]::Round($r.EventToFreezeMs, 1); eventToKillMs = [math]::Round($r.EventToKillMs, 1)
+        eventToBlockMs = [math]::Round($r.EventToBlockMs, 1); wfpMs = $(if ($r.Lockdown) { [math]::Round($r.Lockdown.WfpMs, 1) } else { $null })      # the first layer that holds
         eventToLockdownMs = [math]::Round($r.EventToLockdownMs, 1); freezeToKillMs = [math]::Round($r.FreezeToKillMs, 1)
         eventToReceiveMs = [math]::Round($r.EventToReceiveMs, 1); receiveToStartMs = [math]::Round($r.ReceiveToStartMs, 1)
         offenderGone = $r.OffenderGone; offenderProtected = $r.OffenderProtected; killed = $r.Killed
@@ -144,7 +145,7 @@ function ConvertFrom-STResponse {
         creatorPid = $r.CreatorPid; creatorImage = $r.CreatorImage; mechanism = $r.Mechanism
         members = @($r.Members | ForEach-Object {
             [pscustomobject][ordered]@{ pid = $_.Pid; role = $_.Role; image = $_.Image; commandLine = $_.CommandLine; startedUtc = ConvertTo-STIso $_.CreatedUtc
-                                        parentPid = $_.ParentPid; frozen = $_.Frozen; killed = $_.Killed; signature = $_.SigStatus; signer = $_.Signer; note = $_.Note } })
+                                        parentPid = $_.ParentPid; frozen = $_.Frozen; killed = $_.Killed; signature = $_.SigStatus; signer = $_.Signer; note = $_.Note; belongs = $_.Belongs } })
         connections = @($r.Connections | ForEach-Object { [pscustomobject]@{ pid = $_.Pid; local = "$($_.Local):$($_.LocalPort)"; remote = "$($_.Remote):$($_.RemotePort)"; state = $_.State } })
         hotlisted = @($r.Hotlisted | ForEach-Object { $_.Image })
     }
@@ -1201,7 +1202,7 @@ function Invoke-STIncidentPipeline {
     if ($doQ) {
         $images = @()
         foreach ($m in @($r.Members)) {
-            $eligibleRole = $m.Role -eq 'offender' -or ($m.Role -eq 'ancestor' -and ($m.Killed -or (-not $r.Armed -and -not $m.Note)))
+            $eligibleRole = $m.Role -eq 'offender' -or ($m.Role -eq 'sibling' -and $m.Belongs) -or ($m.Role -eq 'ancestor' -and ($m.Killed -or (-not $r.Armed -and -not $m.Note)))
             if ($eligibleRole -and $m.Image -and ((-not $r.Armed) -or $m.Killed)) { $images += [string]$m.Image }
         }
         if ($r.OffenderGone -and $r.Offender -and $r.Offender.Image) { $images += [string]$r.Offender.Image }
