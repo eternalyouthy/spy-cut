@@ -226,7 +226,7 @@
           <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False" Margin="0,18,0,0"><StackPanel Margin="0,0,10,0">
             <Grid>
               <Grid.ColumnDefinitions><ColumnDefinition Width="146"/><ColumnDefinition/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition Height="26"/><RowDefinition Height="26"/></Grid.RowDefinitions>
-              <TextBlock Text="Idea and direction" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/><Button x:Name="AboutAuthor" Grid.Column="1" Style="{DynamicResource Link}" VerticalAlignment="Center" Content="eternalyouthy"/>
+              <TextBlock Text="Idea &amp; direction" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/><Button x:Name="AboutAuthor" Grid.Column="1" Style="{DynamicResource Link}" VerticalAlignment="Center" Content="eternalyouthy"/>
               <TextBlock Grid.Row="1" Text="Built with" Foreground="{DynamicResource Muted}" VerticalAlignment="Center"/><TextBlock Grid.Row="1" Grid.Column="1" Text="Claude" FontWeight="SemiBold" VerticalAlignment="Center"/>
             </Grid>
             <Border Style="{DynamicResource Rule}" Margin="0,14,0,14"/>

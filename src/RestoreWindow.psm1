@@ -85,7 +85,7 @@ function New-STRestoreWindow {
     $w.add_StateChanged({ $t = [Windows.SystemParameters]::WindowResizeBorderThickness.Left + 4; (Get-El 'Frame').Margin = New-Object Windows.Thickness ($(if ($script:W.Window.WindowState -eq 'Maximized') { $t } else { 0 })) })
     $w.add_PreviewKeyDown({ param($s, $e)
         if ($e.Key -ne 'Escape') { return }
-        if ($script:W.Busy) { $e.Handled = $true } elseif ((Get-El 'About').IsVisible) { Hide-STWindowAbout; $e.Handled = $true } elseif ($script:W.Sheet) { Close-Sheet 'no'; $e.Handled = $true } elseif ($script:W.Review) { Close-STReview $script:W.Review; $e.Handled = $true }
+        if ($script:W.Busy) { $e.Handled = $true } elseif ((Get-El 'About').IsVisible -and (Get-El 'About').IsHitTestVisible) { Hide-STWindowAbout; $e.Handled = $true } elseif ($script:W.Sheet) { Close-Sheet 'no'; $e.Handled = $true } elseif ($script:W.Review) { Close-STReview $script:W.Review; $e.Handled = $true }
     })
     $w.add_Closing({ param($s, $e)
         if ($script:W.Busy) { $e.Cancel = $true }                                                                             # finish first
@@ -433,18 +433,35 @@ function Show-STWindowAbout {
     (Get-El 'AboutNote').Text = if ($data -and $data.LockActive) { 'The network is off right now: links work after you restore it.' } else { '' }
     Set-Shown (Get-El 'AboutNote') ([bool](Get-El 'AboutNote').Text)
     $a = Get-El 'About'; $script:W.FocusBefore = [Windows.Input.Keyboard]::FocusedElement
-    $a.Visibility = 'Visible'
+    # Opened again while it is still closing: go on from where it is, not from the start.
+    $from = 0; $y = -40; if ($a.IsVisible) { $from = $a.Opacity; $y = (Get-El 'AboutCard').RenderTransform.Y }
+    $a.IsHitTestVisible = $true; $a.Visibility = 'Visible'
     if (Test-Animated) {
         $ms = [Windows.Duration][TimeSpan]::FromMilliseconds(240); $ease = New-Object Windows.Media.Animation.CubicEase; $ease.EasingMode = 'EaseOut'
-        $move = New-Object Windows.Media.Animation.DoubleAnimation -40, 0, $ms; $move.EasingFunction = $ease
-        $a.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0, 1, $ms))
+        $move = New-Object Windows.Media.Animation.DoubleAnimation $y, 0, $ms; $move.EasingFunction = $ease
+        $a.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation $from, 1, $ms))
         (Get-El 'AboutCard').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $move)
-    }
+    } else { Stop-AboutAnimation }
     $a.UpdateLayout(); [void](Get-El 'AboutClose').Focus()
 }
 
+function Stop-AboutAnimation {
+    (Get-El 'About').BeginAnimation([Windows.UIElement]::OpacityProperty, $null)
+    (Get-El 'AboutCard').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $null)
+}
 function Hide-STWindowAbout {
-    Set-Shown (Get-El 'About') $false
+    <# Leaves the way it came, only faster. While it fades it takes no clicks and no Esc any more. #>
+    $a = Get-El 'About'
+    if ($a.Visibility -ne 'Visible' -or -not $a.IsHitTestVisible) { return }
+    $a.IsHitTestVisible = $false
+    if (Test-Animated) {
+        $ms = [Windows.Duration][TimeSpan]::FromMilliseconds(150); $ease = New-Object Windows.Media.Animation.CubicEase; $ease.EasingMode = 'EaseIn'
+        $move = New-Object Windows.Media.Animation.DoubleAnimation -30, $ms; $move.EasingFunction = $ease
+        $fade = New-Object Windows.Media.Animation.DoubleAnimation 0, $ms
+        $fade.add_Completed({ if (-not (Get-El 'About').IsHitTestVisible) { Set-Shown (Get-El 'About') $false; Stop-AboutAnimation } })      # not if it was opened again
+        (Get-El 'AboutCard').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $move)
+        $a.BeginAnimation([Windows.UIElement]::OpacityProperty, $fade)
+    } else { Set-Shown $a $false; Stop-AboutAnimation }
     $f = $script:W.FocusBefore; $script:W.FocusBefore = $null
     if ($f -is [Windows.UIElement] -and $f.IsVisible -and $f.IsEnabled) { [void]$f.Focus() }
 }

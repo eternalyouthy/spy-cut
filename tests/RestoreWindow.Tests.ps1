@@ -142,6 +142,7 @@ Describe 'Restore window: About' {
         Click $ui 'AboutBtn'; (El $ui 'About').Visibility | Should Be 'Visible'; (El $ui 'AboutVersion').Text | Should Be 'Version 1.2.3'; (El $ui 'AboutNote').Visibility | Should Be 'Collapsed'
         (@(Texts (El $ui 'About')) -join ' ') | Should Match 'does not update itself'
         Click $ui 'AboutClose'; (El $ui 'About').Visibility | Should Be 'Collapsed'
+        Click $ui 'AboutBtn'; (El $ui 'About').Visibility | Should Be 'Visible'; (El $ui 'About').IsHitTestVisible | Should Be $true; Click $ui 'AboutClose'
     }
     It 'opens only the three fixed pages, and shows the address when there is no browser to ask' {
         $ui = New-Ui (New-Data); Click $ui 'AboutBtn'; (El $ui 'AboutNote').Text | Should Match 'network is off'
