@@ -1298,7 +1298,7 @@ function Test-STSystemBoxDue {
         At most one message box per kind of system alert and hour (numbers in the title do not make a new kind),
         across processes: the watchdog is a new one every 5 minutes. Records the box when it is due.
     #>
-    param([Parameter(Mandatory)][string]$Title, [datetime]$Now = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$Title, [datetime]$Now = [datetime]::UtcNow, [int]$Minutes = 60)
     $file = Join-Path (Get-STPaths).Data 'alert-boxes.json'
     $key = [regex]::Replace($Title, '\d+', '#')
     $keep = [ordered]@{}; $due = $true
@@ -1307,7 +1307,7 @@ function Test-STSystemBoxDue {
         if ($j) {
             foreach ($p in $j.PSObject.Properties) {
                 $age = try { ($Now - [datetime]::Parse([string]$p.Value, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes } catch { 1e9 }
-                if ($age -ge 0 -and $age -lt 60) { $keep[$p.Name] = [string]$p.Value; if ($p.Name -eq $key) { $due = $false } }
+                if ($age -ge 0 -and $age -lt 60) { $keep[$p.Name] = [string]$p.Value; if ($p.Name -eq $key -and $age -lt $Minutes) { $due = $false } }
             }
         }
     } catch { }
@@ -1324,17 +1324,22 @@ function Write-STSystemAlert {
         that is how the Restore window tells them apart) with a copy per logged-on user, an event log entry and a
         rate-limited message box, as far as the caller enabled those outputs. -Health: something changed that
         weakens the protection, without a sign of tampering. -NoBox: the user has already been shown one.
+        -Signal: also remember it as a sign of tampering with that thing (audit, tasks, ...; D62). -Kind, -Advice,
+        -BoxExtra, -BoxMinutes: for the alerts of SelfDefense.psm1, which remembers the sign itself.
     #>
-    param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @(), [switch]$Health, [switch]$NoBox)
+    param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @(), [switch]$Health, [switch]$NoBox, [string]$Signal, [string]$Kind, [string[]]$Advice, [string]$BoxExtra, [int]$BoxMinutes = 60)
+    if ($Signal) { $Kind = "tamper-$Signal"; Add-STTamperSignal -Kind $Kind -Cause $Signal }
     $base = Get-STNewReportBase ([datetime]::UtcNow)
     $txt = "$base.txt"
     Assert-STRuntimePath $txt
     $dir = Split-Path -Parent $txt
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $body = @("SpyCut ALERT  (tamper / health)", ('=' * 78), '', $Title, '') + ($Details | ForEach-Object { "  - $_" }) +
-            $(if ($Health) { @('', 'This is about SpyCut''s own protection, not a detected theft.') }
+            $(if ($Advice) { @('') + $Advice }
+              elseif ($Health) { @('', 'This is about SpyCut''s own protection, not a detected theft.') }
               else { @('', 'If you did not change SpyCut yourself, something on this PC is trying to disable it.',
-                       'Run a full Microsoft Defender Offline scan. Reinstall SpyCut afterwards.') })
+                       'Run a full Microsoft Defender Offline scan. Reinstall SpyCut afterwards.') }) +
+            $(if ($Kind) { @('', "Kind: $Kind") } else { @() })
     $text = $body -join "`r`n"
     [IO.File]::WriteAllText($txt, $text, (New-Object Text.UTF8Encoding($true)))
     Write-STLog ALERT "$Title $(($Details -join '; '))"
@@ -1353,9 +1358,9 @@ function Write-STSystemAlert {
     if ($script:MessageBoxEnabled -and -not $NoBox) {
         try {
             $active = @([SpyCut.Core.Sessions]::List() | Where-Object { $_.State -eq 'Active' })
-            if ($active.Count -and (Test-STSystemBoxDue -Title $Title)) {
+            if ($active.Count -and (Test-STSystemBoxDue -Title $Title -Minutes $BoxMinutes)) {
                 $boxTitle = if ($Health) { 'SpyCut: your protection changed' } else { 'SpyCut: something interfered with SpyCut' }
-                $why = if ($Health) { '' } else { 'If you did not do this yourself, something on this PC may be trying to disable SpyCut: run a Microsoft Defender Offline scan.' }
+                $why = if ($Health) { '' } else { "$(if ($BoxExtra) { "$BoxExtra`n`n" })If you did not do this yourself, something on this PC may be trying to disable SpyCut: run a Microsoft Defender Offline scan$(if ($Advice) { ' and change your passwords from another device' })." }
                 $m = "$Title`n`n$(if ($why) { "$why`n`n" })Details: '$(Get-STReportFolderName)' on your Desktop, $(Split-Path -Leaf $txt)"
                 foreach ($s in $active) { [void][SpyCut.Core.Sessions]::SendMessage($s.SessionId, $boxTitle, $m) }
             }
@@ -1369,4 +1374,4 @@ Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-S
     ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
-    ConvertFrom-STGuardAttempt, Add-STLockdownAttempt, Format-STBytes, ConvertFrom-STLeak, Update-STIncidentNetwork, Get-STLeakVerdict, Get-STLeakText
+    ConvertFrom-STGuardAttempt, Add-STLockdownAttempt, Format-STBytes, Format-STOneLine, ConvertFrom-STLeak, Update-STIncidentNetwork, Get-STLeakVerdict, Get-STLeakText

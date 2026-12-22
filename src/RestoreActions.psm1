@@ -8,7 +8,7 @@
 #>
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-foreach ($m in 'Common', 'Discovery', 'Lockdown', 'Quarantine', 'Response', 'Restore', 'Learning') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }
+foreach ($m in 'Common', 'Discovery', 'Lockdown', 'Quarantine', 'Response', 'Restore', 'Learning', 'SelfDefense') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }
 
 function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
 
@@ -36,8 +36,9 @@ function Get-STRestoreData {
         Recorded = $active
         LockSince = [string](Get-Prop $l 'startedUtc')
         LockIds = @(Get-Prop $l 'incidents' @() | Where-Object { $_ } | ForEach-Object { [string]$_ })
-        Mode = ''; Version = ''; Learning = $null; Progress = $null
+        Mode = ''; Version = ''; Learning = $null; Progress = $null; Sensors = $null
     }
+    try { $d.Sensors = Read-STSensorStatus } catch { Write-STLog WARN "restore window: sensor status not read: $_" }
     try { $c = Read-STJson $paths.Config; $d.Mode = [string](Get-Prop $c 'mode'); $d.Version = [string](Get-Prop $c 'version') } catch { Write-STLog WARN "restore window: config.json unreadable: $_" }
     $d.Learning = Read-STLearning
     if ($d.Learning) { $d.Progress = Get-STLearningProgress $d.Learning }

@@ -283,7 +283,8 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   anything in it (the watcher runs code from it as SYSTEM). Users can read the code
   (`app\`, with `app\bin\SpyCut.Core.dll` compiled locally from `src\Core\*.cs`) and
   `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`), which are public anyway.
-  `data\` (config, state, signature cache, heartbeat, the list of learned programs), `logs\`, `reports\` (every user's
+  `data\` (config and its approved copy, state, signature cache, heartbeats, signs of tampering of the last day, a small
+  test file, the list of learned programs), `logs\`, `reports\` (every user's
   incidents) and `quarantine\` are closed to users. `user-reports\<SID>\` holds each user's
   copy of the reports, readable by that user only, opened by the `SpyCut reports` shortcut
   on their Desktop. The watchdog checks this layout every 5 minutes and puts it back; it
@@ -414,12 +415,58 @@ visible. An attacker with administrator rights who targets SpyCut specifically c
 the watcher, add a higher-priority WFP permit of their own, or run SpyCut's own restore
 script. Nothing that runs on the same PC can be final against that (see the threat model).
 
+### If SpyCut itself was stopped
+
+A healthy PC has no reason to stop SpyCut. If something kills it, freezes it or blinds it, the most
+likely explanation is malware that knows about SpyCut. So being stopped is itself an alert: a message
+box and a report on your Desktop.
+
+**What to do if you see "Something other than SpyCut stopped SpyCut":**
+
+1. Did you end it yourself (Task Manager, Task Scheduler, a "cleaner" tool)? Then nothing is wrong.
+2. Otherwise run a Microsoft Defender Offline scan.
+3. Change your passwords from **another** device and end the other sessions of your messengers and accounts.
+4. If the scan finds something, or the alert comes back: consider reinstalling Windows.
+
+The report names the last sign of life and the commands and programs that ran around that time.
+
+**What raises the alert**
+
+* The watcher was ended or frozen. SpyCut writes down a reason before every stop of its own (update,
+  uninstall, daily restart) and recognises a shutdown or restart of Windows, sleep and its own crashes. Only a
+  stop without any of these is an alert. The watchdog looks every 5 minutes and starts the watcher again;
+  Windows itself often does so after a minute.
+* A sensor went blind. Every 10–20 minutes (and after every start and after sleep) SpyCut starts a small test
+  process that reads a file of SpyCut's own, sends 16 bytes from this PC to itself and asks for a name without
+  using the network. Nothing leaves the PC. If the watcher does not see all of it twice in a row, it repairs what
+  it can, tests again and tells you the result. This also catches an event log that still "runs" but records nothing.
+* Something else stopped SpyCut's network accounting, or turned the watchdog off.
+* `config.json` (the mode and the trusted programs) was changed by anything but SpyCut. The change is undone.
+  This includes edits by hand: use the Restore window, or run `install.ps1` again with other parameters.
+
+**When the network is cut.** Not for the first stop. In Armed mode it is cut if SpyCut is stopped or blinded
+again within 30 minutes, if that comes together with another sign of tampering, or if the watcher cannot be
+started again. You get it back as after any alert. `install.ps1 -LockdownOnStop always` cuts it at the first
+time, `never` only alerts. A crash of SpyCut itself is only logged; more than one in 30 minutes is reported.
+
+**The status line.** `status.ps1` and the Restore window say when the sensors were last seen working:
+
+> Sensors verified at 14:32: file reads, process starts, network accounting
+
+Yellow means not verified for more than an hour, red that a sensor or the watcher does not work. SpyCut never
+says that your PC is clean: it can only say that it is able to see, and what it saw.
+
+**The limit.** No program on Windows can be made unbeatable by malware with administrator rights. A program
+written specifically against SpyCut can still freeze it and fake its signs of life, or forge the announcement of a
+change. This makes the generic ways loud, not every way impossible. The signature cache and the catalog
+(`targets.json`) are protected by the folder's permissions only.
+
 ### How detection works
 
 1. Windows writes Security event 4663 when a process reads an audited file. By default
    Windows hands Security events to subscribers in batches, up to about a second late. The
    watcher asks Windows to hand them over every 100 ms (an ETW flush; no setting is changed,
-   `response.securityLogFlushMs` in `config.json`, 0 turns it off). That cuts the time from
+   `install.ps1 -SecurityLogFlushMs 0` turns it off). That cuts the time from
    the read to the kill from about 0.9 s to a median under 0.1 s on an idle CI runner (p95
    up to about 0.25 s, see [Measurements](#measurements)); a busy desktop will be slower.
 2. The watcher subscribes to those events through a small C# shim. It filters every event
@@ -447,8 +494,9 @@ script. Nothing that runs on the same PC can be final against that (see the thre
    * the audit policy and the tasks.
 
    It writes a tamper report and shows a message box (at most one per kind and hour) when
-   something was removed, and restarts the watcher if its
-   heartbeat stops. It also restarts the watcher every 24 h as a precaution.
+   something was removed. It starts a stopped or frozen watcher again and reports it (see
+   [If SpyCut itself was stopped](#if-spycut-itself-was-stopped)), and restarts the watcher
+   every 24 h as a precaution.
 
 ### What it looks for
 
@@ -528,35 +576,9 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
 | 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
-| 5 | [Alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
-| v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
+| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
+| v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon | |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
-
-### Planned before v1.0: if SpyCut itself is stopped
-
-A healthy PC has no reason to stop SpyCut. If something kills it, freezes it or quietly
-blinds it, the most likely explanation is malware that knows about SpyCut. That is worth
-knowing at once, even if the malware got away with something: you can then clean the PC
-(Microsoft Defender Offline scan, or reinstall Windows) and change your passwords from
-another device. Today the watchdog only restarts a stopped watcher and logs it. Planned:
-
-* **Stopped or frozen = alert.** SpyCut records a reason whenever it stops for its own
-  reasons (planned restart, update, shutdown, sleep, its own crash). Any other stop or freeze
-  shows a message and writes a report. If it happens again soon, or together with other
-  tampering, the network is cut too.
-* **Self-tests.** Every 10–20 minutes SpyCut makes a harmless file read, process start and
-  local network request of its own and checks that it saw all three. A program that leaves
-  SpyCut running but cuts off what it can see (for example by stopping the Windows event log
-  from recording) is caught this way.
-* **Settings guarded.** A change to SpyCut's settings or allow-list that was not made through
-  SpyCut itself is reported and undone.
-* **An honest status line.** SpyCut never says "no threats" or "your PC is clean". It says
-  when its sensors were last verified: "Protection verified 14:32 — file reads ✓, process
-  starts ✓, network ✓", and warns when that is old or something failed.
-
-Limit: no program running on Windows can be made unbeatable by malware with administrator
-rights. A program written specifically against SpyCut could still freeze it and fake its
-signs of life. This makes the generic ways loud, not every way impossible.
 
 ### Planned: install recording (v1.2)
 

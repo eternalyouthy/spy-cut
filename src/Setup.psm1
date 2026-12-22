@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '0.9.0'
+$script:Version = '0.10.0'
 
 function Get-STVersion { $script:Version }
 
@@ -45,7 +45,7 @@ function Set-STConfigCore {
     $p = (Get-STPaths).Config
     Invoke-STLocked {
         $c = Read-STJson $p
-        if ($c) { $c | Add-Member -NotePropertyName core -NotePropertyValue ([pscustomobject]$Core) -Force; Save-STJson -InputObject $c -Path $p -Depth 16 }
+        if ($c) { $c | Add-Member -NotePropertyName core -NotePropertyValue ([pscustomobject]$Core) -Force; Save-STConfig -Config $c -By 'install' }
     }
 }
 
@@ -76,12 +76,14 @@ function Invoke-STDiscoveryPass {
     $accepted = @()
     $userWl = @()
     $response = $null
+    $selfDefense = [pscustomobject]@{ lockdownOnStop = 'repeat' }
     if ($Previous) {
         $wl = if ($Previous.PSObject.Properties['whitelist']) { $Previous.whitelist } else { $null }
         if ($wl -and $wl.PSObject.Properties['acceptedReaders']) { $accepted = @($wl.acceptedReaders) }
         if ($wl -and $wl.PSObject.Properties['user']) { $userWl = @($wl.user) }
         if ($Previous.PSObject.Properties['mode']) { $Mode = $Previous.mode }
         if ($Previous.PSObject.Properties['response']) { $response = $Previous.response }
+        if ($Previous.PSObject.Properties['selfDefense'] -and $Previous.selfDefense) { $selfDefense = $Previous.selfDefense }
     }
     if (-not $response) {
         $response = [pscustomobject][ordered]@{ killAncestors = $true; maxAncestorKill = 1; quarantine = $true; keepRdpFromLan = $false; firewallRules = @(); restoreShortcut = ''; securityLogFlushMs = 100 }
@@ -99,6 +101,7 @@ function Invoke-STDiscoveryPass {
         updatedUtc    = [datetime]::UtcNow.ToString('o')
         core          = $null
         response      = $response
+        selfDefense   = $selfDefense
         whitelist     = [pscustomobject]@{ acceptedReaders = $accepted; user = $userWl }
         unknownAntivirus = @(Get-STUnknownAntivirus -Catalog $catalog)
         discovery     = $disc

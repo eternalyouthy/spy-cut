@@ -191,6 +191,14 @@ function Update-STWindowData {
         (Get-El 'HeroTitle').Text = 'Your network is not blocked by SpyCut'
         (Get-El 'HeroText').Text = 'There is nothing to turn back on. Past alerts are listed under Alerts.'
     }
+    $sensors = Get-Prop $Data 'Sensors'
+    Set-Shown (Get-El 'SensorLine') ([bool]$sensors)
+    if ($sensors) {
+        (Get-El 'SensorText').Text = [string]$sensors.Text
+        (Get-El 'SensorLine').ToolTip = [string]$sensors.Detail
+        Set-Colour (Get-El 'SensorDot') ([Windows.Shapes.Shape]::FillProperty) $(switch ([string]$sensors.Level) { 'ok' { 'Ok' } 'failed' { 'Err' } default { 'Warn' } })
+        Set-Colour (Get-El 'SensorText') ([Windows.Controls.TextBlock]::ForegroundProperty) $(switch ([string]$sensors.Level) { 'ok' { 'Muted' } 'failed' { 'Err' } default { 'Warn' } })
+    }
     Set-Shown (Get-El 'Wire') $true; Set-Shown (Get-El 'WireOff') $off; Set-Shown (Get-El 'WireOn') (-not $off)
     Set-Shown (Get-El 'OffArea') $off; Set-Shown (Get-El 'CalmArea') (-not $off)
     Set-Shown (Get-El 'RestoreBtn2') $off

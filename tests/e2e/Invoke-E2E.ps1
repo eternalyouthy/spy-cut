@@ -173,7 +173,7 @@ try {
     Invoke-STLocked {
         $c = Read-STJson $paths.Config
         $c.response | Add-Member -NotePropertyName lockdownTestNetOnly -NotePropertyValue $true -Force
-        Save-STJson -InputObject $c -Path $paths.Config -Depth 12
+        Save-STConfig -Config $c -By 'e2e'
     }
     $wo = New-Object SpyCut.Core.WfpOptions; $wo.TestNetOnly = $true
 
@@ -261,12 +261,13 @@ try {
         $temps.Add($dir)
         $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
         $t = Invoke-Trial -N $n -Exe $exe
-        Check $t.read "trial ${n}: the read happened"
         Check $t.killed "trial ${n}: process killed ($($t.killMs) ms after the read)"
         Check $t.blocked "trial ${n}: lockdown rules enabled ($($t.blockMs) ms after the read)"
         Check (([SpyCut.Core.Wfp]::Query($wo)).Missing.Count -eq 0) "trial ${n}: WFP block filters in place (TEST-NET scope)"
         $q = Wait-Quarantine $exe
         $rep = @(Get-STAlertHistory | Where-Object { [string]::Equals($_.image, $exe, 'OrdinalIgnoreCase') })
+        # Killed before it could write its mark? Then SpyCut's own report is the proof that it had read the file.
+        Check ($t.read -or $rep.Count -ge 1) "trial ${n}: the read happened$(if (-not $t.read) { ' (killed before it could note the time)' })"
         Check ($rep.Count -ge 1 -and $rep[0].armed) "trial ${n}: report written (Armed)"
         $qInfo = if ($rep.Count) { (@($rep[0].quarantine) | ForEach-Object { "$($_.status): $($_.reason) [$((@($_.steps)) -join '; ')] sig=$($_.signature)" }) -join ' / ' } else { 'no report' }
         Check ($null -ne $q -and $q.inQuarantine) "trial ${n}: image quarantined ($qInfo)"
@@ -428,6 +429,7 @@ public sealed class E2ESink
     $old = Read-STJson $hbPath
     Check ($old -and [int64]$old.lastRecordId -gt 0) 'heartbeat remembers the last record (the restart replays a backlog)'
     $reportsBefore = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json' | ForEach-Object { $_.Name })
+    Set-STStopReason planned 'e2e'
     Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'
     $restarted = Wait-For { $h = Read-STJson $hbPath; $h -and [string]$h.pid -ne [string]$old.pid -and $h.mode -eq 'Armed' } 60000
     Check $restarted 'watcher restarted'
@@ -575,7 +577,7 @@ public sealed class E2ESink
     Invoke-STLocked {
         $c = Read-STJson $paths.Config
         $c.response | Add-Member -NotePropertyName lockdownTestNetOnly -NotePropertyValue $true -Force
-        Save-STJson -InputObject $c -Path $paths.Config -Depth 12
+        Save-STConfig -Config $c -By 'e2e'
     }
     function Wait-Mode([string]$Mode) {
         Wait-For { $h = $null; try { $h = Read-STJson $hbPath } catch { }; $h -and $h.mode -eq $Mode -and [bool]$h.learning -eq ($Mode -eq 'Learn') -and $h.targets -gt 0 -and $h.lockdownGuard -and [bool]$h.lockdownGuard.testNetOnly -and [bool]$h.lockdownGuard.running } 100000

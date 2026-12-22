@@ -31,6 +31,13 @@
     Test  = detect, report, alert; no kill, no lockdown, no quarantine. Learns nothing.
     A reinstall keeps the current mode. A first install without -Mode asks how long to learn, and offers to
     skip learning and start in Armed mode.
+.PARAMETER SecurityLogFlushMs
+    How often the watcher asks Windows to hand over new Security events (default 100 ms; 0 = never, then a reaction
+    takes up to a second longer).
+.PARAMETER LockdownOnStop
+    When SpyCut itself is stopped or blinded in Armed mode: 'repeat' (default) cuts the network if that happens again within
+    30 minutes, comes with other tampering, or the watcher cannot be started again; 'always' at the first time; 'never' only
+    alerts. A reinstall without this parameter keeps the setting.
 .PARAMETER LearnDays
     How long Learn mode runs before SpyCut asks for the review: 1 to 60 days, or 0 = automatic (7 days if
     the last 3 brought nothing new, at most 14). Means -Mode Learn. Without it a reinstall keeps the length.
@@ -69,6 +76,8 @@ param(
     [ValidateRange(0, 60)][int]$LearnDays,
     [switch]$KeepRdpFromLan,
     [switch]$NoQuarantine,
+    [ValidateSet('repeat', 'always', 'never')][string]$LockdownOnStop,
+    [ValidateRange(-1, 60000)][int]$SecurityLogFlushMs = -1,
     [ValidateRange(0, 3)][int]$MaxAncestorKill = -1,
     [switch]$DryRun,
     [switch]$Describe,
@@ -182,6 +191,7 @@ $runningWatcher = Get-STTask 'Watcher'
 if ($runningWatcher) {
     Write-Step 'Stopping the running watcher (upgrade / reinstall)'
     $watcherStopped = ($runningWatcher.State -eq 4)
+    Set-STStopReason install          # a stop nobody announced is reported as an attack (D62)
     Stop-STTask 'Watcher'
     for ($i = 0; $i -lt 40 -and (Get-STTask 'Watcher').State -eq 4; $i++) { Start-Sleep -Milliseconds 250 }
 }
@@ -268,6 +278,8 @@ $cfg | Add-Member -NotePropertyName installedUtc -NotePropertyValue $(if ($previ
 $resp = $cfg.response
 if ($PSBoundParameters.ContainsKey('KeepRdpFromLan')) { $resp.keepRdpFromLan = [bool]$KeepRdpFromLan }
 if ($PSBoundParameters.ContainsKey('NoQuarantine')) { $resp.quarantine = -not $NoQuarantine }
+if ($SecurityLogFlushMs -ge 0) { $resp | Add-Member -NotePropertyName securityLogFlushMs -NotePropertyValue $SecurityLogFlushMs -Force }
+if ($LockdownOnStop) { $cfg | Add-Member -NotePropertyName selfDefense -NotePropertyValue ([pscustomobject]@{ lockdownOnStop = $LockdownOnStop }) -Force }
 if ($MaxAncestorKill -ge 0) { $resp.maxAncestorKill = $MaxAncestorKill; $resp.killAncestors = $MaxAncestorKill -gt 0 }
 
 Write-Step 'Remote access check (a lockdown cuts the network)'
@@ -360,7 +372,7 @@ try {
 
 # ---------------------------------------------------------------- arming
 $armResult = Invoke-STLocked {
-    Save-STJson -InputObject $cfg -Path $paths.Config
+    Save-STConfig -Config $cfg -By 'install'
     Export-STSigCache -Cache $cache -Path $paths.SigCache
 
     if ($previous -or [IO.File]::Exists($paths.State)) { [void](Repair-STState); $state = Open-STState }      # lost or damaged: a new one that knows it
@@ -410,6 +422,8 @@ Write-Step 'Registering scheduled tasks (Watcher, Watchdog, Rediscover) and star
 Register-STTasks -AppDir $paths.App
 $learning = $null
 try { if ($Mode -eq 'Learn') { if ($setLearnDays) { Set-STLearningDays $LearnDays }; $learning = Start-STLearning } else { Stop-STLearning; $learning = Read-STLearning } } catch { Write-Warn "learning log: $($_.Exception.Message)" }
+# What an earlier installation remembered about tampering must not cut the network of the new one.
+foreach ($f in 'tamper.json', 'crash.json') { Remove-Item -LiteralPath (Join-Path $paths.Data $f) -Force -ErrorAction SilentlyContinue }
 $startRequested = [datetime]::UtcNow.AddSeconds(-2)       # only a watcher started from here on counts (not one from before a reinstall)
 Start-STTask 'Watcher'
 $hbPath = Get-STHeartbeatPath

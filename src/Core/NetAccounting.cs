@@ -228,6 +228,25 @@ namespace SpyCut.Core
             }
         }
 
+        /// <summary>Did this process send anything since then? (self-test)</summary>
+        public bool HasSend(int pid, DateTime sinceUtc)
+        {
+            long since = sinceUtc.Ticks;
+            lock (_lock) foreach (var kv in _flows) if (kv.Key.Pid == pid && kv.Value.Buckets.Last != null && kv.Value.Buckets.Last.Value.Last >= since) return true;
+            return false;
+        }
+
+        /// <summary>Did this process ask for this name? (self-test)</summary>
+        public bool HasName(int pid, string name)
+        {
+            lock (_lock)
+            {
+                List<DnsEntry> l;
+                if (_dns.TryGetValue(pid, out l)) foreach (var e in l) if (string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+        }
+
         public void Evict(DateTime nowUtc)
         {
             lock (_lock)
@@ -664,6 +683,10 @@ namespace SpyCut.Core
         public readonly NetRing Ring = new NetRing();
         public readonly NetTrace Trace;
         public long Restarts, Analyses;
+        /// <summary>How often the running session ended without us stopping it: only another program does that.</summary>
+        public long Interruptions;
+        bool _wasRunning;                 // before the loop starts, then only on its thread
+        volatile bool _renew;
         public string LastError;
         Thread _thread;
         readonly ManualResetEvent _stop = new ManualResetEvent(false);
@@ -679,10 +702,14 @@ namespace SpyCut.Core
         {
             bool ok = Trace.Start();
             if (!ok) LastError = Trace.Error;
+            _wasRunning = ok;
             _thread = new Thread(Loop) { IsBackground = true, Name = "SpyCut.NetCare" };
             _thread.Start();
             return ok;
         }
+
+        /// <summary>Asks for a new session: it runs, but the self-test sees nothing arrive.</summary>
+        public void Renew() { _renew = true; }
 
         void Loop()
         {
@@ -694,6 +721,8 @@ namespace SpyCut.Core
                 {
                     var now = DateTime.UtcNow;
                     Ring.Evict(now);
+                    if (_renew) { _renew = false; _wasRunning = false; Trace.Stop(); next = now; }
+                    if (_wasRunning && !Trace.Running) { _wasRunning = false; Interlocked.Increment(ref Interruptions); }
                     if (Trace.Running)
                     {
                         NoteLost(now, Trace.Lost());
@@ -702,7 +731,7 @@ namespace SpyCut.Core
                     else if (now >= next)
                     {
                         if (Trace.Error != null) LastError = Trace.Error;
-                        if (Trace.Start()) { Interlocked.Increment(ref Restarts); lock (_lost) _lost.Clear(); }
+                        if (Trace.Start()) { _wasRunning = true; Interlocked.Increment(ref Restarts); lock (_lost) _lost.Clear(); }
                         else LastError = Trace.Error;
                         wait = Math.Min(600, wait * 2);
                         next = DateTime.UtcNow.AddSeconds(wait);

@@ -82,6 +82,7 @@ D49 (when one app may read another app's data).
 
 **Keeping the tool itself safe**
 
+* [D62](#d62-being-stopped-or-blinded-is-an-alert) Being stopped or blinded is an alert
 * [D4](#d4--install-folder-layout-and-acl) Install folder layout and ACL
 * [D42](#d42--users-may-read-the-install-folder-nobody-else-may-change-it) Users may read the install folder; nobody else may change it
 * [D5](#d5--runtime-data-can-never-be-written-into-the-repository) Runtime data can never be written into the repository
@@ -1481,7 +1482,7 @@ D47 decided what to record and what never to record. Building it settled the res
   say it. A marker event of our own shows when all earlier events have arrived (about 0.1 s, at most 1 s).
 * **The session is repaired by the watcher itself.** If another program stops it, it starts again after a few seconds, less often each time it fails.
   A session left over from a killed watcher is replaced at the start, and uninstall stops it. The watchdog only logs
-  that it is down; an alert for a blinded sensor belongs to the planned self-tests.
+  that it is down; an alert for a blinded sensor comes from the self-tests (D62).
 * **DNS names and paths are untrusted text.** Line breaks and invisible characters are replaced, so a name cannot forge a line
   of the report.
 
@@ -1490,6 +1491,49 @@ killed in the middle of sending; no event was lost at 116 MB/s.
 
 Known gaps: traffic of WSL, virtual machines and raw sockets is not attributed to a program; a file copied to a network share is sent by the
 Windows kernel, not by the program (it appears among the other senders); a stealer that makes another program send its data is not seen.
+
+## D62: Being stopped or blinded is an alert
+
+Until 0.9.0 the watchdog restarted a stopped watcher and wrote a log line. But silence is what malware that knows about
+SpyCut would aim for, so SpyCut now treats its own silence as a finding (`src/SelfDefense.psm1`, `src/Core/SelfTest.cs`).
+
+* **A stop needs a reason.** Everything in SpyCut that stops the watcher writes the reason to `state.json` first. When a run is
+  over, the watchdog or the next watcher judges it once (whoever comes first): an announced stop, a crash note, or a shutdown in the
+  System log explains it; anything else is an alert. A reason counts only if the run really ended then: the last heartbeat may be at
+  most 90 s younger than the note, and the note not older than the run.
+* **False alarms were the main risk**, so the doubtful cases are decided one by one. Sleep does not count as silence (the age of a
+  heartbeat is measured in time awake). A restart is explained by the first shutdown event within 5 minutes of the last sign of life,
+  counted from the last resume; a shutdown that was requested earlier may take as long as it likes (updates). No shutdown
+  event at all means a power failure. Shutdown with Fast Startup keeps the time since boot, and is recognised by its events. If
+  a shutdown has just been requested, the watchdog waits a minute: a real one ends the watchdog, too.
+  A watcher killed long before the shutdown is still reported after the next start.
+* **Restart first, then ask.** The watchdog starts the watcher again before it collects evidence (process starts from the Security log
+  around that time). A frozen process is ended, not resumed: whoever froze it can do so again.
+* **The network is not cut for one stop**, because a user can end a process, too. It is cut in Armed mode if the watcher does not
+  come back, or if two different signs come within 30 minutes and at least one of them is a stop, a freeze or a blinded sensor. The same
+  thing noticed twice within 2 minutes is one sign. Nothing from before the last restore counts, or the network would be
+  cut again right after the user got it back. Crashes never count: they are our fault.
+* **Self-test of the whole chain.** Checking that the service runs and the policy is on does not show that events arrive. A
+  process of our own reads a file with our audit entry, sends a UDP packet to itself on the loopback address and asks for a
+  `.localhost` name with "no wire query", which Windows still records. It is recognised by process ID and start time, never by name:
+  reads of the test file by anyone are neither an alert nor an exemption for anything else.
+  Two misses, then a repair, then a third test decide. A test that could not run (busy PC, sleep), or whose
+  events come late, says nothing about the sensors. A sensor that never worked on this PC is reported as such, not as tampering.
+* **`config.json` has one writer.** `Save-STConfig` announces the hash in `state.json`, writes an approved copy, then the file. A
+  text that was not announced is replaced by the approved one before the watcher loads it. A write of our own that a
+  power failure cut off is recognised by the hash of the version before. The first run after an update approves what is there.
+* **The status line says when, not whether.** "Sensors verified at 14:32", yellow after an hour, red if something fails. A test
+  makes sure that no text of SpyCut claims a clean PC.
+
+Considered and rejected: cutting the network at the first stop (a setting for those who want it); signing `config.json` (the key would
+lie on the same PC); a second process that watches the first (two processes can be frozen as easily as one, and it does not see more
+than the watchdog); recognising the test process by its name or path (both can be copied).
+
+Known gaps: an administrator who studies SpyCut can fake a heartbeat or an announced change. The signature cache and
+`targets.json` are guarded only by the permissions of their folder. After a stop it can take up to 5 minutes until the watchdog
+notices. The watchdog repairs a changed audit policy or a removed audit entry within 5 minutes, the self-test within 20;
+reacting to the events of Windows about these changes at once is not built yet. An `emergency-restore.ps1` from before 0.10.0 does not
+announce its change of the mode, so the watcher undoes it: use the copy in `%ProgramData%\SpyCut\app`.
 
 ## Open items
 

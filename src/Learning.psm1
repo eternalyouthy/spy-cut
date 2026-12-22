@@ -285,7 +285,7 @@ function Complete-STLearningReview {
             foreach ($g in $good) { $cache[$g.Cache.path.ToLowerInvariant()] = $g.Cache }
             Export-STSigCache -Cache $cache -Path $paths.SigCache
         }
-        Save-STJson -InputObject $cfg -Path $paths.Config -Depth 16
+        Save-STConfig -Config $cfg -By 'learning review'
         $x = Read-STLearning          # the watcher may have added something while the user was deciding
         if ($x) {
             $done = @($good | ForEach-Object { $_.Entry.image }); $shown = @(if ($l) { $l.candidates | ForEach-Object { [string]$_.image } })

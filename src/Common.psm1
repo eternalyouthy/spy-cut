@@ -278,6 +278,82 @@ function Test-STStateRecovered {
     return [bool]($State -and $State.PSObject.Properties['recoveredUtc'] -and $State.recoveredUtc)
 }
 
+# ------------------------------------------------------------------ why SpyCut stopped, and who changed config.json (D62)
+function ConvertTo-STUtcDate {
+    <# A date from our JSON files as UTC, or $null. #>
+    param($Value)
+    if ($null -eq $Value -or "$Value" -eq '') { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    try { return [datetime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { return $null }
+}
+
+function Set-STStopReason {
+    <#
+        Call it right BEFORE the watcher is stopped: a stop without a reason is reported as an attack. It explains a
+        stop only if the watcher really ended then (Get-STRunEnd), so an old reason excuses nothing later.
+        Never throws: a missing reason costs a false alarm, an exception here could stop an update halfway.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('planned', 'install', 'uninstall', 'watchdog', 'finished', 'failed', 'crash')][string]$Reason, [string]$Detail = '', [int]$TimeoutMs = 10000)
+    $p = (Get-STPaths).State
+    if (-not [IO.File]::Exists($p)) { return }          # never create one here: an empty state would pass for a recovered one
+    if ($Detail.Length -gt 2000) { $Detail = $Detail.Substring(0, 2000) }
+    try {
+        Invoke-STLocked -TimeoutMs $TimeoutMs {
+            $s = Open-STState
+            $s | Add-Member -NotePropertyName watcherStop -NotePropertyValue ([pscustomobject][ordered]@{ utc = [datetime]::UtcNow.ToString('o'); reason = $Reason; detail = $Detail; by = $PID }) -Force
+            Save-STJson -InputObject $s -Path $p
+        }
+    } catch { Write-STLog WARN "stop reason '$Reason' not recorded: $_" }
+}
+
+function Get-STApprovedConfigPath { Join-Path (Get-STPaths).Data 'config.approved.json' }
+
+function Get-STTextHash {
+    param([AllowEmptyString()][string]$Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash((New-Object Text.UTF8Encoding($false)).GetBytes($Text))) -replace '-', '') } finally { $sha.Dispose() }
+}
+
+function Save-STConfig {
+    <#
+        The only way SpyCut writes config.json: the change is announced in state.json first (configChange) and a copy
+        kept as the last approved version. Any other change is reported and undone (Confirm-STConfig).
+    #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$By)
+    $paths = Get-STPaths
+    $json = ConvertTo-Json -InputObject $Config -Depth 16
+    $hash = Get-STTextHash $json
+    Invoke-STLocked {
+        $s = $null
+        try { $s = Read-STJson $paths.State } catch { }
+        if ($s -is [Management.Automation.PSCustomObject]) {
+            $old = if ($s.PSObject.Properties['configChange'] -and $s.configChange) { [string]$s.configChange.sha256 } else { $null }
+            $s | Add-Member -NotePropertyName configChange -NotePropertyValue ([pscustomobject][ordered]@{ utc = [datetime]::UtcNow.ToString('o'); by = $By; sha256 = $hash; previousSha256 = $old }) -Force
+            Save-STJson -InputObject $s -Path $paths.State
+        }
+        $ap = Get-STApprovedConfigPath
+        Assert-STRuntimePath $ap; Assert-STRuntimePath $paths.Config
+        if (-not (Test-Path -LiteralPath $paths.Data)) { New-Item -ItemType Directory -Path $paths.Data -Force | Out-Null }
+        Write-STAtomicText -Path $ap -Text $json
+        Write-STAtomicText -Path $paths.Config -Text $json
+    }
+}
+
+# ------------------------------------------------------------------ signs of tampering, remembered for a while (D62)
+function Get-STTamperSignals {
+    $o = @()
+    try { $j = Read-STJson (Join-Path (Get-STPaths).Data 'tamper.json'); if ($j -and $j.PSObject.Properties['signals']) { $o = @($j.signals | Where-Object { $_ }) } } catch { }
+    return $o
+}
+
+function Add-STTamperSignal {
+    <# -Cause: what was hit (audit, network, ...). Two signals about the same thing within 2 minutes are one event. #>
+    param([Parameter(Mandatory)][string]$Kind, [string]$Cause = '', [datetime]$Utc = [datetime]::UtcNow)
+    if (-not $Cause) { $Cause = $Kind }
+    $keep = @(Get-STTamperSignals | Where-Object { $t = ConvertTo-STUtcDate $_.utc; $t -and ($Utc - $t).TotalHours -lt 24 }) + [pscustomobject][ordered]@{ utc = $Utc.ToString('o'); kind = $Kind; cause = $Cause }
+    try { Save-STJson -InputObject ([pscustomobject]@{ signals = @($keep | Select-Object -Last 100) }) -Path (Join-Path (Get-STPaths).Data 'tamper.json') } catch { Write-STLog WARN "tamper.json not written: $_" }
+}
+
 # ------------------------------------------------------------------ interpreters and copy tools
 function Test-STRespondingMode {
     <# Modes that kill, block and quarantine. Learn does so too, except for validly signed unknown readers (candidates). #>

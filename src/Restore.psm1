@@ -846,7 +846,7 @@ function Add-STFalsePositiveWhitelist {
         $cfg = Read-STJson $paths.Config
         if (-not $cfg) { throw 'config.json missing' }
         [void](Add-STUserWhitelistEntry -Config $cfg -Entry $entry)
-        Save-STJson -InputObject $cfg -Path $paths.Config -Depth 16
+        Save-STConfig -Config $cfg -By 'false positive'
         $cache = Import-STSigCache -Path $paths.SigCache
         $cache[$fi.FullName.ToLowerInvariant()] = [pscustomobject]@{
             path = $fi.FullName; lastWriteTicks = $fi.LastWriteTimeUtc.Ticks; length = $fi.Length; status = [string]$sig.Status; kind = [string]$sig.Kind

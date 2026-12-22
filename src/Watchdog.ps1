@@ -10,14 +10,16 @@
       * the pre-created lockdown firewall rules and the WFP base (recreated + alert if deleted); during a
         lockdown, whatever was undone is re-applied + alert (D51: only our restore paths end a lockdown)
       * scheduled tasks (re-registered + alert if deleted)
-      * watcher liveness (heartbeat older than 3 min -> restart) and planned restart every 24 h
+      * config.json: a change that SpyCut did not make is undone + alert (D62)
+      * watcher liveness: stopped or frozen without an announced reason -> restart + alert (D62); planned restart every 24 h
+      * several signs of tampering within 30 minutes: the network is cut (Armed mode only)
 #>
 [CmdletBinding()]
 param([switch]$Console)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Engine', 'Arming', 'Lockdown', 'Quarantine', 'Response') {
+foreach ($m in 'Common', 'Engine', 'Arming', 'Lockdown', 'Quarantine', 'Response', 'SelfDefense') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -39,7 +41,8 @@ if (Test-Path -LiteralPath $marker) {
     Write-STLog WARN ("watchdog: stale install marker ({0:N0} min, installer no longer running); checking anyway" -f $age)
     Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
 }
-$cfg = Read-STJson $paths.Config
+$cfgCheck = Confirm-STConfig
+$cfg = if ($cfgCheck.Text) { $cfgCheck.Text | ConvertFrom-Json } else { $null }
 if (-not $cfg) { Write-STLog ERROR 'watchdog: config.json missing'; exit 3 }
 $notes = New-Object System.Collections.Generic.List[string]
 function Note([string]$s) { $notes.Add($s); if ($Console) { Write-Host $s } }
@@ -52,6 +55,9 @@ try {
         catch { Note "core DLL not loaded: $_"; Import-STCore }
     } else { Import-STCore }
 } catch { Note "core not loaded: $_" }
+try { Save-STJson -InputObject (New-STRunRecord) -Path (Get-STWatchdogBeatPath) } catch { Note "watchdog heartbeat: $_" }      # the watcher checks it
+$tampered = $false
+try { $tampered = Send-STConfigAlert -Check $cfgCheck } catch { Note "config alert failed: $_" }
 
 # 1. install folder ACL
 try {
@@ -60,7 +66,7 @@ try {
         $what = @($aclProblems | Select-Object -First 10 | ForEach-Object { "$($_.Path): $($_.Problem)" })
         Set-STInstallAcl -Path $paths.Root
         if (@($aclProblems | Where-Object { $_.Danger }).Count) {
-            Write-STSystemAlert 'The permissions of the SpyCut folder were changed so that someone else could change it; they have been reset.' (@($paths.Root) + $what) | Out-Null
+            Write-STSystemAlert 'The permissions of the SpyCut folder were changed so that someone else could change it; they have been reset.' (@($paths.Root) + $what) -Signal folder | Out-Null
         } else {
             # e.g. Explorer's "Continue" button gave a user read access to a closed folder: repair quietly
             Write-STLog WARN "install folder permissions repaired: $($what -join '; ')"
@@ -72,7 +78,7 @@ try {
 try {
     if ($cfg.core -and $cfg.core.loadMode -eq 'dll') {
         $h = if (Test-Path -LiteralPath $cfg.core.dll) { (Get-FileHash -LiteralPath $cfg.core.dll -Algorithm SHA256).Hash } else { 'missing' }
-        if ($h -ne $cfg.core.sha256) { Write-STSystemAlert 'The SpyCut core DLL was modified or deleted. The watcher will refuse to load it; reinstall SpyCut.' @("expected $($cfg.core.sha256)", "found $h") | Out-Null }
+        if ($h -ne $cfg.core.sha256) { Write-STSystemAlert 'The SpyCut core DLL was modified or deleted. The watcher will refuse to load it; reinstall SpyCut.' @("expected $($cfg.core.sha256)", "found $h") -Signal dll | Out-Null }
     }
 } catch { Note "DLL check failed: $_" }
 
@@ -82,16 +88,16 @@ try {
     if (-not $a.FileSystem) {
         $v = Get-STAuditSetting (Get-STAuditGuid FileSystem)
         Set-STAuditSetting (Get-STAuditGuid FileSystem) ([int]$v -bor 1)
-        Write-STSystemAlert 'File System auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it SpyCut is blind to file reads.') | Out-Null
+        Write-STSystemAlert 'File System auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it SpyCut is blind to file reads.') -Signal audit | Out-Null
     }
     if (-not $a.ProcessCreation) {
         $v = Get-STAuditSetting (Get-STAuditGuid ProcessCreation)
         Set-STAuditSetting (Get-STAuditGuid ProcessCreation) ([int]$v -bor 1)
-        Write-STSystemAlert 'Process Creation auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it SpyCut cannot see a killed stealer being restarted.') | Out-Null
+        Write-STSystemAlert 'Process Creation auditing was turned off (e.g. with auditpol). It has been turned back on.' @('Without it SpyCut cannot see a killed stealer being restarted.') -Signal audit | Out-Null
     }
     if (-not $a.CommandLine) {
         Set-STCmdLineLogging 1
-        Write-STSystemAlert 'Command-line logging for process creation was turned off. It has been turned back on.' @() | Out-Null
+        Write-STSystemAlert 'Command-line logging for process creation was turned off. It has been turned back on.' @() -Signal audit | Out-Null
     }
     # Without "force subcategory settings", a legacy category policy (GPO, secpol) silently overrides the
     # subcategories: 4663/4688 stop although the subcategory settings above still read as on.
@@ -99,14 +105,14 @@ try {
     $sce = Get-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -ErrorAction SilentlyContinue
     if (-not $sce -or [int]$sce.SCENoApplyLegacyAuditPolicy -ne 1) {
         Set-ItemProperty -LiteralPath $lsa -Name SCENoApplyLegacyAuditPolicy -Value 1 -Type DWord
-        Write-STSystemAlert 'The "force audit policy subcategory settings" option was turned off. It has been turned back on.' @('Without it a legacy audit policy can silently stop the events SpyCut relies on.') | Out-Null
+        Write-STSystemAlert 'The "force audit policy subcategory settings" option was turned off. It has been turned back on.' @('Without it a legacy audit policy can silently stop the events SpyCut relies on.') -Signal audit | Out-Null
     }
 } catch { Note "audit policy check failed: $_" }
 
 # 3a. state.json: missing or damaged -> a new one (keeping a lockdown that is in place)
 try {
     $why = Repair-STState
-    if ($why) { Write-STSystemAlert "SpyCut's state file was lost: $why." @('A new one was written; monitoring goes on.', 'Without the old one, uninstalling cannot restore the original audit settings of Windows.') | Out-Null }
+    if ($why) { Write-STSystemAlert "SpyCut's state file was lost: $why." @('A new one was written; monitoring goes on.', 'Without the old one, uninstalling cannot restore the original audit settings of Windows.') -Signal state | Out-Null }
 } catch { Note "state repair failed: $_" }
 
 # 3b. lockdown layers: the pre-created firewall rules and our WFP provider/sublayer exist; while a lockdown is
@@ -123,14 +129,14 @@ try {
         $missing = @($opt.firewallRules | Where-Object { -not $q.ContainsKey($_) })
         if ($missing.Count) {
             [void](Install-STFirewallRules -Specs (Get-STRuleSpecsFor $opt) -Enabled:$active)
-            Write-STSystemAlert "SpyCut lockdown firewall rule(s) were deleted: $($missing -join ', '). They have been recreated$(if ($active) { ' (enabled: a lockdown is active)' } else { ' (disabled)' })." @() | Out-Null
+            Write-STSystemAlert "SpyCut lockdown firewall rule(s) were deleted: $($missing -join ', '). They have been recreated$(if ($active) { ' (enabled: a lockdown is active)' } else { ' (disabled)' })." @() -Signal lockdown-rules | Out-Null
         }
     }
     if ($opt.wfp -and -not $active) {
         $wq = [SpyCut.Core.Wfp]::Query((New-STWfpOptions $opt))
         if ($wq.Ok -and (-not $wq.ProviderPresent -or -not $wq.SubLayerPresent)) {
             $b = Install-STWfpBase
-            Write-STSystemAlert "SpyCut's network-lockdown filter base (WFP provider / sublayer) was deleted. $(if ($b.Ok) { 'It has been recreated.' } else { "It could not be recreated: $($b.Error)" })" @('Nothing was blocked: the filters themselves exist only during a lockdown.') | Out-Null
+            Write-STSystemAlert "SpyCut's network-lockdown filter base (WFP provider / sublayer) was deleted. $(if ($b.Ok) { 'It has been recreated.' } else { "It could not be recreated: $($b.Error)" })" @('Nothing was blocked: the filters themselves exist only during a lockdown.') -Signal lockdown-rules | Out-Null
         }
     }
     if ($active) {
@@ -187,7 +193,7 @@ try {
         if ($s.armed -gt 0) { Write-STLog INFO "watchdog: armed $($s.armed) new target(s)" }
         if ($s.failed -gt 0) { Write-STLog WARN "watchdog: $($s.failed) target(s) could not be armed: $(($s.errors | Select-Object -First 5) -join '; ')" }
         if ($before -ge 3 -and $s.rearmed -ge [math]::Max(3, [math]::Ceiling($before / 2))) {
-            Write-STSystemAlert "Audit settings (SACLs) were missing on $($s.rearmed) of $before monitored files at once. They have been restored." @('Apps rewriting a file lose one SACL at a time; many at once suggests deliberate removal.') | Out-Null
+            Write-STSystemAlert "Audit settings (SACLs) were missing on $($s.rearmed) of $before monitored files at once. They have been restored." @('Apps rewriting a file lose one SACL at a time; many at once suggests deliberate removal.') -Signal sacl | Out-Null
         }
     }
 } catch { Note "SACL check failed: $_" }
@@ -197,7 +203,12 @@ try {
     $missing = @('Watcher', 'Watchdog', 'Rediscover' | Where-Object { -not (Get-STTask $_) })
     if ($missing.Count -gt 0) {
         Register-STTasks -AppDir $paths.App
-        Write-STSystemAlert "SpyCut scheduled task(s) were deleted: $($missing -join ', '). They have been recreated." @() | Out-Null
+        Write-STSystemAlert "SpyCut scheduled task(s) were deleted: $($missing -join ', '). They have been recreated." @() -Signal tasks | Out-Null
+    }
+    $off = @('Watcher', 'Watchdog', 'Rediscover' | Where-Object { $t = Get-STTask $_; $t -and -not $t.Enabled })
+    if ($off.Count -gt 0) {
+        foreach ($n in $off) { (Get-STTask $n).Enabled = $true }
+        Write-STSystemAlert "SpyCut scheduled task(s) were turned off: $($off -join ', '). They have been turned on again." @('A task that is turned off does not run after the next restart of Windows.') -Signal tasks | Out-Null
     }
 } catch { Note "task check failed: $_" }
 
@@ -212,31 +223,89 @@ try {
     }
 } catch { Note "quarantine retry failed: $_" }
 
-# 6. watcher liveness
+# 6. watcher liveness (D62). Restart first, ask later: every second without a watcher counts.
 try {
-    $hb = Read-STJson (Get-STHeartbeatPath)
-    $task = Get-STTask 'Watcher'
-    $running = $task -and $task.State -eq 4
-    $age = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.utc, $null, 'RoundtripKind')).TotalSeconds } else { [double]::MaxValue }
-    $uptimeH = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind')).TotalHours } else { 0 }
-    if ($running -and $age -gt 180) {
-        # Right after a resume from sleep the heartbeat is old although the watcher is fine (this task has
-        # StartWhenAvailable and runs at once). The watcher writes one every 60 s: look again before killing it.
-        Start-Sleep -Seconds 75
-        $hb = Read-STJson (Get-STHeartbeatPath)
-        $age = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.utc, $null, 'RoundtripKind')).TotalSeconds } else { [double]::MaxValue }
-        $task = Get-STTask 'Watcher'; $running = $task -and $task.State -eq 4
-        $uptimeH = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind')).TotalHours } else { 0 }
+    $look = {
+        $h = $null; $s = $null
+        try { $h = Read-STJson (Get-STHeartbeatPath) } catch { }
+        try { $s = Read-STJson (Get-STRunPath) } catch { }
+        $t = Get-STTask 'Watcher'
+        $r = Get-STLastRun -Heartbeat $h -Start $s
+        $age = if ($r) { Get-STRunAge -Run $r -Clock (Get-STClock) -Now ([datetime]::UtcNow) } else { [double]::MaxValue }
+        [pscustomobject]@{ Heartbeat = $h; Run = $r; Age = $age
+            Condition = (Get-STWatcherCondition -Alive ([bool]($r -and (Test-STRunAlive $r))) -TaskRunning ([bool]($t -and $t.State -eq 4)) -AgeSeconds $age) }
     }
+    $restart = {
+        # Returns $true once a new run has given a sign of life.
+        param([string]$Reason, [string]$Detail)
+        $from = [datetime]::UtcNow
+        Set-STStopReason $Reason $Detail
+        Stop-STTask 'Watcher'
+        for ($i = 0; $i -lt 40 -and (Get-STTask 'Watcher').State -eq 4; $i++) { Start-Sleep -Milliseconds 250 }
+        Start-STTask 'Watcher'
+        for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep -Seconds 1
+            $n = & $look
+            if ($n.Run -and (ConvertTo-STUtcDate $n.Run.startedUtc) -gt $from -and $n.Condition -eq 'ok') { return $true }
+        }
+        return $false
+    }
+    $fresh = & $look
+    if ($fresh.Condition -in 'starting', 'stale') {
+        # It may be starting, or everything was just slow. A watcher that works gives a sign every 60 s.
+        Start-Sleep -Seconds 75
+        $fresh = & $look
+    }
+    $hb = $fresh.Heartbeat
+    $uptimeH = if ($fresh.Run) { ([datetime]::UtcNow - (ConvertTo-STUtcDate $fresh.Run.startedUtc)).TotalHours } else { 0 }
     # The watcher restarts its trace session by itself; one that stays down is worth a line in the log.
-    if ($running -and $hb -and $hb.PSObject.Properties['netAccounting'] -and $hb.netAccounting -and -not $hb.netAccounting.running) { Note "network accounting is not running: $($hb.netAccounting.lastError)" }
-    if (-not $running -or $age -gt 180) {
-        Write-STLog WARN ("watchdog: watcher {0} (heartbeat age {1:N0} s); restarting" -f $(if ($running) { 'hung' } else { 'not running' }), $age)
-        Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'
-    } elseif ($uptimeH -ge 24) {
-        Write-STLog INFO ("watchdog: planned watcher restart after {0:N1} h (memory {1} MB)" -f $uptimeH, $hb.privateMB)
-        Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'
+    if ($fresh.Condition -eq 'ok' -and $hb -and $hb.PSObject.Properties['netAccounting'] -and $hb.netAccounting -and -not $hb.netAccounting.running) { Note "network accounting is not running: $($hb.netAccounting.lastError)" }
+    $failed = 'It could NOT be started again. This PC is not being watched: restart Windows or reinstall SpyCut.'
+    $again = 'It has been started again.'
+    switch ($fresh.Condition) {
+        'ok' {
+            if ($uptimeH -ge 24) {
+                Write-STLog INFO ("watchdog: planned watcher restart after {0:N1} h{1}" -f $uptimeH, $(if ($hb) { " (memory $($hb.privateMB) MB)" }))
+                if (-not (& $restart 'planned' 'restart after 24 h')) { [void](Write-STSystemAlert -Health -Title 'SpyCut''s watcher did not start again after its daily restart.' -Details @($failed)) }
+            }
+        }
+        'starting' {
+            $c = Get-STClock
+            if ($c -and $c.upMs -lt 600000) { Write-STLog INFO 'watchdog: the watcher is still starting (Windows started a few minutes ago)' }
+            else {
+                Write-STLog WARN 'watchdog: the watcher process gives no sign of life since its start; restarting'
+                if (-not (& $restart 'watchdog' 'no sign of life after its start')) { [void](Write-STSystemAlert -Health -Title 'SpyCut''s watcher does not start.' -Details @($failed)) }
+            }
+        }
+        'stale' {
+            $suspended = Test-STAllThreadsSuspended -ProcessId ([int]$fresh.Run.pid)
+            Write-STLog WARN ("watchdog: watcher {0} (silent for {1:N0} s); restarting" -f $(if ($suspended) { 'frozen' } else { 'not responding' }), $fresh.Age)
+            # Never resumed: whoever froze it can do so again.
+            $ok = & $restart 'watchdog' 'frozen or not responding'
+            if (-not $ok) { Add-STTamperSignal -Kind 'tamper-restart' -Cause 'restart' }
+            Send-STFrozenAlert -Run $fresh.Run -Suspended $suspended -Config $cfg -NowText $(if ($ok) { "SpyCut ended that process. $again" } else { $failed })
+            $tampered = $true
+        }
+        'gone' {
+            # Windows may be shutting down right now: then this process ends during the wait, and the next start judges.
+            $asked = @(Get-STPowerEvents -FromUtc ([datetime]::UtcNow.AddMinutes(-10)) | Where-Object { $_ -and $_.Kind -eq 'request' }).Count
+            if ($asked) { Start-Sleep -Seconds 60 }
+            $end = if ($fresh.Run) { Resolve-STRunEnd -Run $fresh.Run } else { $null }          # before the restart: the new run would judge it, too
+            Write-STLog WARN ("watchdog: watcher not running ({0}, last sign of life {1:N0} s ago); starting it" -f $(if ($end) { $end.Kind } else { 'already looked at, or it never ran' }), $fresh.Age)
+            $ok = & $restart 'watchdog' 'it was not running'
+            if ($end -and $end.Kind -eq 'unexpected') {
+                if (-not $ok) { Add-STTamperSignal -Kind 'tamper-restart' -Cause 'restart' }
+                [void](Send-STRunEndAlert -End $end -Config $cfg -NowText $(if ($ok) { $again } else { $failed }))
+                $tampered = $true
+            } else {
+                if ($end) { [void](Send-STRunEndAlert -End $end -Config $cfg) }
+                if (-not $ok) { [void](Write-STSystemAlert -Health -Title 'SpyCut''s watcher does not start.' -Details @($failed)) }
+            }
+        }
     }
 } catch { Note "watcher check failed: $_" }
+
+# 7. do the signs of this run and the last half hour add up? (the alerts of the liveness check have asked already)
+try { if (-not $tampered) { [void](Send-STTamperLockdown -Config $cfg) } } catch { Note "tamper check failed: $_" }
 
 foreach ($n in $notes) { Write-STLog WARN "watchdog: $n" }

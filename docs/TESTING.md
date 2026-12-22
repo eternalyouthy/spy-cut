@@ -66,6 +66,16 @@ It prints median and p95 for **read → kill** and **read → block**, the media
 (event log delivery, queue, freeze, kill, block), and writes JSON to
 `%TEMP%\spycut-e2e-results.json`.
 
+**Self-defence** has its own run (6 to 8 minutes, same rules: throw-away machine, `SPYCUT_E2E=1`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\e2e\Invoke-SelfDefenseE2E.ps1
+```
+
+It checks that a planned restart, a crash of the watcher itself and an uninstall raise no alert; that killing the watcher,
+freezing it, stopping its trace session, editing `config.json` and turning the watchdog off each raise one; and that the
+network is cut only at the second sign within 30 minutes.
+
 The swapped rules prove that the rules get switched on in time, not that real traffic stops.
 That is what test 4 measures.
 
@@ -160,6 +170,18 @@ checking with `curl.exe -m 5 https://example.com` (must fail) and `ping 127.0.0.
 8. **Restore network** in the Restore window, then `emergency-restore` after a new lockdown,
    then `uninstall.ps1` after a third. Each must bring the network back at the first try, with
    no message box and nothing re-blocked.
+
+## 3ba. If SpyCut itself is stopped (manual)
+
+What the automatic run cannot show. Do it on a real PC or a VM that can sleep, in Test or Learn mode.
+
+1. Restart Windows. Shut it down with Fast Startup on (the default) and start it again. Let it sleep for more than
+   10 minutes, also overnight. Install an update of Windows. **No** report about a stopped SpyCut may appear.
+2. After each of these, `status.ps1` and the Restore window must say "Sensors verified at ..." within about 5 minutes.
+3. End the watcher's `powershell.exe` in an elevated Task Manager. Within 5 minutes (often one): a message box, a report that names the
+   last sign of life, and a new watcher.
+4. Turn the power off without shutting down (VM: "power off"). No alert after the start.
+5. Reinstall over a running SpyCut. No alert.
 
 ## 3c. Telegram started on a copy of the session (manual, Test mode)
 

@@ -56,6 +56,11 @@
             </Canvas>
             <TextBlock x:Name="HeroTitle" Style="{DynamicResource H1}" FontSize="30" TextAlignment="Center" Text="Loading..."/>
             <TextBlock x:Name="HeroText" Style="{DynamicResource D}" FontSize="14" TextAlignment="Center" Margin="0,5,0,0"/>
+            <!-- when SpyCut last saw its own test: never "all clear" -->
+            <StackPanel x:Name="SensorLine" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,9,0,0" Background="Transparent" Visibility="Collapsed">
+              <Ellipse x:Name="SensorDot" Width="9" Height="9" VerticalAlignment="Center" Margin="0,1,9,0"/>
+              <TextBlock x:Name="SensorText" Style="{DynamicResource D}" FontSize="13" Margin="0" VerticalAlignment="Center"/>
+            </StackPanel>
           </StackPanel>
         </Grid></Border>
 

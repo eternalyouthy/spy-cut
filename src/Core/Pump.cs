@@ -150,6 +150,8 @@ namespace SpyCut.Core
         public int SelfPid = System.Diagnostics.Process.GetCurrentProcess().Id;     // tests that use their own process as an offender set -1
         // Telegram started on a copy of the user's session (D52): checked per new process on its own thread.
         public readonly SessionCopyWatch Sessions = new SessionCopyWatch();
+        /// <summary>Reads of the self-test's file (its Path is set by the watcher).</summary>
+        public readonly CanaryReads Canary = new CanaryReads();
         readonly BlockingCollection<RawEvent> _sessionJobs = new BlockingCollection<RawEvent>(5000);
         Thread _sessionThread;
         public DateTime StartedUtc;
@@ -353,6 +355,7 @@ namespace SpyCut.Core
                 e.Live = false;                      // still needed for the PID map, but no second relaunch or session-copy alert
             }
             if (e.EventId == 4688) { ProcessCreated(e); return; }
+            if (Canary.Note(e)) return;              // our own test file (D62)
             if (e.ProcessId == SelfPid) { Interlocked.Increment(ref SelfReads); return; }
             Interlocked.Increment(ref Received4663);
             Decision d;

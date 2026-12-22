@@ -189,6 +189,18 @@ function Set-STGuardOptions {
                          else { 'run emergency-restore.cmd in %ProgramData%\SpyCut\app' }
 }
 
+function New-STLayeredLockdown {
+    <# The lockdown itself (WFP filters + firewall rules) from the response options. #>
+    param([Parameter(Mandatory)]$Options)
+    $fw = New-Object SpyCut.Core.FirewallLockdown
+    $fw.RuleNames = [string[]]@($Options.firewallRules)
+    $layered = New-Object SpyCut.Core.LayeredLockdown
+    $layered.UseWfp = [bool]$Options.wfp
+    $layered.Wfp = New-STWfpOptions $Options
+    $layered.Firewall = $fw
+    return $layered
+}
+
 function Set-STPumpOptions {
     <# Applies mode + response options to a running pump (start-up and config reload). #>
     param([Parameter(Mandatory)]$Pump, [Parameter(Mandatory)]$Config, [string]$SystemRoot)
@@ -200,13 +212,7 @@ function Set-STPumpOptions {
     $rs.Armed = $armed
     $rs.KillAncestors = $o.killAncestors -and $o.maxAncestorKill -gt 0
     $rs.MaxAncestorKill = [math]::Max(0, [math]::Min(3, $o.maxAncestorKill))
-    $fw = New-Object SpyCut.Core.FirewallLockdown
-    $fw.RuleNames = [string[]]@($o.firewallRules)
-    $layered = New-Object SpyCut.Core.LayeredLockdown
-    $layered.UseWfp = [bool]$o.wfp
-    $layered.Wfp = New-STWfpOptions $o
-    $layered.Firewall = $fw
-    $rs.Lockdown = $layered
+    $rs.Lockdown = New-STLayeredLockdown $o
     if ($rs.Guard) { Set-STGuardOptions -Guard $rs.Guard -Options $o }
     [void](Set-STSessionCopyRoots -Watch $Pump.Sessions -Config $Config)      # never let its count leak into this function's output
     # Always attempt: if neither WFP nor the pre-created rules hold, Apply() fails explicitly and the
@@ -221,11 +227,13 @@ function Set-STPumpOptions {
 function Get-STHeartbeatPath { Join-Path (Get-STPaths).Data 'heartbeat.json' }
 
 function New-STHeartbeat {
-    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher, $Guard, $Net)
+    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher, $Guard, $Net, $Sensors)
     $p = [Diagnostics.Process]::GetCurrentProcess()
     [pscustomobject][ordered]@{
         pid = $PID; mode = $Mode
         startedUtc = $StartedUtc.ToString('o'); utc = [datetime]::UtcNow.ToString('o')
+        awakeMs = [SpyCut.Core.AwakeClock]::AwakeMs; upMs = [SpyCut.Core.AwakeClock]::UpMs      # sleep must not look like silence (D62)
+        sensors = $Sensors                                                                         # last self-test
         workingSetMB = [math]::Round($p.WorkingSet64 / 1MB, 1); privateMB = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
         handles = $p.HandleCount; threads = $p.Threads.Count
         received = $Pump.Received; dropped = $Pump.Dropped; allowed = $Pump.Allowed; enqueued = $Pump.Enqueued
@@ -253,4 +261,4 @@ function New-STHeartbeat {
 }
 
 Export-ModuleMember -Function New-STFilter, Get-STXPathExclusions, New-STWatcherXPath, New-STWatcherQuery, Get-STHeartbeatPath, New-STHeartbeat,
-    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots
+    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots, New-STLayeredLockdown

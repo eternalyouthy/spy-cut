@@ -50,6 +50,19 @@ jobs:
           SPYCUT_E2E: '1'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-E2E.ps1 -Trials 10
 
+  selfdefense:
+    # D62: watcher killed, frozen, blinded, config.json edited -> alert; planned restart, own crash, uninstall -> none.
+    runs-on: windows-latest
+    needs: tests
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Self-defence end-to-end (Windows PowerShell 5.1, elevated)
+        shell: powershell
+        env:
+          SPYCUT_E2E: '1'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/Invoke-SelfDefenseE2E.ps1
+
   fieldtest:
     # tools/FieldTest.ps1 through its whole life cycle (Test mode, probe, SYSTEM samples, report,
     # stop + purge, uninstall), so a two-day field test on a real PC does not fail on day two.

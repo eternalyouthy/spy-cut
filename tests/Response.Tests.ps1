@@ -435,7 +435,7 @@ Describe 'Quarantine' {
     }
     It 'judges eligibility: an unsigned exe in TEMP would be quarantined, a signed Windows binary never' {
         (Invoke-STQuarantine -Image $exe -Test).status | Should Be 'would quarantine'
-        $n = Invoke-STQuarantine -Image "$sys\notepad.exe" -Test
+        $n = Invoke-STQuarantine -Image "$sys\whoami.exe" -Test
         $n.status | Should Be 'not eligible'
     }
     It 'reads the Mark-of-the-Web' {

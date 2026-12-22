@@ -10,6 +10,8 @@
     (install folder + Desktop), message boxes, the Application log, enrichment and quarantine.
     It also writes a heartbeat every 60 s, persists newly verified signatures and reloads the filter
     and the response options when config.json changes.
+    Self-defence (D62, SelfDefense.psm1): judges how its previous run ended, tests its own sensors every 10-20 minutes,
+    undoes changes of config.json that did not come from SpyCut, and makes sure the watchdog runs.
 
 .PARAMETER Console
     Elevated foreground run for testing: prints every item. The scheduled task must not be
@@ -22,7 +24,8 @@ param([switch]$Console, [int]$RunSeconds = 0)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Discovery', 'Engine', 'Lockdown', 'Quarantine', 'Response', 'Learning') {
+$started = [datetime]::UtcNow
+foreach ($m in 'Common', 'Discovery', 'Engine', 'Arming', 'Lockdown', 'Quarantine', 'Response', 'Learning', 'SelfDefense') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 
@@ -30,15 +33,26 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if (-not $Console -and $me -ne (Get-STSid System)) { Write-Error 'The watcher runs as SYSTEM from its scheduled task. Use -Console (elevated) for a foreground test.'; exit 2 }
 if ($Console -and -not (Test-STAdmin)) { throw 'Watcher -Console needs an elevated prompt.' }
 if ($Console) {
-    Import-Module (Join-Path $PSScriptRoot 'Arming.psm1') -Force -DisableNameChecking
     $t = Get-STTask 'Watcher'
     if ($t -and $t.State -eq 4) { throw 'The scheduled watcher is running. Stop it first (Task Scheduler > SpyCut > Watcher > End), then run -Console.' }
 }
 
 $paths = Get-STPaths
 Enable-STFileLog
-$cfg = Read-STJson $paths.Config
-if (-not $cfg) { Write-STLog ERROR 'watcher: config.json missing, exiting'; exit 3 }
+# An error of our own must leave its reason behind, or the next run would take it for an attack.
+trap {
+    $err = "$_ $($_.ScriptStackTrace)"
+    try { Write-STLog ERROR "watcher stopped by an error: $err"; Set-STStopReason crash $err } catch { }
+    break
+}
+$hbPath = Get-STHeartbeatPath
+$hb = $null; try { $hb = Read-STJson $hbPath } catch { Write-STLog WARN "previous heartbeat unreadable: $_" }
+$runNote = $null; try { $runNote = Read-STJson (Get-STRunPath) } catch { }
+$lastRun = Get-STLastRun -Heartbeat $hb -Start $runNote
+$cfgCheck = Confirm-STConfig
+$cfgText = $cfgCheck.Text
+$cfg = if ($cfgText) { $cfgText | ConvertFrom-Json } else { $null }
+if (-not $cfg) { Write-STLog ERROR 'watcher: config.json missing, exiting'; Set-STStopReason failed 'config.json missing'; exit 3 }
 $mode = [string]$cfg.mode
 
 function Write-Out([string]$Level, [string]$Text) {
@@ -49,7 +63,9 @@ function Write-Out([string]$Level, [string]$Text) {
 try {
     if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 }
     else { Import-STCore }
-} catch { Write-STLog ERROR "watcher: cannot load core: $_"; exit 4 }
+} catch { Write-STLog ERROR "watcher: cannot load core: $_"; Set-STStopReason failed "core not loaded: $_"; exit 4 }
+Save-STJson -InputObject (New-STRunRecord -StartedUtc $started) -Path (Get-STRunPath)          # first sign of life
+[SpyCut.Core.CrashNote]::Install((Get-STCrashPath))
 
 function New-Filter {
     $sig = Import-STSigCache -Path $paths.SigCache
@@ -84,9 +100,9 @@ function Sync-LockdownState($Pump, [switch]$Startup) {
     #>
     $state = Read-STJson $paths.State
     $active = Test-STLockdownActive $state
-    if ($active -and $Startup) {
+    if ($active -and ($Startup -or -not $Pump.Responder.LockdownActive)) {          # the latter: the watchdog cut the network (D62)
         $Pump.Responder.LockdownActive = $true
-        $hot = if ($state.PSObject.Properties['hotlist']) { @($state.hotlist) } else { @() }
+        $hot = if ($Startup -and $state.PSObject.Properties['hotlist']) { @($state.hotlist) } else { @() }
         foreach ($h in $hot) { if ($h -and $h.image) { $Pump.Hot.Add((ConvertTo-STHotEntry $h)) } }
         $g = Get-STGuardArming $state.lockdown
         $Pump.Responder.Guard.Arm([bool]$g.Wfp, [string[]]@($g.Rules), [string[]]@($g.AdapterGuids))
@@ -102,7 +118,6 @@ function Sync-LockdownState($Pump, [switch]$Startup) {
     }
 }
 
-$started = [datetime]::UtcNow
 $filter = New-Filter
 $ledger = Join-Path $paths.Data 'suspended.txt'
 $sysRoot = (Get-STMachineFolders).SystemRoot
@@ -122,12 +137,10 @@ Enable-STIncidentOutputs -Desktop -EventLog -MessageBox
 # A damaged state.json must neither stop the watcher nor hide a lockdown that is in place.
 try {
     $why = Repair-STState
-    if ($why) { Write-STSystemAlert "SpyCut's state file was lost: $why." @('A new one was written; monitoring goes on.', 'Without the old one, uninstalling cannot restore the original audit settings of Windows.') | Out-Null }
+    if ($why) { Write-STSystemAlert "SpyCut's state file was lost: $why." @('A new one was written; monitoring goes on.', 'Without the old one, uninstalling cannot restore the original audit settings of Windows.') -Signal state | Out-Null }
 } catch { Write-STLog ERROR "state repair failed: $_" }
 try { Sync-LockdownState $pump -Startup } catch { Write-STLog ERROR "state check at start failed: $_" }
 
-$hbPath = Get-STHeartbeatPath
-$hb = Read-STJson $hbPath
 $after = if ($hb -and $hb.PSObject.Properties['lastRecordId']) { [int64]$hb.lastRecordId } else { 0 }
 # A cleared Security log starts again at record 1: a filter "after record N" would then hide every new event
 # until the log reached N again. Replay only if the remembered record can still exist.
@@ -154,7 +167,7 @@ $netRestarts = 0
 $query = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg)
 if ($after -gt 0) { try { $pump.SkipLiveUpToRecordId = [SpyCut.Core.Pump]::NewestRecordId('Security') } catch { $pump.SkipLiveUpToRecordId = 0 } }
 try { $pump.Start($query, $false) }
-catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exit 5 }
+catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; Set-STStopReason failed "event subscription failed: $_"; exit 5 }
 if ($after -gt 0 -and $pump.SkipLiveUpToRecordId -gt 0) {
     # The remembered record is up to 60 s old: what was already reported since then must not be reported again.
     try {
@@ -184,7 +197,15 @@ Write-Out INFO ("watcher started (mode {0}, pid {1}): {2} target(s), {3} princip
     $(if ($after -gt 0) { ", replaying backlog after record $after" } else { '' }))
 if ((Test-STRespondingMode $mode) -and @($options.firewallRules).Count -eq 0) { Write-Out WARN 'No pre-created firewall rules: a lockdown falls back to disabling network adapters. Re-run install.ps1.' }
 
-$cfgStamp = (New-Object IO.FileInfo $paths.Config).LastWriteTimeUtc
+# Watching again: now look back. How did the previous run end, and was config.json changed meanwhile?
+try { [void](Send-STConfigAlert -Check $cfgCheck -Pump $pump) } catch { Write-STLog ERROR "config check at start failed: $_" }
+try {
+    $end = if ($lastRun) { Resolve-STRunEnd -Run $lastRun } else { $null }
+    if ($end) { [void](Send-STRunEndAlert -End $end -Config $cfg -Pump $pump) }
+} catch { Write-STLog ERROR "end of the previous run not judged: $_" }
+$defense = New-STSelfDefenseState -Pump $pump -Net $net -Sensors $(if ($hb -and $hb.PSObject.Properties['sensors']) { $hb.sensors } else { $null }) -StartedUtc $started
+$coreDll = if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { [string]$cfg.core.dll } else { '' }
+
 if ($mode -eq 'Learn') { try { [void](Start-STLearning) } catch { Write-STLog ERROR "learning log: $_" } }
 $nextLearnCheck = [datetime]::UtcNow.AddMinutes(5)
 $nextBeat = [datetime]::MinValue; $nextCfgCheck = [datetime]::UtcNow.AddSeconds(10); $nextFlush = [datetime]::UtcNow; $nextPrune = [datetime]::UtcNow.AddSeconds(60)
@@ -231,15 +252,18 @@ try {
                     if ($newest -ge 0 -and $newest -lt $seen) {
                         $pump.Resubscribe((New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg)))
                         Write-Out WARN "the Security log was cleared (newest record $newest < $seen seen): subscription renewed"
-                        Write-STSystemAlert 'The Windows Security log was cleared.' @('If you did not clear it yourself, something on this PC may be hiding its tracks.', 'SpyCut renewed its event subscription and keeps watching.') | Out-Null
+                        Write-STSystemAlert 'The Windows Security log was cleared.' @('If you did not clear it yourself, something on this PC may be hiding its tracks.', 'SpyCut renewed its event subscription and keeps watching.') -Signal log | Out-Null
+                        [void](Send-STTamperLockdown -Config $cfg -Pump $pump)
                     }
                 }
             } catch { Write-STLog WARN "Security log check failed: $_" }
-            $st = (New-Object IO.FileInfo $paths.Config).LastWriteTimeUtc
-            if ($st -ne $cfgStamp) {
+            # A change that SpyCut did not announce is undone before it can take effect.
+            $newText = $cfgText
+            try { $chk = Confirm-STConfig -KnownText $cfgText; [void](Send-STConfigAlert -Check $chk -Pump $pump); if ($chk.Text) { $newText = $chk.Text } } catch { Write-STLog ERROR "config check failed: $_" }
+            if ($newText -cne $cfgText) {
                 try {
-                    $cfgStamp = $st
-                    $cfg = Read-STJson $paths.Config
+                    $cfgText = $newText
+                    $cfg = $newText | ConvertFrom-Json
                     $mode = [string]$cfg.mode
                     if ($mode -eq 'Learn') { [void](Start-STLearning) } else { Stop-STLearning }
                     Save-DirtySignatures $pump
@@ -276,23 +300,27 @@ try {
             Write-Out WARN "network accounting was started again ($netRestarts time(s) so far): $($net.LastError)"
         }
 
+        try { if (Invoke-STSelfDefenseRound -State $defense -Pump $pump -Net $net -Config $cfg -Query $query -Dll $coreDll) { $nextBeat = [datetime]::MinValue } }
+        catch { Write-STLog ERROR "self-defence round failed: $_ $($_.ScriptStackTrace)"; $defense.Sensors.DueMs = [math]::Max($defense.Sensors.DueMs, [SpyCut.Core.AwakeClock]::AwakeMs + 60000) }
+
         if ($now -ge $nextBeat) {
             $nextBeat = $now.AddSeconds(60)
             try {
                 Save-DirtySignatures $pump
-                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher -Guard $guard -Net $net) -Path $hbPath
+                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher -Guard $guard -Net $net -Sensors (Get-STSensorRecord $defense.Sensors)) -Path $hbPath
             } catch { Write-STLog ERROR "heartbeat failed: $_" }
         }
 
-        if ($RunSeconds -gt 0 -and ($now - $started).TotalSeconds -ge $RunSeconds) { break }
+        if ($RunSeconds -gt 0 -and ($now - $started).TotalSeconds -ge $RunSeconds) { Set-STStopReason finished; break }
     }
 } finally {
+    if ($Console) { Set-STStopReason finished 'console run' }
     try { $warmer.Dispose() } catch { }
     try { $flusher.Dispose() } catch { }
     try { $guard.Dispose() } catch { }
     try { $pump.Dispose() } catch { }
     try { $net.Dispose() } catch { }
     try { Sync-STIncidentReports } catch { }
-    try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started -Flusher $flusher) -Path $hbPath } catch { }
+    try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started -Flusher $flusher -Sensors (Get-STSensorRecord $defense.Sensors)) -Path $hbPath } catch { }
     Write-STLog INFO "watcher stopped (received $($pump.Received): 4663 $($pump.Received4663), 4688 $($pump.Received4688); queued $($pump.Enqueued); responses $($pump.Responder.Responses))"
 }

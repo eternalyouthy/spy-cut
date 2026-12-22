@@ -111,6 +111,23 @@ function Save-ERJson($Object, [string]$Path) {
     }
 }
 
+function Save-ERConfig($Config, $Paths) {
+    # Like Save-STConfig: announce the change and keep the approved copy, or the watcher undoes it as a foreign change
+    # (D62). Without a readable state.json the copy alone is enough.
+    $json = ConvertTo-Json -InputObject $Config -Depth 32
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash((New-Object Text.UTF8Encoding($false)).GetBytes($json))) -replace '-', '' } finally { $sha.Dispose() }
+    try {
+        $s = Read-ERJson $Paths.State
+        if ($null -ne $s -and $s -isnot [string]) {
+            $s | Add-Member -NotePropertyName configChange -NotePropertyValue ([pscustomobject][ordered]@{ utc = [datetime]::UtcNow.ToString('o'); by = 'emergency-restore'; sha256 = $hash; previousSha256 = [string](Get-ERProp (Get-ERProp $s 'configChange') 'sha256') }) -Force
+            Save-ERJson $s $Paths.State
+        }
+    } catch { Write-Verbose "config change not announced: $_" }
+    Save-ERJson $Config (Join-Path $Paths.Data 'config.approved.json')
+    Save-ERJson $Config $Paths.Config
+}
+
 function Invoke-ERLocked([scriptblock]$Script) {
     # Best effort: if the lock cannot be had in 10 s, go ahead anyway. Getting the user back
     # online matters more than a perfectly serialized state.json write.
@@ -281,7 +298,7 @@ function Invoke-EmergencyRestore {
                 $old = Set-ERConfigTestMode $cfg
                 if ($null -eq $old) { return 'config.json has no mode' }
                 if ($old -eq 'Test') { return 'already Test' }
-                if ($PSCmdlet.ShouldProcess($paths.Config, "mode $old -> Test")) { Save-ERJson $cfg $paths.Config }
+                if ($PSCmdlet.ShouldProcess($paths.Config, "mode $old -> Test")) { Save-ERConfig $cfg $paths }
                 return "was $old"
             }
             if ($r -match '^was ') { $modeSwitched = $true; Ok "mode: Test ($r). The watcher picks it up within ~10 s." }

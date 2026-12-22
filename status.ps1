@@ -8,7 +8,7 @@
 param([int]$Reports = 5)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-foreach ($m in 'Common', 'Arming', 'Engine', 'Lockdown', 'Learning') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Engine', 'Lockdown', 'Learning', 'SelfDefense') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'status.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
@@ -25,6 +25,13 @@ foreach ($t in 'Watcher', 'Watchdog', 'Rediscover') {
     Write-Host ("  task {0,-11} {1}" -f $t, $st)
 }
 try { if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore } } catch { }
+# Only what is known: when SpyCut last saw its own test. Silence is never shown as "all clear".
+$sensors = Read-STSensorStatus
+Write-Host "  $($sensors.Text)" -ForegroundColor $(switch ($sensors.Level) { 'ok' { 'Green' } 'failed' { 'Red' } default { 'Yellow' } })
+Write-Host "    $($sensors.Detail)"
+if ($sensors.Level -ne 'ok' -and $hb -and $hb.PSObject.Properties['sensors'] -and $hb.sensors) {
+    foreach ($n in 'files', 'processes', 'network', 'names') { $u = ConvertTo-STUtcDate $hb.sensors.$n; Write-Host ("    {0,-10} {1}" -f $n, $(if ($u) { "last seen working $($u.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))" } else { 'never verified' })) }
+}
 $learn = Read-STLearning
 if ($learn) {
     $lp = Get-STLearningProgress $learn

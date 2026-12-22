@@ -38,12 +38,12 @@ $stats = Invoke-STLocked {
     # whitelist, emergency-restore's switch to Test mode, accepted readers) are taken from disk now.
     $latest = Read-STJson $paths.Config
     if ($latest) {
-        foreach ($k in 'mode', 'response', 'core', 'whitelist') { if ($latest.PSObject.Properties[$k]) { $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $latest.$k -Force } }
+        foreach ($k in 'mode', 'response', 'selfDefense', 'core', 'whitelist') { if ($latest.PSObject.Properties[$k]) { $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $latest.$k -Force } }
         $acc = @(); if ($latest.PSObject.Properties['whitelist'] -and $latest.whitelist -and $latest.whitelist.PSObject.Properties['acceptedReaders']) { $acc = @($latest.whitelist.acceptedReaders) }
         # System readers stay trusted: acceptedReaders lists only the user's third-party choices.
         if ($cfg.discovery -and $cfg.discovery.PSObject.Properties['readers']) { Set-STReaderAcceptance -Readers @($cfg.discovery.readers) -Accepted $acc }
     }
-    Save-STJson -InputObject $cfg -Path $paths.Config
+    Save-STConfig -Config $cfg -By 'rediscover'
 
     if (-not [IO.File]::Exists($paths.State)) { return $null }        # discovery-only install, or lost: the watchdog writes a new one
     $state = Open-STState

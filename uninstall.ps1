@@ -33,6 +33,7 @@ if ((Test-Path -LiteralPath $paths.Root) -and (Test-STPathUnder $here $paths.Roo
 }
 
 Step 'Stopping and removing scheduled tasks'
+Set-STStopReason uninstall
 try { Unregister-STTasks } catch { $problems.Add("tasks: $_") }
 Start-Sleep -Seconds 1
 
