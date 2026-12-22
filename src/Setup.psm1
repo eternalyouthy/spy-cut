@@ -34,6 +34,20 @@ function Copy-STAppFiles {
     }
 }
 
+function Set-STConfigCore {
+    <#
+        Writes the hash of a newly built core DLL into the existing config.json at once. The rest of the config follows only
+        after discovery; an install that dies in between must not leave a DLL that nothing accepts any more
+        (the watcher would refuse to start). Without a config (first install) there is nothing to do.
+    #>
+    param([Parameter(Mandatory)]$Core)
+    $p = (Get-STPaths).Config
+    Invoke-STLocked {
+        $c = Read-STJson $p
+        if ($c) { $c | Add-Member -NotePropertyName core -NotePropertyValue ([pscustomobject]$Core) -Force; Save-STJson -InputObject $c -Path $p -Depth 16 }
+    }
+}
+
 function Get-STVerifier {
     return { param($p) [SpyCut.Core.Authenticode]::Verify($p) }
 }
@@ -156,4 +170,4 @@ function Set-STReaderAcceptance {
     }
 }
 
-Export-ModuleMember -Function Get-STVersion, Copy-STAppFiles, Get-STVerifier, Invoke-STDiscoveryPass, Merge-STDiscovery, Set-STReaderAcceptance
+Export-ModuleMember -Function Get-STVersion, Copy-STAppFiles, Set-STConfigCore, Get-STVerifier, Invoke-STDiscoveryPass, Merge-STDiscovery, Set-STReaderAcceptance

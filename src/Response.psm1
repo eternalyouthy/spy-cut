@@ -679,9 +679,9 @@ function Format-STIncidentText {
         if ($r -and $r.armed -and (Test-STNetworkBlocked $i)) {
             & $L '   - The network stays OFF until you restore it. Restore only after reading this report:'
             if ($script:RestoreShortcut) { & $L "     double-click the '$($script:RestoreShortcut)' shortcut on your Desktop (it asks for administrator rights)." }
-            & $L '     If that shortcut is missing: double-click emergency-restore.cmd in the folder you installed'
-            & $L '     SpyCut from (it asks for administrator rights). It also turns network adapters back on.'
-            & $L '     A copy is in %ProgramData%\SpyCut\app. Turning the firewall off, resetting it or re-enabling'
+            & $L '     If that shortcut is missing: double-click emergency-restore.cmd in %ProgramData%\SpyCut\app'
+            & $L '     (it asks for administrator rights). It also turns network adapters back on.'
+            & $L '     Turning the firewall off, resetting it or re-enabling'
             & $L '     adapters does NOT bring the network back: SpyCut blocks it again at once, whoever tries it.'
         }
     }
@@ -834,7 +834,7 @@ function Get-STAlertText {
          elseif (Get-Prop $r 'offenderProtected' $false) { 'It is part of Windows, so SpyCut did not stop it.' } else { 'The program could NOT be stopped.' }
     $title = if (-not (Test-STNetworkBlocked $Incident)) { 'SpyCut: possible password theft, network NOT blocked' }
              elseif ($r.killed) { 'SpyCut: possible password theft stopped' } else { 'SpyCut: possible password theft, network blocked' }
-    $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in the folder you installed SpyCut from (it asks for administrator rights)' }
+    $hint = if ($RestoreHint) { $RestoreHint } else { 'double-click emergency-restore.cmd in %ProgramData%\SpyCut\app (it asks for administrator rights)' }
     $end = if (Test-STNetworkBlocked $Incident) { "Read $report.`nTo get the network back after reading it: $hint." } else { "Unplug the network cable or turn Wi-Fi off now, then read $report." }
     # Learning mode: a program that was here before SpyCut may have done this many times already.
     $old = if (Test-STMayPredate $Incident) { "`n`nSpyCut was installed only recently: this program may have been on this PC, and reading your passwords, before that. Change your passwords from another device." } else { '' }

@@ -32,8 +32,9 @@ desktop.ini
 # private project plan for coding agents (auto-read by Codex/Cursor/Claude Code etc.)
 AGENTS.md
 CLAUDE.md
-# locally built sandbox installer
+# locally built sandbox installer and setup window
 dist/
+/SpyCut-Setup.exe
 test.rar
 
 # private idea notes (not part of the repo)

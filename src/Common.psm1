@@ -205,6 +205,15 @@ function Test-STInstallerAlive {
     return ([datetime]$start -le $written.AddSeconds(5))
 }
 
+function Test-STInstallRunning {
+    <# Is install.ps1 replacing files right now? Same rule as the watchdog: a marker under 30 minutes old, its process alive. #>
+    $m = $null
+    try { $m = Read-STJson (Join-Path (Get-STPaths).Data 'installing.json') } catch { return $false }
+    if (-not (Test-STInstallerAlive $m)) { return $false }
+    $t = if ($m.utc -is [datetime]) { $m.utc } else { [datetime]::Parse([string]$m.utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) }
+    return (([datetime]::UtcNow - $t.ToUniversalTime()).TotalMinutes -lt 30)
+}
+
 # ------------------------------------------------------------------ cross-process lock
 function Invoke-STLocked {
     <#

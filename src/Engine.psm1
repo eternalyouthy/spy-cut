@@ -186,7 +186,7 @@ function Set-STGuardOptions {
     $Guard.Wfp = New-STWfpOptions $Options
     $Guard.RuleSpecs = ConvertTo-STRuleSpecArray (Get-STRuleSpecsFor $Options)
     $Guard.RestoreHint = if ($Options.restoreShortcut) { "double-click the '$($Options.restoreShortcut)' shortcut on your Desktop" }
-                         else { 'run emergency-restore.cmd from the SpyCut folder' }
+                         else { 'run emergency-restore.cmd in %ProgramData%\SpyCut\app' }
 }
 
 function Set-STPumpOptions {

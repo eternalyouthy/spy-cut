@@ -232,6 +232,7 @@ try {
     Write-Host "Warning: the compiled core is not usable ($($_.Exception.Message)); the watcher will compile in memory at start." -ForegroundColor Yellow
     $core.loadMode = 'inmemory'; $core.note = $_.Exception.Message
 }
+Set-STConfigCore $core      # an update cut off from here on still starts
 Import-STCore      # in-memory copy for this installer session
 
 Write-Step 'Drawing the application icon (spycut.ico)'

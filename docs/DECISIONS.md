@@ -1371,6 +1371,12 @@ trains people to click yes, and a stealer's box looks the same).
   the automatic length stay in `install.ps1 -LearnDays` and the Restore window. Three days miss weekly programs;
   that costs false alarms later, not protection.
 * **Closing is refused while it works.** Half an install is worse than waiting for a minute.
+* **An update cut off halfway still starts.** The new core DLL is on disk about 20 seconds before the new config is, and
+  the watcher refuses a DLL whose hash is not in the config. So `install.ps1` writes the new hash into the existing
+  config right after the build. The Restore window does not open while an install runs (what it saves would be
+  overwritten); it says so, and a second click brings the open window or message to the front instead of adding another.
+  If the DLL does not match, the window compiles the sources from the same protected folder, as the watchdog does: the
+  way back online must not depend on that file. The watcher stays strict, and the watchdog raises the alert.
 * **No exe in the repository, no signature.** `build-installer.ps1` builds from the committed files, after the privacy
   check. Without a certificate SmartScreen may warn; the scripts stay documented as the other way.
 

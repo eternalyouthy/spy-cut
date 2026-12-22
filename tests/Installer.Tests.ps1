@@ -107,6 +107,38 @@ Describe 'SpyCut-Setup.exe' {
     }
 }
 
+Describe 'A new core DLL while an update runs' {
+    foreach ($m in 'Common', 'Setup') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\SpyCut')
+    try {
+        $paths = Get-STPaths
+        New-Item -ItemType Directory -Path $paths.Data -Force | Out-Null
+        $marker = Join-Path $paths.Data 'installing.json'
+        It 'does nothing on a first install' {
+            Set-STConfigCore ([ordered]@{ dll = 'x.dll'; sha256 = 'NEW'; loadMode = 'dll'; note = $null })
+            Test-Path -LiteralPath $paths.Config | Should Be $false
+        }
+        It 'puts the new hash into the old config and keeps the rest' {
+            Save-STJson -InputObject ([pscustomobject]@{ mode = 'Armed'; core = [pscustomobject]@{ dll = 'x.dll'; sha256 = 'OLD'; loadMode = 'dll' }; whitelist = [pscustomobject]@{ user = @([pscustomobject]@{ path = 'a.exe'; apps = @('chrome') }) } }) -Path $paths.Config -Depth 16
+            Set-STConfigCore ([ordered]@{ dll = 'x.dll'; sha256 = 'NEW'; loadMode = 'dll'; note = $null })
+            $c = Read-STJson $paths.Config
+            $c.core.sha256 | Should Be 'NEW'; $c.mode | Should Be 'Armed'; @($c.whitelist.user)[0].apps[0] | Should Be 'chrome'
+        }
+        It 'install.ps1 does that before the slow discovery' {
+            $t = [IO.File]::ReadAllText((Join-Path $repo 'install.ps1'))
+            $a = $t.IndexOf('New-STCoreAssembly -OutputAssembly'); $b = $t.IndexOf('Set-STConfigCore $core'); $c = $t.IndexOf('Invoke-STDiscoveryPass -Previous')
+            ($a -gt 0 -and $b -gt $a -and $c -gt $b) | Should Be $true
+        }
+        It 'knows whether an install is running' {
+            Test-STInstallRunning | Should Be $false
+            Save-STJson -InputObject ([pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); pid = $PID }) -Path $marker
+            Test-STInstallRunning | Should Be $true
+            Save-STJson -InputObject ([pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o'); pid = 999999 }) -Path $marker
+            Test-STInstallRunning | Should Be $false
+        }
+    } finally { Set-STInstallRootOverride $null }
+}
+
 Describe 'install.ps1 -Describe' {
     It 'writes one JSON object and changes nothing' {
         $j = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'install.ps1') -Describe) -join "`n" | ConvertFrom-Json

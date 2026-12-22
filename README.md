@@ -123,7 +123,7 @@ window. It also updates and uninstalls:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\installer\build-installer.ps1
 ```
 
-The file lands in `dist\`. It only unpacks the scripts of this repository into a folder that normal programs cannot
+The file lands in the repository folder (git ignores it). It only unpacks the scripts of this repository into a folder that normal programs cannot
 change, runs `install.ps1` there and deletes the folder again; this repository contains no exe. It is not
 code-signed, so Windows SmartScreen or Smart App Control may warn about it or block it, for example after copying it to
 another PC. Then use the scripts. Without a window: `SpyCut-Setup.exe /quiet /mode:learn /learndays:7`, or
@@ -246,7 +246,7 @@ entry within about 10 seconds.
 ### Emergency: get the network back without the Restore shortcut
 
 If a lockdown was a false positive and the Restore shortcut is missing or broken (or was
-never created), double-click **`emergency-restore.cmd`** in the repository folder and
+never created), double-click **`emergency-restore.cmd`** in `%ProgramData%\SpyCut\app` (or in the repository folder) and
 confirm the Windows (UAC) prompt. Or, from an elevated prompt:
 
 ```powershell

@@ -122,7 +122,9 @@ Build with `tools\installer\build-installer.ps1` (`-WorkingTree` for uncommitted
 5. Start it again: it offers to keep the current mode, and "Uninstall...". Change only the quarantine option:
    mode and whitelist stay.
 6. Uninstall with "Keep the alert reports" on: only the reports folders are left in `%ProgramData%\SpyCut`.
-7. `SpyCut-Setup.exe /quiet /mode:test /log:<file>`: no window, exit code 0, the installer's output is in the file.
+7. Install again and double-click the SpyCut shortcut several times meanwhile. Expected: one message that SpyCut is being
+   installed or updated, not one per click. After the install, two double-clicks open one window.
+8. `SpyCut-Setup.exe /quiet /mode:test /log:<file>`: no window, exit code 0, the installer's output is in the file.
 
 ## 3b. A lockdown that cannot be undone by accident (manual, clean VM)
 

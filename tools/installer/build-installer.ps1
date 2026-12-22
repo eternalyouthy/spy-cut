@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-    Builds dist\SpyCut-Setup.exe: the setup window with SpyCut's scripts inside.
+    Builds SpyCut-Setup.exe in the repository folder: the setup window with SpyCut's scripts inside.
 
 .DESCRIPTION
     Uses only what Windows has: git archive for the payload and the .NET Framework C# compiler. The payload is the
     committed code (HEAD): src, the scripts in the root folder, LICENSE and the setup wrapper; nothing untracked,
-    no runtime data. The exe is not code-signed and never committed (dist\ is ignored).
+    no runtime data. The exe is not code-signed and never committed (.gitignore).
 
 .PARAMETER OutFile
-    Where to write the exe (default dist\SpyCut-Setup.exe).
+    Where to write the exe (default: SpyCut-Setup.exe in the repository folder).
 .PARAMETER WorkingTree
     Development only: pack the files as they are now, uncommitted changes included. The version then says so.
 #>
@@ -18,7 +18,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-if (-not $OutFile) { $OutFile = Join-Path $repo 'dist\SpyCut-Setup.exe' }
+if (-not $OutFile) { $OutFile = Join-Path $repo 'SpyCut-Setup.exe' }
 $OutFile = [IO.Path]::GetFullPath($OutFile)
 $fw = [Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
 $csc = Join-Path $fw 'csc.exe'

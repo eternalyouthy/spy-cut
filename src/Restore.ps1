@@ -20,7 +20,7 @@
     Every decision is appended to the report and logged. Nothing read from a report or from
     state.json is ever executed; it is only shown as plain text.
 
-    No shortcut? emergency-restore.cmd in the folder you installed from does the network part.
+    No shortcut? emergency-restore.cmd in %ProgramData%\SpyCut\app does the network part.
 #>
 [CmdletBinding()]
 param()
@@ -30,6 +30,23 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 function Show-Box([string]$Text, [string]$Title = 'SpyCut', [string]$Icon = 'Information', [string]$Buttons = 'OK') {
     return [Windows.Forms.MessageBox]::Show($Text, $Title, [Windows.Forms.MessageBoxButtons]$Buttons, [Windows.Forms.MessageBoxIcon]$Icon)
+}
+
+$startTitle = 'SpyCut Restore'          # messages before the window exists; a second start looks for this title
+$emergency = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\emergency-restore.cmd'))
+
+function Show-RunningWindow {
+    <# Brings the window (or message) of the copy that is already open to the front. $false: it shows nothing yet. #>
+    $p = @(Get-Process -Name powershell -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID -and $_.MainWindowTitle -in 'SpyCut - Restore', $startTitle }) | Select-Object -First 1
+    if (-not $p) { return $false }
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, Microsoft.VisualBasic
+        $w = $null
+        $el = [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+        if ($el.TryGetCurrentPattern([Windows.Automation.WindowPattern]::Pattern, [ref]$w) -and $w.Current.WindowVisualState -eq 'Minimized') { $w.SetWindowVisualState('Normal') }
+        [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id)
+    } catch { }          # it is open; only the focus could not be moved
+    return $true
 }
 
 # ------------------------------------------------------------------ elevation (UAC is the gate)
@@ -56,9 +73,18 @@ try {
     if ($owner -notin 'S-1-5-18', 'S-1-5-32-544' -and -not $created) { $single.Dispose(); $single = $null; $owned = $true }     # not ours: ignore it
 } catch { $single = $null; $owned = $true }
 if ($single) { try { $owned = $single.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true } }
-if (-not $owned) { [void](Show-Box 'The SpyCut Restore window is already open.'); exit 0 }
+# Clicked twice: show the window that is there instead of one more message per click. It may still be loading.
+for ($i = 0; $i -lt 40 -and -not $owned; $i++) {
+    if (Show-RunningWindow) { exit 0 }
+    try { $owned = $single.WaitOne(250) } catch [Threading.AbandonedMutexException] { $owned = $true }
+}
+if (-not $owned) { [void](Show-Box "SpyCut Restore is already starting. If no window appears, restart the PC, or run`n$emergency`nto get the network back." 'SpyCut'); exit 0 }
 
+$installing = "SpyCut is being installed or updated right now. Open this window again when that is finished.`n`nNetwork off and the installer does not finish? Run`n$emergency"
 try {
+    Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -Force -DisableNameChecking
+    # Files and settings are being replaced: what is saved here would be overwritten.
+    if (Test-STInstallRunning) { [void](Show-Box $installing $startTitle); exit 0 }
     foreach ($m in 'Common', 'Discovery', 'Lockdown', 'Quarantine', 'Response', 'Restore', 'Learning', 'ReviewDialog') {
         Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
     }
@@ -67,13 +93,20 @@ try {
     Enable-STFileLog
     Enable-STIncidentOutputs -EventLog          # Application log only: no Desktop copies, no message boxes
     $cfg = Read-STJson $paths.Config
-    if ($cfg -and $cfg.PSObject.Properties['core'] -and $cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 }
-    else { Import-STCore }
+    if ($cfg -and $cfg.PSObject.Properties['core'] -and $cfg.core -and $cfg.core.loadMode -eq 'dll') {
+        # A DLL that does not match is never loaded, but it must not keep the user offline either: like the watchdog (which
+        # raises the alert), compile the sources from the same protected folder.
+        try { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 }
+        catch { Write-STLog WARN "restore window: core DLL not loaded, compiling in memory: $($_.Exception.Message)"; Import-STCore }
+    } else { Import-STCore }
     # Branding is optional: the window works without it.
     $script:LogoOk = $false
     try { Import-Module (Join-Path $PSScriptRoot 'Logo.psm1') -Force -DisableNameChecking; $script:LogoOk = $true } catch { Write-STLog WARN "restore window: logo not available: $_" }
 } catch {
-    [void](Show-Box "SpyCut Restore could not start:`n$($_.Exception.Message)`n`nUse emergency-restore.cmd in the folder you installed SpyCut from to get the network back." 'SpyCut' 'Error')
+    $why = $_.Exception.Message
+    $busy = $false; try { $busy = Test-STInstallRunning } catch { }          # started while the code was being copied
+    if ($busy) { [void](Show-Box $installing $startTitle); exit 0 }
+    [void](Show-Box "SpyCut Restore could not start:`n$why`n`nTo get the network back, run`n$emergency" $startTitle 'Error')
     exit 1
 }
 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -291,7 +324,7 @@ function On-RestoreNetwork {
     $form.UseWaitCursor = $true
     try { $r = Invoke-RestoreNetwork -IncidentId $(if ($a) { $a.id } else { $null }) } finally { $form.UseWaitCursor = $false }
     $msg = "Network restore:`n  " + ($r.Done -join "`n  ")
-    if ($r.Problems.Count) { $msg += "`n`nProblems:`n  " + ($r.Problems -join "`n  ") + "`n`nIf the network is still off, run emergency-restore.cmd from the folder you installed SpyCut from." }
+    if ($r.Problems.Count) { $msg += "`n`nProblems:`n  " + ($r.Problems -join "`n  ") + "`n`nIf the network is still off, run`n$emergency" }
     [void](Show-Box $msg 'SpyCut' $(if ($r.Problems.Count) { 'Warning' } else { 'Information' }))
     Update-Data
 }
@@ -461,7 +494,7 @@ $form.Controls.Add($layout)
 function Invoke-Safely([scriptblock]$Action) {
     try { & $Action } catch {
         Write-STLog ERROR "restore window: $($_.Exception.Message) $($_.ScriptStackTrace)"
-        [void](Show-Box "Something went wrong: $($_.Exception.Message)`n`nIf the network is still off, run emergency-restore.cmd from the folder you installed SpyCut from." 'SpyCut' 'Error')
+        [void](Show-Box "Something went wrong: $($_.Exception.Message)`n`nIf the network is still off, run`n$emergency" 'SpyCut' 'Error')
     }
 }
 $lvAlerts.add_SelectedIndexChanged({ Invoke-Safely { Update-Details; Update-Buttons } })
