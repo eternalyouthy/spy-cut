@@ -1087,7 +1087,7 @@ Until then an entry may read every protected app, and the Restore window says so
 
 ## D50 — Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
 
-*Implemented in 0.11.0* (`src/Core/Starvation.cs`, `src/Core/Siblings.cs`). As built, where it differs from the plan or adds to it:
+*Implemented in 1.0 beta* (`src/Core/Starvation.cs`, `src/Core/Siblings.cs`). As built, where it differs from the plan or adds to it:
 
 * **Order.** The offender's tree is frozen first, then the siblings are looked for and frozen, then the kill and the lockdown.
   Signatures, hashes and traffic of the siblings are judged only after the network is cut: until then they are merely held.
@@ -1553,7 +1553,7 @@ than the watchdog); recognising the test process by its name or path (both can b
 
 Known gaps: an administrator who studies SpyCut can fake a heartbeat or an announced change. The signature cache and
 `targets.json` are guarded only by the permissions of their folder. After a stop it can take up to 5 minutes until the watchdog
-notices. A changed audit policy or a removed audit entry is undone at once since 0.11.0 (D63). An `emergency-restore.ps1` from before 0.10.0 does not
+notices. A changed audit policy or a removed audit entry is undone at once since 1.0 beta (D63). An `emergency-restore.ps1` from before 0.10.0 does not
 announce its change of the mode, so the watcher undoes it: use the copy in `%ProgramData%\SpyCut\app`.
 
 ## D63: Tampering with the auditing is undone when it happens

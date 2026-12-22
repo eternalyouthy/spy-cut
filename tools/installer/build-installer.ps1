@@ -59,10 +59,12 @@ try {
     foreach ($m in 'Setup', 'Logo') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
     $icon = Save-STLogoIcon -Path (Join-Path $work 'spycut.ico')
     $version = Get-STVersion
+    # Windows wants four numbers in the file properties: "1.0 beta" -> 1.0.0.0. What people read is the full text.
+    $number = ((@([regex]::Match($version, '^\d+(\.\d+)*').Value -split '\.') + '0', '0', '0', '0') | Select-Object -First 4) -join '.'
     $commit = (git -C $repo rev-parse --short=7 HEAD)
     $info = "$version ($commit$(if ($dirty) { ', modified' }))"
     $asm = Join-Path $work 'AssemblyInfo.cs'
-    [IO.File]::WriteAllText($asm, "using System.Reflection;`r`n[assembly: AssemblyTitle(`"SpyCut Setup`")]`r`n[assembly: AssemblyProduct(`"SpyCut`")]`r`n[assembly: AssemblyVersion(`"$version.0`")]`r`n[assembly: AssemblyFileVersion(`"$version.0`")]`r`n[assembly: AssemblyInformationalVersion(`"$info`")]`r`n")
+    [IO.File]::WriteAllText($asm, "using System.Reflection;`r`n[assembly: AssemblyTitle(`"SpyCut Setup`")]`r`n[assembly: AssemblyProduct(`"SpyCut`")]`r`n[assembly: AssemblyVersion(`"$number`")]`r`n[assembly: AssemblyFileVersion(`"$number`")]`r`n[assembly: AssemblyInformationalVersion(`"$info`")]`r`n")
 
     $outDir = Split-Path -Parent $OutFile
     if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
