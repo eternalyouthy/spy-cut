@@ -23,7 +23,7 @@ namespace SpyCut.Core
 {
     public sealed class PumpItem
     {
-        public string Type;            // alert | crossapp | candidate | verified | verify-failed | relaunch | error | audit-off | sacl | log-cleared | starved
+        public string Type;            // alert | crossapp | candidate | verified | verify-failed | relaunch | browser-* | error | audit-off | sacl | log-cleared | starved
         public RawEvent Event;
         public Decision Decision;
         public ProcSnapshot Snapshot;
@@ -39,7 +39,7 @@ namespace SpyCut.Core
         public DateTime QueuedUtc = DateTime.UtcNow;
     }
 
-    public sealed class Pump : IDisposable
+    public sealed partial class Pump : IDisposable
     {
         sealed class VerifyJob { public RawEvent Event; public Decision Decision; public bool Suspended; public DateTime? Created; public ProcSnapshot Snapshot;
                                  public readonly ConcurrentQueue<RawEvent> More = new ConcurrentQueue<RawEvent>(); }     // learning: reads that arrived meanwhile
@@ -175,6 +175,7 @@ namespace SpyCut.Core
             StartedUtc = DateTime.UtcNow;
             Responder = new Responder(systemRoot, Map, Hot, () => _filter);
             Sessions.SystemRoot = systemRoot;
+            Browsers.SystemRoot = systemRoot;
         }
 
         public TargetFilter Filter { get { return _filter; } set { _filter = value; } }
@@ -238,6 +239,7 @@ namespace SpyCut.Core
         public void Stop()
         {
             try { if (_watcher != null) { _watcher.Enabled = false; _watcher.Dispose(); _watcher = null; } } catch { }
+            StopBrowsers();                                   // before the responder: they hand it work
             try { _verify.CompleteAdding(); } catch { }
             try { _respond.CompleteAdding(); } catch { }
             try { _sessionJobs.CompleteAdding(); } catch { }
@@ -522,6 +524,7 @@ namespace SpyCut.Core
                 EnsureSessionThread();
                 if (!_sessionJobs.TryAdd(e)) { Interlocked.Increment(ref Overflow); LastError = "session-copy queue full"; }
             }
+            if (e.Live && Browsers.IsBrowserName(img)) QueueBrowser(e);
             if (!e.Live || Hot.Count == 0) return;
             var hit = Hot.MatchExact(img, e.CommandLine);
             if (hit != null) { QueueRelaunch(e, hit, false); return; }
@@ -651,7 +654,9 @@ namespace SpyCut.Core
                                                   Message = (hit.Image.Equals(img, StringComparison.OrdinalIgnoreCase) ? "relaunch of " : "renamed copy (same SHA-256) of ") + hit.Image + ": " + rr.Mechanism });
                         continue;
                     }
-                    var r = Responder.Respond(job.Type, e.ProcessId, e.ProcessName, e.TimeUtc, job.Suspended);
+                    // The user's own browser, started by somebody else: only this command line is a relaunch, never the browser itself.
+                    bool own = job.Decision != null && job.Decision.Browser != null && job.Decision.Browser.SubjectIsBrowser;
+                    var r = Responder.Respond(job.Type, e.ProcessId, e.ProcessName, e.TimeUtc, job.Suspended, own);
                     StampDelivery(r, e);
                     KeyClaim c = job.Claim;
                     if (c != null) { c.Key = r.Key; c.Utc = DateTime.UtcNow; if (c.CreatedTicks == 0 && r.Offender != null && r.Offender.CreatedUtc != default(DateTime)) c.CreatedTicks = r.Offender.CreatedUtc.Ticks; }
@@ -857,7 +862,7 @@ namespace SpyCut.Core
         void Raise(string type, RawEvent e, Decision d, ProcSnapshot snap, bool held, string msg)
         {
             string key = e != null ? KeyFor(e.ProcessId, e.ProcessName) : null;
-            if (snap == null && key == null && e != null && e.Live && (type == "alert" || type == "crossapp" || type == "verify-failed"))
+            if (snap == null && key == null && e != null && e.Live && (type == "alert" || type == "crossapp" || type == "verify-failed" || (d != null && d.Browser != null)))
                 snap = SnapshotCached(e);
             TryEnqueue(new PumpItem { Type = type, Event = e, Decision = d, Snapshot = snap, Held = held, IncidentKey = key, Message = msg ?? (d != null ? d.Reason : null) });
         }

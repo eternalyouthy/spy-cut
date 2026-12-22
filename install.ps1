@@ -46,6 +46,10 @@
     LAN survives a lockdown. Other remote-access tools are cut off in any case.
 .PARAMETER NoQuarantine
     Never move the offender's file into quarantine (kill + lockdown only).
+.PARAMETER DeveloperMode
+    You debug browsers yourself: a debugging switch or port on your own browser profile, used by a signed tool, is
+    only reported (or not at all) instead of stopped. A copy of your profile is still stopped. A reinstall keeps
+    the setting; -DeveloperMode:$false turns it off.
 .PARAMETER MaxAncestorKill
     How many parent levels may be killed when they are unsigned and in a user-writable folder
     (0 = never kill a parent; default 1; max 3).
@@ -76,6 +80,7 @@ param(
     [ValidateRange(0, 60)][int]$LearnDays,
     [switch]$KeepRdpFromLan,
     [switch]$NoQuarantine,
+    [switch]$DeveloperMode,
     [ValidateSet('repeat', 'always', 'never')][string]$LockdownOnStop,
     [ValidateRange(-1, 60000)][int]$SecurityLogFlushMs = -1,
     [ValidateRange(0, 3)][int]$MaxAncestorKill = -1,
@@ -278,6 +283,7 @@ $cfg | Add-Member -NotePropertyName installedUtc -NotePropertyValue $(if ($previ
 $resp = $cfg.response
 if ($PSBoundParameters.ContainsKey('KeepRdpFromLan')) { $resp.keepRdpFromLan = [bool]$KeepRdpFromLan }
 if ($PSBoundParameters.ContainsKey('NoQuarantine')) { $resp.quarantine = -not $NoQuarantine }
+if ($PSBoundParameters.ContainsKey('DeveloperMode')) { $resp | Add-Member -NotePropertyName developerMode -NotePropertyValue ([bool]$DeveloperMode) -Force }
 if ($SecurityLogFlushMs -ge 0) { $resp | Add-Member -NotePropertyName securityLogFlushMs -NotePropertyValue $SecurityLogFlushMs -Force }
 if ($LockdownOnStop) { $cfg | Add-Member -NotePropertyName selfDefense -NotePropertyValue ([pscustomobject]@{ lockdownOnStop = $LockdownOnStop }) -Force }
 if ($MaxAncestorKill -ge 0) { $resp.maxAncestorKill = $MaxAncestorKill; $resp.killAncestors = $MaxAncestorKill -gt 0 }

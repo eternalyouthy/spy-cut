@@ -381,6 +381,9 @@ function Get-STAlertHistory {
             $rec.severity = [string](Get-Prop $j 'severity'); $rec.mode = [string](Get-Prop $j 'mode'); $rec.kind = [string](Get-Prop $j 'kind')
             $rec.verdict = [string](Get-Prop $j 'verdict')
             $rec.image = [string](Get-Prop $p 'image'); $rec.signature = [string](Get-Prop $p 'signature'); $rec.sha256 = [string](Get-Prop $p 'sha256')
+            # The user's own browser, used by something else: to trust or to refuse is the program that started it.
+            $b = Get-Prop $j 'browser'
+            if ($b -and (Get-Prop $b 'subjectIsBrowser' $false)) { $rec.image = [string](Get-Prop $b 'launcherImage'); $rec.signature = $null; $rec.sha256 = $null }
             $rec.armed = [bool](Get-Prop (Get-Prop $j 'response') 'armed' $false)
             $rec.quarantine = @(Get-Prop $j 'quarantine' @())
             $rec.appIds = @(Get-Prop $j 'appIds' @() | Where-Object { $_ } | ForEach-Object { [string]$_ })

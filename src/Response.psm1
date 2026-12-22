@@ -49,7 +49,8 @@ function Get-STLowKey {
     $d = $Item.Decision
     $img = if ($d -and $d.Image) { $d.Image } else { $Item.Event.ProcessName }
     $app = if ($d -and $d.Target) { $d.Target.AppName } else { '' }
-    return "low|$(([string]$img).ToLowerInvariant())|$app"
+    $kind = if ([string]$Item.Type -like 'browser-*') { "|$($Item.Type)" } else { '' }
+    return "low|$(([string]$img).ToLowerInvariant())|$app$kind"
 }
 
 function Get-STLowSeenPath { return (Join-Path (Get-STPaths).Data 'lowseen.json') }
@@ -105,7 +106,8 @@ function Get-STIncidentKey {
 }
 
 function Get-STSeverity {
-    param([string]$Type)
+    param([string]$Type, $Finding)
+    if ($Type -like 'browser-*') { if ($Finding -and $Finding.High) { return 'high' }; return 'low' }        # the browser sensors decide it (D64)
     switch ($Type) { 'crossapp' { 'low' } 'alert' { 'high' } 'verify-failed' { 'high' } 'relaunch' { 'high' } 'session-copy' { 'high' } default { 'info' } }
 }
 
@@ -193,6 +195,7 @@ function Find-STIncidentById {
         $i = Read-STText $json | ConvertFrom-Json
         $i | Add-Member -NotePropertyName reportBase -NotePropertyValue (Join-Path (Get-STPaths).Reports $Id) -Force
         foreach ($n in 'dirty', 'written', 'notified') { $i | Add-Member -NotePropertyName $n -NotePropertyValue $true -Force }
+        if (-not (Test-STBrowserBoxDue $i)) { $i.notified = $false }                 # no box was shown for it: one may still become due
         foreach ($n in 'relaunches', 'quarantine', 'desktopCopies', 'events', 'actions', 'targets') { if (-not $i.PSObject.Properties[$n]) { $i | Add-Member -NotePropertyName $n -NotePropertyValue @() } }
         $script:Incidents[[string]$i.key] = $i
         return $i
@@ -303,7 +306,7 @@ function Join-STLateResponse {
 function Add-STIncidentItem {
     <# Adds a pump item (alert / crossapp / verify-failed / relaunch) to its incident. Returns the incident; .isNew on first event. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, [switch]$NoReportFile)
-    $sev = Get-STSeverity $Item.Type
+    $sev = Get-STSeverity $Item.Type $(if ($Item.Decision) { $Item.Decision.Browser } else { $null })
     $key = if ($sev -eq 'low') { Get-STLowKey $Item } else { Get-STIncidentKey $Item }
     $e = $Item.Event; $d = $Item.Decision
     $t = if ($d) { $d.Target } else { $null }
@@ -328,7 +331,17 @@ function Add-STIncidentItem {
         $isNew = $true
         $inc = New-STIncident -Item $Item -Mode $Mode -Key $key -Severity $sev -NoReportFile:$NoReportFile
         $script:Incidents[$key] = $inc
+    }
+    $f = if ($d) { $d.Browser } else { $null }
+    if ($f -and -not (Get-Prop $inc 'browser')) {
+        $inc | Add-Member -NotePropertyName browser -Force -NotePropertyValue ([pscustomobject][ordered]@{
+            text = $f.Text; level = [string]$f.Level; place = $f.Place; dataDir = $f.DataDir; flags = $f.Flags; port = $f.Port; subjectIsBrowser = $f.SubjectIsBrowser
+            pid = $f.BrowserPid; image = $f.BrowserImage; commandLine = $f.BrowserCommandLine; launcherPid = $f.LauncherPid; launcherImage = $f.LauncherImage
+        })
+    }
+    if ($isNew) {
         if ($sev -eq 'low' -and $inc.reportBase) { Set-STLowSeen -Key $key -Id $inc.id }
+        Add-STRelatedIncident -Incident $inc -AppId $(if ($t) { $t.AppId } else { $null }) -Utc $e.TimeUtc
     }
     # A grouped low-severity incident only grows in the install folder: no new Desktop copy, no message box.
     if ($sev -eq 'low' -and -not $isNew) { $inc | Add-Member -NotePropertyName quiet -NotePropertyValue $true -Force }
@@ -361,10 +374,48 @@ function Add-STIncidentItem {
     return $inc
 }
 
+function Add-STRelatedIncident {
+    <#
+        A profile is copied by one process and the browser started on the copy by another: two offenders, two reports. Each
+        names the other if they are about the same app and at most a minute apart.
+    #>
+    param([Parameter(Mandatory)]$Incident, [string]$AppId, [datetime]$Utc)
+    if (-not $AppId) { return }
+    foreach ($o in @($script:Incidents.Values)) {
+        if ($o -eq $Incident -or $o.id -eq $Incident.id -or @(Get-Prop $o 'appIds' @()) -notcontains $AppId) { continue }
+        if (([string]$o.kind -notlike 'browser-*') -and ([string]$Incident.kind -notlike 'browser-*')) { continue }
+        try { $gap = [math]::Abs(($Utc.ToUniversalTime() - [datetime]::Parse([string]$o.lastUtc, $null, 'RoundtripKind').ToUniversalTime()).TotalSeconds) } catch { continue }
+        if ($gap -gt 60) { continue }
+        foreach ($p in @(, @($Incident, $o)) + @(, @($o, $Incident))) {
+            $list = @(Get-Prop $p[0] 'related' @())
+            if (@($list | ForEach-Object { $_.id }) -contains $p[1].id) { continue }
+            $p[0] | Add-Member -NotePropertyName related -NotePropertyValue @($list + [pscustomobject][ordered]@{ id = $p[1].id; kind = $p[1].kind; image = $p[1].process.image; pid = $p[1].process.pid }) -Force
+            $p[0].dirty = $true
+        }
+    }
+}
+
+function Test-STBrowserBoxDue {
+    <#
+        Does a low-severity incident deserve a message box? Not when a known browser only looked into another browser's
+        "Local State": that happens by itself whenever a browser starts with a fresh profile, and no password or cookie is in
+        it. Nor when a browser sensor asked for a quiet report.
+    #>
+    param([Parameter(Mandatory)]$Incident)
+    if ($Incident.severity -ne 'low') { return $true }
+    $b = Get-Prop $Incident 'browser'
+    if ($b) { return [string]$b.level -ne 'Quiet' }
+    if ($Incident.kind -ne 'crossapp') { return $true }
+    return [bool]@(@($Incident.events) | Where-Object { [string]$_.object -and ([string]$_.object) -notmatch '\\Local State$' }).Count
+}
+
 function Get-STPlannedActions {
     <# Actions for items that did not go through the responder (low severity, backlog replay, responder off). #>
     param([string]$Severity, [string]$Mode, $Item)
     $now = [datetime]::UtcNow.ToString('o')
+    if ($Severity -eq 'low' -and [string]$Item.Type -like 'browser-*') {
+        return [pscustomobject]@{ utc = $now; action = 'report only'; result = 'low severity: no kill, no lockdown' }
+    }
     if ($Severity -eq 'low') {
         return [pscustomobject]@{ utc = $now; action = 'report only'; result = 'low severity: a validly signed browser read another browser''s data; no kill, no lockdown' }
     }
@@ -417,6 +468,8 @@ function Get-STVerdictLine {
         $copy = @(@($Incident.events) | ForEach-Object { $_.object } | Where-Object { $_ }) | Select-Object -First 1
         return "$sig process '$($p.image)' (PID $($p.pid)) was started on a COPY of your Telegram session ($app) in '$copy': whoever runs it is logged in as you. $tail"
     }
+    $b = Get-Prop $Incident 'browser'
+    if ($b -and [string]$Incident.kind -like 'browser-*') { return "$sig process '$($p.image)' (PID $($p.pid)) $($b.text). $tail" }
     return "$sig process '$($p.image)' (PID $($p.pid)) read $what. $tail"
 }
 
@@ -656,6 +709,20 @@ function Get-STCommandLineFiles {
     return $out
 }
 
+function Get-STScriptFile {
+    <#
+        The script a script host ran: the first existing file with a script's file type on its command line, or $null. The
+        type matters: later arguments may name the user's own documents, which must never be moved.
+    #>
+    param([string]$CommandLine, [string]$Image)
+    if (-not $Image -or -not [SpyCut.Core.Policy]::RunsAnything($Image, $null)) { return $null }
+    $types = '.ps1', '.psm1', '.bat', '.cmd', '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs', '.wsf', '.wsh', '.hta', '.sct', '.py', '.pyw', '.pyc', '.pyz', '.jar', '.au3', '.a3x', '.ahk', '.lua', '.pl', '.rb', '.php'
+    foreach ($f in @(Get-STCommandLineFiles -CommandLine $CommandLine -Image $Image)) {
+        if ($types -contains [IO.Path]::GetExtension($f).ToLowerInvariant()) { return $f }
+    }
+    return $null
+}
+
 function Get-STLogonInfo {
     <# Logon type / source of the offender's logon session (Security 4624). #>
     param([string]$LogonId)
@@ -779,6 +846,16 @@ function Format-STIncidentText {
             & $L "     $($m.role) PID $($m.pid)  $($m.image)  [$(if ($m.killed) { 'killed' } elseif ($m.frozen) { 'was frozen' } else { 'running' })]$(if ($m.note) { " - $($m.note)" })"
         }
     }
+    $b = Get-Prop $i 'browser'
+    if ($b) {
+        & $L "   Browser:        $(if ($b.pid) { "PID $($b.pid)  " })$(Format-STOneLine $b.image 400)"
+        if ($b.commandLine) { & $L "   Its cmdline:    $(Format-STOneLine $b.commandLine 1000)" }
+        if ($b.dataDir) { & $L "   Profile folder: $(Format-STOneLine $b.dataDir 400)" }
+        if ($b.launcherImage) { & $L "   Started by:     PID $($b.launcherPid)  $(Format-STOneLine $b.launcherImage 400)" }
+        if ($b.port) { & $L "   Port:           $($b.port)" }
+    }
+    if (Get-Prop $i 'closedBefore') { & $L "   Note:           $(Format-STOneLine $i.closedBefore 400)" }
+    foreach ($x in @(Get-Prop $i 'related' @())) { & $L "   See also:       $($x.id) (PID $($x.pid) $(Format-STOneLine $x.image 300), less than a minute apart)" }
     if ($en -and @($en.spawned).Count) {
         & $L '   Processes it started:'
         foreach ($c in @($en.spawned) | Select-Object -First 20) { & $L "     $(& $loc $c.utc)  PID $($c.pid)  $($c.commandLine)" }
@@ -833,7 +910,15 @@ function Format-STIncidentText {
     }
     & $L ''
     & $L '6. WHAT TO DO NOW'
-    if ($i.severity -eq 'low') {
+    if ($i.severity -eq 'low' -and $b) {
+        & $L '   Nothing was stopped. If you did this yourself (a developer tool, browser automation), all is well: with'
+        & $L '   install.ps1 -DeveloperMode SpyCut no longer reports it. If you know nothing about it, close the browser,'
+        & $L '   run a Microsoft Defender Offline scan and find out what the program named above is.'
+    } elseif ($i.severity -eq 'low' -and -not (Test-STBrowserBoxDue $i)) {
+        & $L '   Nothing. A known, signed browser looked into the settings file of another browser ("Local State"), as'
+        & $L '   browsers do on their first start to see what they could import. It opened no passwords and no cookies.'
+        & $L "   What started it is shown above under 'Parent'."
+    } elseif ($i.severity -eq 'low') {
         & $L '   A validly signed browser read another browser''s data (e.g. Edge importing from Chrome).'
         & $L '   If you did not start an import, check that app''s settings (e.g. Edge "import from Chrome on each launch").'
     } else {
@@ -861,6 +946,10 @@ function Format-STIncidentText {
             & $L '   - The copy is a clone of THIS PC''s Telegram session, so "terminate other sessions" does not end it.'
             & $L '     On your phone: Settings > Devices, terminate the session of this PC (that ends the copy too).'
             & $L '     Then log in again on this PC and terminate all other sessions.'
+        } elseif ($b -and $b.subjectIsBrowser) {
+            & $L '   - Do NOT delete the browser: it is your own, something else used it. That is what has to go'
+            & $L "     $(if ($b.launcherImage) { "('Started by' in section 3)." } else { '(it was no longer running, so SpyCut cannot name it).' })"
+            if ($b.place -eq 'copy') { & $L "   - Delete the folder '$(Format-STOneLine $b.dataDir 400)': it holds a copy of your cookies and passwords." }
         } elseif ($shared) {
             & $L "   - Do NOT delete $([IO.Path]::GetFileName([string]$p.image)): it is part of Windows or a script host that"
             & $L '     something else used. The command line and the parent process above show what ran it: remove'
@@ -1016,8 +1105,14 @@ function Get-STAlertText {
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
     $p = $Incident.process; $r = $Incident.response
     $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
-    $lead = if ((Get-Prop $Incident 'kind') -eq 'session-copy') { 'A program was started on a COPY of your Telegram session (whoever runs it is logged in as you):' } else { 'A program read your saved passwords or session data:' }
+    $b = if ([string](Get-Prop $Incident 'kind') -like 'browser-*') { Get-Prop $Incident 'browser' } else { $null }
+    $lead = if ($b) { 'A program is getting at your cookies and passwords through your browser:' } elseif ((Get-Prop $Incident 'kind') -eq 'session-copy') { 'A program was started on a COPY of your Telegram session (whoever runs it is logged in as you):' } else { 'A program read your saved passwords or session data:' }
     $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in '$(Get-STReportFolderName)' (the shortcut on your Desktop):`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
+    if ($b) { $what = Format-STOneLine ($b.text.Substring(0, 1).ToUpperInvariant() + $b.text.Substring(1)) 500 }
+    if ($Incident.severity -eq 'low' -and $b) {
+        return @{ Title = 'SpyCut: your browser is being controlled or examined'
+                  Text = "$($p.image)`n  $what.`n`nNothing was stopped. If you did this yourself (a developer tool), all is well. If not, read $report." }
+    }
     if ($Incident.severity -eq 'low') {
         return @{ Title = 'SpyCut: one browser read another browser''s saved data'
                   Text = "A known, signed app read data of another app:`n  $($p.image)`n  $what`n`nThis is usually an import (for example Edge importing from Chrome). Nothing was stopped.`nDetails: $report" }
@@ -1152,7 +1247,13 @@ function Invoke-STIncidentPipeline {
     $relaunch = $Item.Type -eq 'relaunch'
     $late = [bool]$inc.lateResponse        # the incident was open already and has only now got its response
     # A further event of a known incident: the 1-second flush (Sync-STIncidentReports) rewrites the report.
-    if (-not $inc.isNew -and -not $r -and -not $relaunch) { return $inc }
+    if (-not $inc.isNew -and -not $r -and -not $relaunch) {
+        # Only settings were read so far, now passwords or cookies: the box that was not needed is due.
+        if ($inc.severity -eq 'low' -and -not $inc.notified -and $inc.kind -eq 'crossapp' -and (Test-STBrowserBoxDue $inc)) {
+            try { [void](Send-STIncidentAlert -Incident $inc) } catch { Write-STLog ERROR "message box failed: $_" }
+        }
+        return $inc
+    }
     $adapters = @()
 
     # 1. fallback: firewall lockdown failed -> disable adapters (slow, CIM; only when needed)
@@ -1181,10 +1282,20 @@ function Invoke-STIncidentPipeline {
     $weigh = $r -and $Pump -and $inc.severity -eq 'high' -and ($inc.isNew -or $late)
     if ($weigh) { try { Update-STIncidentNetwork -Incident $inc -Response $r -Pump $Pump } catch { Write-STLog ERROR "network accounting failed: $_" } }
 
+    # 2b. thieves close the browser first, so that its files are free: a fact for the report, no reason to act
+    if ($inc.isNew -and $Pump -and $inc.severity -eq 'high' -and $inc.kind -in 'alert', 'verify-failed') {
+        try {
+            foreach ($a in @($inc.appIds)) {
+                $n = $Pump.Browsers.ClosedBefore($a, $Item.Event.TimeUtc, 60, $Pump.Map)
+                if ($n) { $inc | Add-Member -NotePropertyName closedBefore -NotePropertyValue $n -Force; break }
+            }
+        } catch { Write-STLog WARN "browser closed before the read: $_" }
+    }
+
     # 3. report (+ Desktop copies), message box, event log. A failed report must not cost the user the box, the
     #    event log entry or the quarantine; the incident stays dirty and the 1-second flush tries again.
     try { Write-STIncidentReport $inc } catch { $inc.dirty = $true; Write-STLog ERROR "report write failed: $_" }
-    if (($inc.isNew -or $late) -and -not $relaunch) {
+    if (($inc.isNew -or $late) -and -not $relaunch -and (Test-STBrowserBoxDue $inc)) {
         $hint = if ($Options -and $Options.restoreShortcut) { "double-click the '$($Options.restoreShortcut)' shortcut on your Desktop" } else { $null }
         try { [void](Send-STIncidentAlert -Incident $inc -RestoreHint $hint) } catch { Write-STLog ERROR "message box failed: $_" }
     }
@@ -1206,6 +1317,14 @@ function Invoke-STIncidentPipeline {
             if ($eligibleRole -and $m.Image -and ((-not $r.Armed) -or $m.Killed)) { $images += [string]$m.Image }
         }
         if ($r.OffenderGone -and $r.Offender -and $r.Offender.Image) { $images += [string]$r.Offender.Image }
+        # A script host is part of Windows or an installed tool: what goes to quarantine is the script it ran.
+        if ($inc.isNew -and $inc.severity -eq 'high' -and ((-not $r.Armed) -or $r.Killed -or $r.OffenderGone)) {
+            $sf = Get-STScriptFile -CommandLine $inc.process.commandLine -Image $inc.process.image
+            if ($sf) { $images += $sf }
+        }
+        # The loader that started the browser and left. Invoke-STQuarantine takes only unsigned programs from user folders.
+        $b = Get-Prop $inc 'browser'
+        if ($b -and $inc.isNew -and $b.launcherImage -and -not ($b.launcherPid -and [SpyCut.Core.Proc]::GetImagePath([int]$b.launcherPid))) { $images += [string]$b.launcherImage }
         $qrecs = @()
         foreach ($img in ($images | Select-Object -Unique)) {
             if (@($inc.quarantine | Where-Object { $_.originalPath -eq $img -and $_.status -in 'quarantined', 'locked' }).Count) { continue }
@@ -1372,7 +1491,7 @@ function Write-STSystemAlert {
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
     Get-STIncidents, Reset-STIncidents, Get-STReportedReads, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
-    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STScriptFile, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
-    Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
+    Test-STBrowserBoxDue, Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
     ConvertFrom-STGuardAttempt, Add-STLockdownAttempt, Format-STBytes, Format-STOneLine, ConvertFrom-STLeak, Update-STIncidentNetwork, Get-STLeakVerdict, Get-STLeakText

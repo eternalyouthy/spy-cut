@@ -154,6 +154,7 @@ function Get-STResponseOptions {
         maxAncestorKill = [int](Get-Prop $r 'maxAncestorKill' 1)
         siblings        = [bool](Get-Prop $r 'siblings' $true)       # other programs of the same loader (D50)
         quarantine      = [bool](Get-Prop $r 'quarantine' $true)
+        developerMode   = [bool](Get-Prop $r 'developerMode' $false) # the user debugs browsers (D67)
         keepRdpFromLan  = [bool](Get-Prop $r 'keepRdpFromLan' $false)
         firewallRules   = @(Get-Prop $r 'firewallRules' @())
         restoreShortcut = [string](Get-Prop $r 'restoreShortcut' '')
@@ -179,6 +180,20 @@ function Set-STSessionCopyRoots {
         $acct = Get-Prop $a 'account'
         $name = if ($acct) { "$($a.name) ($acct)" } else { [string]$a.name }
         foreach ($r in @(Get-Prop $a 'roots' @())) { if ($r) { $Watch.AddRoot($name, [string]$r) } }
+    }
+    return $Watch.Count
+}
+
+function Set-STBrowserApps {
+    <# The user's browsers from discovery, for the sensors that watch how a browser is used (D64). Returns how many. #>
+    param([Parameter(Mandatory)]$Watch, [Parameter(Mandatory)]$Config)
+    $Watch.Clear()
+    foreach ($a in @(Get-Prop (Get-Prop $Config 'discovery') 'apps' @())) {
+        if (-not $a -or [string](Get-Prop $a 'status' '') -ne 'ready' -or [string](Get-Prop $a 'category' '') -notlike 'browser-*') { continue }
+        $acct = Get-Prop $a 'account'
+        $engine = if ([string]$a.category -eq 'browser-gecko') { 'gecko' } else { 'chromium' }
+        $Watch.AddApp([string]$a.id, [string](Get-Prop $a 'user'), $(if ($acct) { "$($a.name) ($acct)" } else { [string]$a.name }), $engine,
+            [string[]]@(@(Get-Prop $a 'roots' @()) | Where-Object { $_ }), [string[]]@(@(Get-Prop $a 'browserImages' @()) | Where-Object { $_ }))
     }
     return $Watch.Count
 }
@@ -233,6 +248,8 @@ function Set-STPumpOptions {
     $rs.Lockdown = New-STLayeredLockdown $o
     if ($rs.Guard) { Set-STGuardOptions -Guard $rs.Guard -Options $o }
     [void](Set-STSessionCopyRoots -Watch $Pump.Sessions -Config $Config)      # never let its count leak into this function's output
+    [void](Set-STBrowserApps -Watch $Pump.Browsers -Config $Config)
+    $Pump.Browsers.DeveloperMode = $o.developerMode
     # Always attempt: if neither WFP nor the pre-created rules hold, Apply() fails explicitly and the
     # pipeline falls back to disabling the network adapters.
     $rs.LockdownEnabled = $true
@@ -269,6 +286,7 @@ function New-STHeartbeat {
         tamperEvents = $Pump.TamperEvents; auditRepairs = $Pump.AuditRepairs
         selfReads = $Pump.SelfReads; learning = $Pump.Learning; learnedReads = $Pump.Candidates
         sessionCopy = [pscustomobject][ordered]@{ roots = $Pump.Sessions.Count; checks = $Pump.Sessions.Checks; candidates = $Pump.Sessions.Candidates; hits = $Pump.Sessions.Hits; lastError = $Pump.Sessions.LastError }
+        browsers = [pscustomobject][ordered]@{ apps = $Pump.Browsers.Count; sensors = $Pump.BrowserSensors; checks = $Pump.Browsers.Checks; throwaway = $Pump.Browsers.Throwaway; findings = $Pump.Browsers.Findings; lastError = $Pump.Browsers.LastError }
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
                                                                           failures = $Flusher.Failures; stopped = $Flusher.StoppedReason; eventsLost = $Flusher.EventsLost; realTimeBuffersLost = $Flusher.RealTimeBuffersLost } } else { $null })
         netAccounting = $(if ($Net) { [pscustomobject][ordered]@{ running = $Net.Running; startedUtc = $Net.Trace.StartedUtc.ToString('o'); restarts = $Net.Restarts; sends = $Net.Trace.Sends; names = $Net.Trace.Queries
@@ -282,4 +300,4 @@ function New-STHeartbeat {
 }
 
 Export-ModuleMember -Function New-STFilter, Get-STXPathExclusions, New-STWatcherXPath, New-STWatcherQuery, Get-STHeartbeatPath, New-STHeartbeat,
-    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots, Get-STSharedFolders, New-STLayeredLockdown
+    Get-STResponseOptions, Set-STPumpOptions, Set-STGuardOptions, Set-STSessionCopyRoots, Set-STBrowserApps, Get-STSharedFolders, New-STLayeredLockdown

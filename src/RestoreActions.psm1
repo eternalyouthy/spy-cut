@@ -157,10 +157,17 @@ function Get-STFalsePositiveCase {
         $sig = [SpyCut.Core.Authenticode]::Verify($probe); $status = [string]$sig.Status; $signer = $sig.SignerName
         if (-not ($q -and $q.inQuarantine)) { $uw = [SpyCut.Core.Acl]::IsUserWritable($probe) }      # quarantined files came from a user-writable folder (D24)
     }
+    # A browser started or used by Windows itself (Explorer, Task Scheduler): trusting that would trust every start.
+    if ([string]$Alert.kind -like 'browser-*' -and [SpyCut.Core.Policy]::IsUnder([string]$Alert.image, [Environment]::GetFolderPath('Windows'))) { $tool = $true }
     # Trusted for the apps this alert was about; every app only if the alert names none.
     $apps = @($Alert.appIds)
     $scope = if ($apps.Count) { "the data listed in this alert's app(s) and nothing else: $((@($Alert.targets) | ForEach-Object { ConvertTo-STDisplayText $_ 120 } | Select-Object -First 5) -join '; ')" } else { 'the data of EVERY protected app' }
     $pol = Get-STFalsePositivePolicy -SigStatus $status -Signer $signer -UserWritable $uw -FileMissing $missing -RunsAnything $tool -Changed ([bool]($Alert.sha256 -and $sha -ne $Alert.sha256))
+    # The script of a script host is in quarantine. The host is never trusted, but the user may have the script back.
+    if ($tool -and $q -and -not [string]::Equals([string]$q.originalPath, [string]$Alert.image, [StringComparison]::OrdinalIgnoreCase)) {
+        $pol = [pscustomobject][ordered]@{ Allowed = $true; NeedsConfirmation = $true; Method = 'file'; Reason = $null
+            Warning = "SpyCut can put this script back, but cannot trust it: $([IO.Path]::GetFileName([string]$Alert.image)) runs any script it is given, a password stealer included. If the script reads your data again, SpyCut stops it again. Only continue if you wrote it or are certain where it comes from." }
+    }
     return [pscustomobject]@{ Alert = $Alert; Quarantine = $q; Others = @(Get-STQuarantineOthersFor -Alert $Alert -Primary $q -Quarantine $Quarantine); Policy = $pol; Signer = $signer; Sha256 = $sha; Apps = $apps; Scope = $scope }
 }
 
@@ -183,7 +190,8 @@ function Invoke-STFalsePositive {
             return $res
         }
     }
-    try {
+    if ($Case.PSObject.Properties['Policy'] -and $Case.Policy.Method -eq 'file') { $notes.Add('nothing was trusted: a script host runs whatever it is given') }
+    else { try {
         $w = Add-STFalsePositiveWhitelist -Image $a.image -IncidentId $a.id -Name ([IO.Path]::GetFileName($a.image)) -Confirmed -ExpectedSha256 $Case.Sha256 -Apps $Case.Apps
         $notes.Add("whitelisted ($($w.Policy.Method)): $($a.image), signature $($w.Signature), for $(if ($w.Entry.PSObject.Properties['apps']) { @($w.Entry.apps) -join ', ' } else { 'every app' })")
     } catch {
@@ -201,7 +209,7 @@ function Invoke-STFalsePositive {
         Add-STWindowDecision -Action 'false positive (failed)' -IncidentId $a.id -Details @($notes)
         $res.Failed = 'whitelist'; $res.Notes = @($notes)
         return $res
-    }
+    } }
     # The incident was a false positive: whatever else it quarantined (a parent killed with it) goes back too.
     # Only the alert's own program is whitelisted.
     foreach ($o in @($Case.Others)) {

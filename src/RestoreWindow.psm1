@@ -606,7 +606,13 @@ function Invoke-FalsePositive {
         Show-Result 'This program cannot be trusted' -Text "$($c.Policy.Reason.Substring(0, 1).ToUpperInvariant())$($c.Policy.Reason.Substring(1)).`n`nYou can still use 'Restore network'." -Problem
         return
     }
-    if ($c.Policy.NeedsConfirmation) {
+    $fileOnly = $c.Policy.Method -eq 'file'
+    if ($fileOnly) {
+        $w = Read-Sheet @{ Kind = 'Danger'; Title = 'Put this script back?'; Program = (ConvertTo-STDisplayText $c.Quarantine.originalPath 400); Word = (Get-STConfirmWord); Yes = 'Put it back'; No = 'Cancel'
+                           Text = (ConvertTo-STDisplayText $c.Policy.Warning 1200) }
+        if ($w -eq 'no') { return }
+        if (-not (Test-STConfirmationWord ($w -replace '^typed:', ''))) { Show-Result 'Not confirmed' -Text "You did not type $(Get-STConfirmWord). Nothing was changed." -Problem; return }
+    } elseif ($c.Policy.NeedsConfirmation) {
         $w = Read-Sheet @{ Kind = 'Danger'; Title = 'Are you sure you know this program?'; Program = $image; Word = (Get-STConfirmWord); Yes = 'Trust it'; No = 'Cancel'
                            Text = "$(ConvertTo-STDisplayText $c.Policy.Warning 1200)`n`nIt may then read $($c.Scope)." }
         if ($w -eq 'no') { return }
@@ -617,7 +623,8 @@ function Invoke-FalsePositive {
         if ($w -ne 'yes') { return }
     }
     $r = @(Invoke-Work 'Trust' @{ Case = $c; State = $script:W.Data.State } -Text 'Trusting the program...')[0]
-    if ($r.Ok) { Show-Result 'This program is trusted now' -Text 'SpyCut picks this up within about 10 seconds.' -Items $r.Notes -Problems $r.Problems }
+    if ($r.Ok -and $fileOnly) { Show-Result 'The script is back' -Text 'It is not trusted: if it reads your data again, SpyCut stops it again.' -Items $r.Notes -Problems $r.Problems }
+    elseif ($r.Ok) { Show-Result 'This program is trusted now' -Text 'SpyCut picks this up within about 10 seconds.' -Items $r.Notes -Problems $r.Problems }
     elseif ($r.Failed -eq 'quarantine') { Show-Result 'Nothing was trusted' -Text 'The file could not be restored from quarantine.' -Problems $r.Problems -Problem }
     else { Show-Result 'Trusting the program failed' -Text "$(ConvertTo-STDisplayText $r.Why 800)$(if ($r.Back) { "`n`nThe file goes $(ConvertTo-STDisplayText $r.Back 400)" })" -Problem }
     Invoke-Reload 'Reading the current state...'

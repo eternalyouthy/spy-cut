@@ -90,6 +90,8 @@ namespace SpyCut.Core
         /// catalog app reading another app's data, or for a whitelisted path with the wrong signature.
         /// </summary>
         public bool Learnable;
+        /// <summary>Set by the browser sensors: what they found.</summary>
+        public BrowserFinding Browser;
     }
 
     public sealed class SigInfo

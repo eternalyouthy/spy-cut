@@ -187,6 +187,7 @@ if ($after -gt 0 -and $pump.SkipLiveUpToRecordId -gt 0) {
     $pump.ReplayBacklog($backlogQuery, [int64]$pump.SkipLiveUpToRecordId)
 }
 
+$pump.StartBrowserSensors()
 $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
 $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($filter.Patterns))
 $flusher = New-Object SpyCut.Core.SecurityLogFlusher
@@ -201,6 +202,7 @@ $flushWarned = $false
 Write-Out INFO ("watcher started (mode {0}, pid {1}): {2} target(s), {3} principal(s), {4} cached signature(s), {5} folder(s) watched for updates, {6} running process(es) mapped, firewall rules {7}{8}" -f
     $mode, $PID, $filter.TargetCount, $filter.PrincipalCount, $filter.Cache.Count, $warmer.WatchCount, $seeded, @($options.firewallRules).Count,
     $(if ($after -gt 0) { ", replaying backlog after record $after" } else { '' }))
+Write-Out INFO "browser sensors: $($pump.Browsers.Count) browser(s); launches, $($pump.BrowserSensors)$(if ($options.developerMode) { '; developer mode' })"
 if ((Test-STRespondingMode $mode) -and @($options.firewallRules).Count -eq 0) { Write-Out WARN 'No pre-created firewall rules: a lockdown falls back to disabling network adapters. Re-run install.ps1.' }
 
 # Watching again: now look back. How did the previous run end, and was config.json changed meanwhile?
