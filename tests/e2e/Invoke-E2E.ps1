@@ -207,8 +207,10 @@ try {
             [Threading.Thread]::Sleep(2)
         }
         $readUtc = $null
-        if (Test-Path -LiteralPath $mark) { $readUtc = New-Object DateTime([int64]([IO.File]::ReadAllText($mark).Trim()), 'Utc') }
-        $r = [ordered]@{ trial = $N; expectAllowed = [bool]$ExpectAllowed; read = [bool]$readUtc; killed = [bool]$killedUtc; blocked = [bool]$blockedUtc
+        $didRead = Test-Path -LiteralPath $mark
+        # Killed while it was writing the time: the read happened, but its time is unknown (not the year 1).
+        if ($didRead -and [IO.File]::ReadAllText($mark) -match '^\d{18}$') { $readUtc = New-Object DateTime([int64]$Matches[0], 'Utc') }
+        $r = [ordered]@{ trial = $N; expectAllowed = [bool]$ExpectAllowed; read = $didRead; killed = [bool]$killedUtc; blocked = [bool]$blockedUtc
                          killMs = $null; blockMs = $null; exitCode = $null; readUtc = $readUtc; stages = $null }
         if ($readUtc -and $killedUtc) { $r.killMs = [math]::Round(($killedUtc - $readUtc).TotalMilliseconds, 1) }
         if ($readUtc -and $blockedUtc) { $r.blockMs = [math]::Round(($blockedUtc - $readUtc).TotalMilliseconds, 1) }
@@ -241,6 +243,9 @@ try {
         }
     }
     function Restore-Network {
+        # The rules are enabled one by one. A restore between the first rule and the end of the lockdown is older than
+        # that lockdown and rightly does not lift it, so wait until the watcher has recorded it.
+        for ($i = 0; $i -lt 50 -and -not (Test-STLockdownActive (Read-STJson $paths.State)); $i++) { Start-Sleep -Milliseconds 200 }
         $r = Invoke-STNetworkRestore -IncidentId $null
         Check ($r.Problems.Count -eq 0) "network restore without problems $(if ($r.Problems.Count) { '(' + ($r.Problems -join '; ') + ')' })"
         Check (-not (Test-RuleEnabled $fw $names)) 'block rules disabled again'
