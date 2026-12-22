@@ -314,8 +314,8 @@ namespace SpyCut.Core
     }
 
     /// <summary>
-    /// What the incident reports of the last minutes contain. Filled once before the backlog replay, read-only
-    /// afterwards. An event is recognised by record id AND time: the ids start again at 1 when the log is cleared.
+    /// What the incident reports of the last minutes contain. Filled once before the backlog replay, then used only by
+    /// its thread. An event is recognised by record id AND time: the ids start again at 1 when the log is cleared.
     /// </summary>
     public sealed class ReportedReads
     {
@@ -324,7 +324,28 @@ namespace SpyCut.Core
         readonly Dictionary<string, Record> _records = new Dictionary<string, Record>();
         readonly List<Offender> _offenders = new List<Offender>();
 
+        int _ownPid; string _ownImage, _ownSid; DateTime _ownFromUtc;
+
         public int Count { get { return _records.Count; } }
+
+        /// <summary>
+        /// The watcher that ran before this one. Its own reads (the session-copy check hashes the real key_datas) are
+        /// in the log too, and the pump knows only the PID of the running watcher.
+        /// </summary>
+        public void SetPreviousWatcher(int pid, string image, string sid, DateTime startedUtc)
+        {
+            _ownPid = pid; _ownImage = PathNorm.Normalize(image); _ownSid = sid; _ownFromUtc = startedUtc;
+        }
+
+        bool PreviousWatcher(RawEvent e)
+        {
+            if (_ownPid <= 0) return false;
+            // The replay reads the log in order: from here on the PID belongs to another process.
+            if (e.EventId == 4688 && e.NewProcessId == _ownPid && e.TimeUtc > _ownFromUtc) { _ownPid = 0; return false; }
+            return e.EventId == 4663 && e.ProcessId == _ownPid && e.TimeUtc >= _ownFromUtc
+                && !string.IsNullOrEmpty(_ownSid) && string.Equals(e.SubjectSid, _ownSid, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(PathNorm.Normalize(e.ProcessName), _ownImage, StringComparison.OrdinalIgnoreCase);
+        }
 
         static string Key(long recordId, DateTime utc) { return recordId + "|" + utc.Ticks; }
 
@@ -349,6 +370,7 @@ namespace SpyCut.Core
         /// </summary>
         public bool Covers(RawEvent e, bool responding)
         {
+            if (PreviousWatcher(e)) return true;
             Record r;
             if (_records.TryGetValue(Key(e.RecordId, e.TimeUtc), out r)) return Done(e, r.IncidentId, r.Settled, responding);
             if (e.EventId != 4663) return false;

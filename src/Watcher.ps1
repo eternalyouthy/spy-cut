@@ -140,6 +140,13 @@ if ($after -gt 0) {
         }
     } catch { Write-STLog WARN "could not read the newest Security record: $_"; $after = 0 }
 }
+# Who sends how much, last 60 s, in memory: for "did anything leak?" in a report. Started before the first event is
+# taken. Never needed for detection or response: if it does not start, reports say so and it is tried again.
+$net = New-Object SpyCut.Core.NetAccounting([SpyCut.Core.NetTrace]::DefaultSessionName)
+if (-not $net.Start()) { Write-Out WARN "network accounting is not running ($($net.LastError)); reports cannot say what was sent" }
+$pump.Responder.Net = $net
+$netRestarts = 0
+
 # The live subscription always uses the plain query: combined with a record / age bound, the 4663 part
 # delivered nothing on a real Windows 11 (4688 still arrived), so every restart left SpyCut blind to reads.
 # The backlog since the last run is read separately with an ordinary reader; live events up to the newest
@@ -150,7 +157,14 @@ try { $pump.Start($query, $false) }
 catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exit 5 }
 if ($after -gt 0 -and $pump.SkipLiveUpToRecordId -gt 0) {
     # The remembered record is up to 60 s old: what was already reported since then must not be reported again.
-    try { $pump.Reported = Get-STReportedReads } catch { Write-STLog WARN "recent reports not read, some reads may be reported twice: $_" }
+    try {
+        $known = Get-STReportedReads
+        $pump.Reported = $known
+        # The previous watcher read protected files itself (session-copy check): not a thief, whatever its PID was.
+        if ($hb.PSObject.Properties['pid'] -and $hb.PSObject.Properties['startedUtc']) {
+            $known.SetPreviousWatcher([int]$hb.pid, [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName, $me, [datetime]::Parse([string]$hb.startedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime())
+        }
+    } catch { Write-STLog WARN "recent reports not read, some reads may be reported twice: $_" }
     $backlogQuery = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs 600000
     $pump.ReplayBacklog($backlogQuery, [int64]$pump.SkipLiveUpToRecordId)
 }
@@ -257,11 +271,16 @@ try {
             Write-Out WARN "Security log flush is off ($($flusher.StoppedReason)): events reach the watcher with the default delay of up to about 1 s"
         }
 
+        if ($net.Restarts -ne $netRestarts) {
+            $netRestarts = $net.Restarts
+            Write-Out WARN "network accounting was started again ($netRestarts time(s) so far): $($net.LastError)"
+        }
+
         if ($now -ge $nextBeat) {
             $nextBeat = $now.AddSeconds(60)
             try {
                 Save-DirtySignatures $pump
-                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher -Guard $guard) -Path $hbPath
+                Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $warmer -Mode $mode -StartedUtc $started -Flusher $flusher -Guard $guard -Net $net) -Path $hbPath
             } catch { Write-STLog ERROR "heartbeat failed: $_" }
         }
 
@@ -272,6 +291,7 @@ try {
     try { $flusher.Dispose() } catch { }
     try { $guard.Dispose() } catch { }
     try { $pump.Dispose() } catch { }
+    try { $net.Dispose() } catch { }
     try { Sync-STIncidentReports } catch { }
     try { Save-DirtySignatures $pump; Save-STJson -InputObject (New-STHeartbeat -Pump $pump -Warmer $null -Mode $mode -StartedUtc $started -Flusher $flusher) -Path $hbPath } catch { }
     Write-STLog INFO "watcher stopped (received $($pump.Received): 4663 $($pump.Received4663), 4688 $($pump.Received4688); queued $($pump.Enqueued); responses $($pump.Responder.Responses))"

@@ -23,6 +23,9 @@
          caught as a relaunch, the next run cannot start the quarantined file); a file held open
          by another process (Deny Execute in place, restored in place; once released, moved by the
          watchdog's retry and restored through a held folder handle);
+      5a. did anything leak: the trials (which send nothing) must be reported as such; a program that sends
+         zero bytes to a listener of this harness on this machine's own address, before and after its read,
+         and one whose child does the sending: the report's numbers must match what the listener received;
       5c. learning mode: a reinstall with -LearnDays; an unsigned reader and powershell.exe still get the
          full response; a validly signed reader (signed here with a temporary certificate this machine
          trusts only for the run) is recorded, not stopped; after the review and the switch to Armed it may
@@ -135,6 +138,7 @@ $shortcutPaths = @()
 $simTasks = New-Object Collections.Generic.List[string]
 $testCert = $null
 $flushInfo = $null
+$leakNotes = @()
 try {
     # ------------------------------------------------------------------ 3. install
     Step 'Installing SpyCut in Armed mode'
@@ -183,6 +187,7 @@ try {
     Check $ok 'watcher heartbeat (Armed, targets loaded, guard running, TEST-NET scope)'
     # Never run a trial with an unscoped lockdown: real WFP filters would cut this machine off.
     if (-not $ok) { throw 'the watcher did not confirm the TEST-NET lockdown scope; no trial is run' }
+    Check ($hb.PSObject.Properties['netAccounting'] -and $hb.netAccounting -and [bool]$hb.netAccounting.running) 'network accounting is running'
     Start-Sleep -Seconds 3
 
     # ------------------------------------------------------------------ 4./5. trials
@@ -261,6 +266,8 @@ try {
         $qInfo = if ($rep.Count) { (@($rep[0].quarantine) | ForEach-Object { "$($_.status): $($_.reason) [$((@($_.steps)) -join '; ')] sig=$($_.signature)" }) -join ' / ' } else { 'no report' }
         Check ($null -ne $q -and $q.inQuarantine) "trial ${n}: image quarantined ($qInfo)"
         Check (-not (Test-Path -LiteralPath $exe)) "trial ${n}: image gone from its folder"
+        $nw = if ($rep.Count) { (Read-STText $rep[0].json | ConvertFrom-Json).network } else { $null }
+        Check ($nw -and $nw.verdict -eq 'none' -and $nw.bytesAfterRead -eq 0) "trial ${n}: the report says that nothing was sent$(if ($nw) { " ($($nw.verdict) $($nw.reason))" })"
         if ($rep.Count) { $t.stages = Get-Stages -Trial $t -ReportJson $rep[0].json }
         if ($t.stages) { Write-Host ('       stages (ms): ' + (($t.stages.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', ')) }
         $results += $t
@@ -304,6 +311,50 @@ try {
         $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
         try { $v = $k.GetValue('PendingFileRenameOperations', $null) } finally { $k.Close() }
         return [bool](@($v) | Where-Object { $_ -and $_.EndsWith($Path, [StringComparison]::OrdinalIgnoreCase) })
+    }
+
+    Step 'Did anything leak: the report counts what a listener on this machine received'
+    Add-Type -TypeDefinition @'
+using System.Net; using System.Net.Sockets; using System.Threading;
+public sealed class E2ESink
+{
+    public long Total; public readonly int Port; readonly TcpListener _l;
+    public E2ESink(IPAddress a)
+    {
+        _l = new TcpListener(a, 0); _l.Start(); Port = ((IPEndPoint)_l.LocalEndpoint).Port;
+        new Thread(() => { try { while (true) { var c = _l.AcceptTcpClient(); new Thread(() => Read(c)) { IsBackground = true }.Start(); } } catch { } }) { IsBackground = true }.Start();
+    }
+    void Read(TcpClient c) { var b = new byte[65536]; try { var s = c.GetStream(); int n; while ((n = s.Read(b, 0, b.Length)) > 0) Interlocked.Add(ref Total, n); } catch { } }
+    public void Stop() { _l.Stop(); }
+}
+'@
+    $own = @([Net.Dns]::GetHostAddresses([Net.Dns]::GetHostName()) | Where-Object { $_.AddressFamily -eq 'InterNetwork' -and [string]$_ -match '^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.' }) | Select-Object -First 1
+    Check ($null -ne $own) 'leak: this machine has a private address for the listener'
+    foreach ($case in 'leak', 'leakchild') {
+        if (-not $own) { break }
+        $dir = New-SimDir
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
+        $sink = New-Object E2ESink($own)
+        $p = Start-Sim $exe $(if ($case -eq 'leak') { "leak `"$target`" $own $($sink.Port) 5000 3000000 20" } else { "leakchild `"$target`" $own $($sink.Port) 20" })
+        Check (Wait-For { $p.HasExited -and -not @(Get-SimProcs $dir).Count }) "${case}: the program and its child were stopped"
+        [void](Wait-Quarantine $exe)
+        Start-Sleep -Milliseconds 500
+        $j = Get-ReportJson $exe; $nw = if ($j) { $j.network } else { $null }
+        $got = $sink.Total; $sink.Stop()
+        if (-not $nw) { Check $false "${case}: the report has network numbers"; Restore-Network; continue }
+        $sum = $nw.bytesBeforeRead + $nw.bytesAfterRead
+        $leakNotes += "${case}: listener received $got bytes, report says $($nw.bytesBeforeRead) before + $($nw.bytesAfterRead) after the read ($($nw.verdict)), lost events $($nw.eventsLost)"
+        Write-Host "       $($leakNotes[-1])"
+        # What was handed to Windows but not delivered when the program was killed may be counted: never less.
+        Check ($sum -ge $got -and $sum -le $got + 65536) "${case}: the report's bytes match what the listener received"
+        if ($case -eq 'leak') {
+            Check ($nw.bytesBeforeRead -eq 5000) 'leak: the bytes from before the read are kept apart'
+            Check ($nw.verdict -eq 'likely' -and $j.verdict -match 'assume the data was stolen') 'leak: verdict says assume it was stolen'
+        } else {
+            Check ($nw.bytesAfterRead -gt 0 -and @($nw.destinations | Where-Object { $_.pid -ne $j.process.pid -and $_.bytesAfterRead -gt 0 }).Count -gt 0) 'leakchild: the traffic of the child counts for the program'
+        }
+        Check (@($nw.destinations | Where-Object { $_.remote -eq "${own}:$($sink.Port)" }).Count -gt 0) "${case}: the report names the listener's address"
+        Restore-Network
     }
 
     Step 'Undoing a lockdown: every undo is blocked again at once, and only our restore lifts it'
@@ -371,12 +422,15 @@ try {
     Step 'Watcher restart with a remembered record (planned 24 h restart, reboot, reinstall): reads must still be seen'
     $old = Read-STJson $hbPath
     Check ($old -and [int64]$old.lastRecordId -gt 0) 'heartbeat remembers the last record (the restart replays a backlog)'
-    $reportsBefore = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json').Count
+    $reportsBefore = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json' | ForEach-Object { $_.Name })
     Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'
     $restarted = Wait-For { $h = Read-STJson $hbPath; $h -and [string]$h.pid -ne [string]$old.pid -and $h.mode -eq 'Armed' } 60000
     Check $restarted 'watcher restarted'
     Start-Sleep -Seconds 3
-    Check (@(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json').Count -eq $reportsBefore) 'after the restart: replayed events that were already reported open no second report'
+    # Nothing suspicious ran in between: any new report is about an old event (reported already, or the old watcher's own read).
+    $extra = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json' | Where-Object { $reportsBefore -notcontains $_.Name } | ForEach-Object {
+        try { $x = Read-STText $_.FullName | ConvertFrom-Json; "$($x.kind), live $($x.liveDetection), old watcher $([string]$x.process.pid -eq [string]$old.pid): $($x.verdict)" } catch { $_.Name } })
+    Check ($extra.Count -eq 0) "after the restart: the replayed events open no new report$(if ($extra.Count) { ' [' + ($extra -join ' | ') + ']' })"
     $dir = New-SimDir
     $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
     $t = Invoke-Trial -N 97 -Exe $exe
@@ -600,6 +654,7 @@ try {
     Check (@(Get-STFirewallRules).Count -eq 0) 'no SpyCut firewall rules left'
     try { $wq = [SpyCut.Core.Wfp]::Query((New-Object SpyCut.Core.WfpOptions)); Check ($wq.Ok -and -not $wq.ProviderPresent -and -not $wq.SubLayerPresent -and [SpyCut.Core.Wfp]::CountPresent() -eq 0) 'no SpyCut WFP provider, sublayer or filters left' }
     catch { Check $false "WFP check after uninstall: $($_.Exception.Message)" }
+    Check ([SpyCut.Core.NetTrace]::Query([SpyCut.Core.NetTrace]::DefaultSessionName) -eq 4201) 'network accounting trace session stopped'
     Check ((Get-ExplicitAuditCount $target) -eq $before.saclTarget) 'Login Data: audit SACL as before'
     Check ((Get-ExplicitAuditCount $ud -Dir) -eq $before.saclRoot) 'User Data folder: audit SACL as before'
     $a = Get-STAuditStatus
@@ -648,6 +703,7 @@ if ($ci) {
     Write-Host ('::notice::E2E latency on {0} ({1} trials): read->kill median {2} ms, p95 {3} ms, max {4} ms; read->block median {5} ms, p95 {6} ms, max {7} ms' -f
         $summary.os, $kill.Count, $summary.readToKillMs.median, $summary.readToKillMs.p95, $summary.readToKillMs.max,
         $summary.readToBlockMs.median, $summary.readToBlockMs.p95, $summary.readToBlockMs.max)
+    foreach ($x in $leakNotes) { Write-Host "::notice::E2E $x" }
     if ($flushInfo) { Write-Host ('::notice::E2E Security log flush: every {0} ms, running {1}, {2} flushes, {3} failures{4}' -f $flushInfo.intervalMs, $flushInfo.running, $flushInfo.flushes, $flushInfo.failures, $(if ($flushInfo.stopped) { "; stopped: $($flushInfo.stopped)" } else { '' })) }
     if ($stageMedians.Count) { Write-Host ('::notice::E2E stage medians (ms): ' + (($stageMedians.Keys | ForEach-Object { "$_ $($stageMedians[$_])" }) -join ', ')) }
 }

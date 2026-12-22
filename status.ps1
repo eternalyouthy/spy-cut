@@ -75,6 +75,11 @@ if ($hb) {
     }
     if ($up.TotalMinutes -gt 1) { Write-Host ("  average rate: {0:N1} events/min" -f ($hb.received / $up.TotalMinutes)) }
     Write-Host ("  suspend->verify: {0} suspended, {1} verified, {2} failed; signature cache {3}; {4} folder(s) watched for updates ({5} warmed)" -f $hb.suspends, $hb.verified, $hb.verifyFailed, $hb.sigCache, $hb.warmRoots, $hb.warmed)
+    if ($hb.PSObject.Properties['netAccounting'] -and $hb.netAccounting) {
+        $na = $hb.netAccounting
+        if ($na.running) { Write-Host ("  network accounting: running, {0} sends and {1} names seen, {2} event(s) lost, restarted {3}x" -f $na.sends, $na.names, $na.eventsLost, $na.restarts) }
+        else { Write-Host "  network accounting: NOT running ($($na.lastError)); reports cannot say what was sent" -ForegroundColor Yellow }
+    }
     if ($hb.lastError) { Write-Host "  last error: $($hb.lastError)" -ForegroundColor Yellow }
 } else { Write-Host 'No watcher heartbeat yet.' -ForegroundColor Yellow }
 

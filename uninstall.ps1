@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     In order: stops and deletes the scheduled tasks, resumes any process the watcher left
-    suspended, lifts an active network lockdown (WFP filters, adapters, firewall profiles; the
+    suspended, stops the network accounting trace session, lifts an active network lockdown (WFP filters, adapters, firewall profiles; the
     lockdown is first marked ended by "uninstall") and removes the SpyCut WFP provider and the
     SpyCut firewall rules, removes the Restore shortcut from the Desktops (only links that
     start SpyCut's Restore.ps1), removes SpyCut's own audit ACEs (never ACEs that were there
@@ -47,6 +47,14 @@ try {
     $n = $p.ResumeFromLedger()
     if ($n) { Write-Host "  resumed $n process(es)" }
 } catch { $problems.Add("ledger: $_") }
+
+Step 'Stopping the network accounting trace'
+try {
+    # The watcher was ended by force, which leaves its trace session behind. 4201: there is none.
+    Import-STCore
+    $rc = [SpyCut.Core.NetTrace]::StopSession([SpyCut.Core.NetTrace]::DefaultSessionName)
+    if ($rc -notin 0, 4201) { $problems.Add("trace session: error $rc") }
+} catch { $problems.Add("trace session: $_") }
 
 Step 'Lifting any network lockdown and removing the SpyCut WFP filters and firewall rules'
 if (Test-STLockdownActive $state) {

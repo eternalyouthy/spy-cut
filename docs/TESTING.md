@@ -47,6 +47,9 @@ It refuses to run if SpyCut is installed. What it does:
   restart, both undone by the false-positive restore;
 * Telegram started on a copy of a dummy session (random key bytes, copy made before install):
   stopped, reported as a session copy;
+* did anything leak: the normal trials send nothing, and their reports must say so. Then a test program sends zero bytes
+  to a listener on the machine's own private address, before and after its read, and another one lets its child do the
+  sending. The numbers in the report must match what the listener received;
 * undoing a lockdown: deletes one WFP filter, disables the rules with `netsh`, runs
   `netsh advfirewall set allprofiles state off` and `netsh advfirewall reset`, tries to stop
   the firewall service, then 30 rule disables in 3 s. Each must be blocked again (time printed),
@@ -57,7 +60,7 @@ It refuses to run if SpyCut is installed. What it does:
   get the full response; a signed program (signed with a temporary certificate that the machine trusts only
   during the run) is recorded and not stopped; after the review it may read that app's data in Armed mode and is
   stopped when it reads another app's;
-* uninstalls and checks that nothing is left (also no WFP provider, sublayer or filter).
+* uninstalls and checks that nothing is left (also no WFP provider, sublayer or filter, and no trace session).
 
 It prints median and p95 for **read → kill** and **read → block**, the median of each stage
 (event log delivery, queue, freeze, kill, block), and writes JSON to
@@ -187,6 +190,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-exfil-race.ps1 -Sink <L
 The sink prints the bytes received after the READ marker. Run it 10 times and record the
 median and the maximum. Then:
 
+* Compare section 3a of the report ("Did anything leak?") with the sink's number. The report may count a little more (data handed to
+  Windows but not delivered any more), never less.
 * `-Mode Child`: a child process holds the socket. Is its upload stopped with the tree?
 * `-Mode Stream` in one window (the bystander), then `-Mode Read` in another. Does enabling
   the block rule cut the bystander's **already established** connection? Record yes or no.

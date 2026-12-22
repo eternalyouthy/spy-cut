@@ -1087,6 +1087,32 @@ Describe 'Backlog replay after a restart of the watcher' {
             $pump.PendingResponses | Should Be 1
         } finally { $pump.Dispose() }
     }
+    Context 'reads of the previous watcher itself (session-copy check)' {
+        $ps = "$sys\WindowsPowerShell\v1.0\powershell.exe"; $sid = 'S-1-5-18'; $start = $t0.AddMinutes(-30)
+        function New-Known { $k = New-Object SpyCut.Core.ReportedReads; $k.SetPreviousWatcher(4711, $ps, $sid, $start); return $k }
+        function New-PsRead([int]$ProcId = 4711, [string]$Image = $ps, [string]$Sid = 'S-1-5-18', [datetime]$Utc = $t0) {
+            $e = New-Read 700 'Login Data' $Utc $ProcId $Image; $e.SubjectSid = $Sid; return $e
+        }
+        It 'are never taken for a thief, not even seconds after the restart' {
+            (New-Known).Covers((New-PsRead), $true) | Should Be $true
+            $e = New-PsRead -Utc ([datetime]::UtcNow.AddSeconds(-5)); $e.Live | Should Be $true
+            (New-Known).Covers($e, $true) | Should Be $true
+        }
+        It 'are recognised by PID, image, account and start time together' {
+            (New-Known).Covers((New-PsRead -ProcId 4712), $true) | Should Be $false
+            (New-Known).Covers((New-PsRead -Image $exe), $true) | Should Be $false
+            (New-Known).Covers((New-PsRead -Sid 'S-1-5-21-1111111111-2222222222-3333333333-1001'), $true) | Should Be $false
+            (New-Known).Covers((New-PsRead -Utc $start.AddSeconds(-1)), $true) | Should Be $false
+            (New-Object SpyCut.Core.ReportedReads).Covers((New-PsRead), $true) | Should Be $false
+        }
+        It 'stop counting as its own once the PID belongs to a new process' {
+            $k = New-Known
+            $c = New-Object SpyCut.Core.RawEvent; $c.EventId = 4688; $c.RecordId = 710; $c.TimeUtc = $t0.AddSeconds(5); $c.NewProcessId = 4711; $c.NewProcessName = $ps
+            $k.Covers((New-PsRead), $true) | Should Be $true
+            $k.Covers($c, $true) | Should Be $false
+            $k.Covers((New-PsRead -Utc $t0.AddSeconds(6)), $true) | Should Be $false
+        }
+    }
     It 'skips a damaged report and reads the others' {
         Set-Mocks; Use-NewFolder 'r10'; Write-FirstAlert
         [IO.File]::WriteAllText((Join-Path (Get-STPaths).Reports 'SpyCut_ALERT_20260101-000000.json'), '{ "events": [ {')

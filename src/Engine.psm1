@@ -221,7 +221,7 @@ function Set-STPumpOptions {
 function Get-STHeartbeatPath { Join-Path (Get-STPaths).Data 'heartbeat.json' }
 
 function New-STHeartbeat {
-    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher, $Guard)
+    param([Parameter(Mandatory)]$Pump, $Warmer, [string]$Mode, [datetime]$StartedUtc, $Flusher, $Guard, $Net)
     $p = [Diagnostics.Process]::GetCurrentProcess()
     [pscustomobject][ordered]@{
         pid = $PID; mode = $Mode
@@ -242,6 +242,9 @@ function New-STHeartbeat {
         sessionCopy = [pscustomobject][ordered]@{ roots = $Pump.Sessions.Count; checks = $Pump.Sessions.Checks; candidates = $Pump.Sessions.Candidates; hits = $Pump.Sessions.Hits; lastError = $Pump.Sessions.LastError }
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes
                                                                           failures = $Flusher.Failures; stopped = $Flusher.StoppedReason; eventsLost = $Flusher.EventsLost; realTimeBuffersLost = $Flusher.RealTimeBuffersLost } } else { $null })
+        netAccounting = $(if ($Net) { [pscustomobject][ordered]@{ running = $Net.Running; startedUtc = $Net.Trace.StartedUtc.ToString('o'); restarts = $Net.Restarts; sends = $Net.Trace.Sends; names = $Net.Trace.Queries
+                                                                  flows = $Net.Ring.FlowCount; buckets = $Net.Ring.BucketCount; dropped = $Net.Ring.Dropped; eventsLost = $Net.Trace.Lost()
+                                                                  parseErrors = $Net.Trace.ParseErrors; idFilter = $Net.Trace.IdFilter; error = $Net.Trace.Error; lastError = $Net.LastError } } else { $null })
         lockdownGuard = $(if ($Guard) { [pscustomobject][ordered]@{ running = $Guard.Running; armed = $Guard.Armed; checks = $Guard.Checks; signals = $Guard.Signals
                                                                      wfp = $Guard.UseWfp; testNetOnly = $Guard.Wfp.TestNetOnly
                                                                      undoAttempts = $Guard.Attempts; lastError = $Guard.LastError; subscriptionError = $Guard.SubscriptionError

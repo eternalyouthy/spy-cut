@@ -404,6 +404,11 @@ function Get-STVerdictLine {
         $tail += " Restarted $rl time(s)" + $(if ($rk -eq $rl) { ' and stopped again.' } elseif ($rk) { ", stopped again $rk time(s); the others were NOT stopped." } else { '; NOT stopped again.' })
     }
     $ua = [int](Get-Prop $Incident 'lockdownUndoCount' 0)
+    switch (Get-STLeakVerdict $Incident) {
+        'none'     { $tail += ' Nothing was sent after the read.' }
+        'possible' { $tail += " Sent after the read: $(Format-STBytes $Incident.network.bytesAfterRead)." }
+        'likely'   { $tail += " Sent after the read: $(Format-STBytes $Incident.network.bytesAfterRead); assume the data was stolen." }
+    }
     if ($ua -ge $script:UndoRepeatThreshold) { $tail += " Something keeps trying to turn the network back on ($ua times): likely still active malware." }
     elseif ($ua -gt 0) { $tail += " Something tried to turn the network back on ($ua time(s)); SpyCut blocked it again." }
     if ((Get-Prop $Incident 'kind') -eq 'session-copy') {
@@ -412,6 +417,112 @@ function Get-STVerdictLine {
         return "$sig process '$($p.image)' (PID $($p.pid)) was started on a COPY of your Telegram session ($app) in '$copy': whoever runs it is logged in as you. $tail"
     }
     return "$sig process '$($p.image)' (PID $($p.pid)) read $what. $tail"
+}
+
+# ------------------------------------------------------------------ did anything leak? (D61)
+function Format-STBytes {
+    param([long]$Bytes)
+    $c = [Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -lt 10000) { return "$Bytes bytes" }
+    if ($Bytes -lt 1000000) { return [string]::Format($c, '{0:0} KB', $Bytes / 1000) }
+    if ($Bytes -lt 1000000000) { return [string]::Format($c, '{0:0.0} MB', $Bytes / 1000000) }
+    return [string]::Format($c, '{0:0.00} GB', $Bytes / 1000000000)
+}
+
+function Format-STOneLine {
+    <# Untrusted text (DNS names, paths) inside one report line: no line breaks, control or text-direction characters. #>
+    param([AllowNull()][string]$Text, [int]$Max = 200)
+    $t = [regex]::Replace([string]$Text, '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '?')
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) + ' [...]' }
+    return $t
+}
+
+function ConvertFrom-STLeak {
+    <# Plain, JSON-friendly view of a SpyCut.Core.LeakResult. #>
+    param([Parameter(Mandatory)]$Leak)
+    $x = $Leak
+    [pscustomobject][ordered]@{
+        verdict = $x.Verdict; available = $x.Available; reason = $x.Reason
+        readUtc = ConvertTo-STIso $x.ReadUtc; killUtc = ConvertTo-STIso $x.KillUtc; blockUtc = ConvertTo-STIso $x.BlockUtc
+        fromUtc = ConvertTo-STIso $x.FromUtc; untilUtc = ConvertTo-STIso $x.UntilUtc
+        bytesBeforeRead = $x.BeforeRead; bytesAfterRead = $x.AfterRead
+        bytesUntilKill = $x.UntilKill; bytesUntilBlock = $x.UntilBlock; bytesLater = $x.Later; bytesInsidePc = $x.LocalBytes
+        eventsLost = $x.EventsLost
+        destinations = @($x.Destinations | Select-Object -First 20 | ForEach-Object {
+            [pscustomobject][ordered]@{ pid = $_.Pid; protocol = $_.Protocol; remote = $(if ($_.Address) { [SpyCut.Core.NetRing]::Endpoint($_.Address, $_.Port) } else { $null })
+                                        names = @($_.Names); insidePc = $_.Local; bytesBeforeRead = $_.BeforeRead; bytesAfterRead = $_.AfterRead } })
+        destinationCount = $x.Destinations.Count
+        names = @($x.Names | Select-Object -First 20)
+        otherSenders = @($x.Others | ForEach-Object { [pscustomobject][ordered]@{ pid = $_.Pid; image = $_.Image; bytes = $_.Bytes; topDestination = $_.TopDestination } })
+    }
+}
+
+function Update-STIncidentNetwork {
+    <# Asks the watcher's network accounting what the offender sent. No accounting in this process (tests): nothing is added. #>
+    param([Parameter(Mandatory)]$Incident, $Response, $Pump, [int]$SettleMs = 1000)
+    if (-not $Response -or -not $Pump -or -not $Pump.Responder.Net) { return }
+    $n = ConvertFrom-STLeak $Pump.Responder.Net.Analyze($Response, $Pump.Map, $SettleMs)
+    $old = Get-Prop $Incident 'network'
+    if ($old -and $old.available -and -not $n.available) { return }
+    $Incident | Add-Member -NotePropertyName network -NotePropertyValue $n -Force
+    $Incident.verdict = Get-STVerdictLine $Incident
+    $Incident.dirty = $true
+}
+
+function Get-STLeakVerdict {
+    <#
+        none | possible | likely | unclear | unavailable, or $null: no numbers, or no read to judge by (a program
+        started on a copied Telegram session, a relaunch).
+    #>
+    param($Incident)
+    $n = Get-Prop $Incident 'network'
+    if (-not $n -or (Get-Prop $Incident 'severity') -ne 'high' -or (Get-Prop $Incident 'kind') -notin 'alert', 'verify-failed') { return $null }
+    return [string](Get-Prop $n 'verdict')
+}
+
+function Get-STLeakText {
+    <# Report section "did anything leak?" as lines; empty without numbers. Names and addresses come from outside: display text only. #>
+    param([Parameter(Mandatory)]$Incident)
+    $n = Get-Prop $Incident 'network'
+    if (-not $n) { return @() }
+    $show = { param($s) Format-STOneLine $s }
+    $at = { param($u) if ($u) { ([datetime]::Parse([string]$u, $null, 'RoundtripKind')).ToLocalTime().ToString('HH:mm:ss') } else { '-' } }
+    $v = Get-STLeakVerdict $Incident
+    $sent = Format-STBytes $n.bytesAfterRead
+    $from = if ($v) { 'the read' } else { 'it started' }
+    $out = @()
+    switch ($v) {
+        'none'     { $out += 'The program sent nothing to the network after it read your data: the theft most likely failed.' }
+        'possible' { $out += "$sent were sent after the read. That may be just the set-up of a connection, but a few"; $out += 'passwords would fit too. To be safe, follow the checklist in section 6.' }
+        'likely'   { $out += "$sent WERE SENT AFTER THE READ: assume your data was stolen and follow section 6 now." }
+        'unclear'  {
+            if (Get-Prop (Get-Prop $Incident 'response') 'offenderProtected' $false) { $out += 'Unclear: this is a Windows process that also sends data for other programs.' }
+            else { $out += "Unclear: SpyCut saw nothing sent after the read, but $(& $show $n.reason)."; $out += 'Treat your data as possibly stolen.' }
+        }
+        default    { if (-not $n.available) { $out += "Unknown: $(& $show $n.reason). Treat your data as possibly stolen." } }
+    }
+    if (-not $n.available) { return $out }
+    $out += "Sent after ${from}:   $sent$(if ($n.bytesAfterRead) { " (until it was stopped: $(Format-STBytes $n.bytesUntilKill); then until the network was off: $(Format-STBytes $n.bytesUntilBlock); later: $(Format-STBytes $n.bytesLater))" })"
+    $out += "Sent before that:  $(Format-STBytes $n.bytesBeforeRead) since $(& $at $n.fromUtc)"
+    if ($n.bytesInsidePc) { $out += "To other programs on this PC: $(Format-STBytes $n.bytesInsidePc) (did not leave it directly)" }
+    if ($n.reason -and $v -in 'possible', 'likely') { $out += "It may be more: $(& $show $n.reason)." }
+    if (@($n.destinations).Count) {
+        $out += 'Where to:'
+        foreach ($d in @($n.destinations)) {
+            $who = if ($d.remote) { "$($d.protocol) $($d.remote)" } else { 'further addresses, not listed one by one' }
+            $nm = @($d.names | ForEach-Object { & $show $_ })
+            $out += "  $who$(if ($nm.Count) { "  ($($nm -join ', '))" })$(if ($d.insidePc) { '  [this PC]' })  after: $(Format-STBytes $d.bytesAfterRead), before: $(Format-STBytes $d.bytesBeforeRead)  PID $($d.pid)"
+        }
+        if ($n.destinationCount -gt @($n.destinations).Count) { $out += "  ($($n.destinationCount) in all)" }
+    }
+    if (@($n.names).Count) { $out += "Names it looked up: $((@($n.names) | ForEach-Object { & $show $_ }) -join ', ')" }
+    if (@($n.otherSenders).Count) {
+        $out += "Other programs that sent data after $from (for context; usually unrelated):"
+        foreach ($o in @($n.otherSenders)) { $out += "  $(Format-STBytes $o.bytes)  PID $($o.pid)  $(& $show $o.image)$(if ($o.topDestination) { ", mostly to $(& $show $o.topDestination)" })" }
+    }
+    $out += "Counted until $(& $at $n.untilUtc). Only sizes, addresses and names are recorded, never content, so this cannot"
+    $out += 'show WHAT was sent. Data handed to another program to send would be missing here.'
+    return $out
 }
 
 # ------------------------------------------------------------------ enrichment (after containment)
@@ -680,6 +791,12 @@ function Format-STIncidentText {
     }
     if ($en -and (Get-Prop $en 'persistenceNote')) { & $L "   Autostart scan: $($en.persistenceNote)" }
     & $L ''
+    $leak = @(Get-STLeakText $i)
+    if ($leak.Count) {
+        & $L $(if (Get-STLeakVerdict $i) { '3a. DID ANYTHING LEAK?' } else { '3a. NETWORK TRAFFIC' })
+        foreach ($x in $leak) { & $L "   $x" }
+        & $L ''
+    }
     & $L "4. TIMELINE ($($i.eventCount) event(s); first $(@($i.events).Count) listed)"
     foreach ($e in @($i.events)) { $ep = Get-Prop $e 'pid'; & $L "   $(& $loc $e.timeUtc)  $($e.type)  $(if ($ep) { "PID $ep  " })$($e.object)" ; if ($e.reason) { & $L "        reason: $($e.reason)" } }
     foreach ($x in @(Get-Prop $i 'relaunches' @())) {
@@ -733,6 +850,8 @@ function Format-STIncidentText {
             & $L '   Unless you know the program and it is harmless (section 7), assume the data is stolen:'
             & $theft '   - From ANOTHER device: change your passwords;'
         }
+        $lv = Get-STLeakVerdict $i
+        if ($lv -eq 'likely' -and -not $predates) { & $theft '   - Assume your data was stolen (section 3a). From ANOTHER device, now: change your passwords;' }
         & $L '   - Run a full Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options).'
         if ((Get-Prop $i 'kind') -eq 'session-copy') {
             $copy = @(@($i.events) | ForEach-Object { $_.object } | Where-Object { $_ }) | Select-Object -First 1
@@ -752,7 +871,11 @@ function Format-STIncidentText {
         } else {
             & $L '   - Delete the file shown above and every autostart entry listed for it.'
         }
-        if (-not $predates) { & $theft '   - If the theft may have succeeded, from ANOTHER device: change your passwords;' }
+        if (-not $predates -and $lv -ne 'likely') {
+            & $theft $(if ($lv -eq 'none') { '   - Nothing was seen leaving (section 3a). To be completely safe, from ANOTHER device: change your passwords;' }
+                       else { '   - If the theft may have succeeded, from ANOTHER device: change your passwords;' })
+        }
+
         if ($r -and $r.armed -and (Test-STNetworkBlocked $i)) {
             & $L '   - The network stays OFF until you restore it. Restore only after reading this report:'
             if ($script:RestoreShortcut) { & $L "     double-click the '$($script:RestoreShortcut)' shortcut on your Desktop (it asks for administrator rights)." }
@@ -915,8 +1038,15 @@ function Get-STAlertText {
     $end = if (Test-STNetworkBlocked $Incident) { "Read $report.`nTo get the network back after reading it: $hint." } else { "Unplug the network cable or turn Wi-Fi off now, then read $report." }
     # Learning mode: a program that was here before SpyCut may have done this many times already.
     $old = if (Test-STMayPredate $Incident) { "`n`nSpyCut was installed only recently: this program may have been on this PC, and reading your passwords, before that. Change your passwords from another device." } else { '' }
+    $sent = switch (Get-STLeakVerdict $Incident) {
+        'none'     { ' It sent nothing to the network after reading.' }
+        'possible' { " After reading, it sent $(Format-STBytes $Incident.network.bytesAfterRead) to the network: probably little or nothing was stolen, but it is not certain." }
+        'likely'   { "`n`nAfter reading, it sent $(Format-STBytes $Incident.network.bytesAfterRead) to the network: ASSUME YOUR DATA WAS STOLEN.$(if (-not $old) { ' Change your passwords from another device.' })" }
+        default    { '' }
+    }
     return @{ Title = $title
-              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net$old`n`n$end" }
+              Text = "$lead`n  $($p.image)`n  $what`n`n$k $net$sent$old`n`n$end" }
+
 }
 
 function Send-STUserMessage {
@@ -1045,6 +1175,11 @@ function Invoke-STIncidentPipeline {
         try { Save-STResponseState -IncidentId $inc.id -Response $r -Adapters $adapters -Hotlist $Pump.Hot } catch { Write-STLog ERROR "state update failed: $_" }
     }
 
+    # 2a. what did it send? Everything is contained already; the last trace events take about 0.1 s to arrive, and
+    #     the message box should say it. Without them (1 s at most) the box goes out all the same.
+    $weigh = $r -and $Pump -and $inc.severity -eq 'high' -and ($inc.isNew -or $late)
+    if ($weigh) { try { Update-STIncidentNetwork -Incident $inc -Response $r -Pump $Pump } catch { Write-STLog ERROR "network accounting failed: $_" } }
+
     # 3. report (+ Desktop copies), message box, event log. A failed report must not cost the user the box, the
     #    event log entry or the quarantine; the incident stays dirty and the 1-second flush tries again.
     try { Write-STIncidentReport $inc } catch { $inc.dirty = $true; Write-STLog ERROR "report write failed: $_" }
@@ -1088,6 +1223,8 @@ function Invoke-STIncidentPipeline {
     if ($inc.isNew) {
         try { Invoke-STIncidentEnrichment -Incident $inc -Pump $Pump } catch { Write-STLog ERROR "enrichment failed: $_" }
     }
+    # A program that was not stopped (Test mode, a failed kill) has gone on sending: count again.
+    if ($weigh -and -not ($r.Killed -or $r.OffenderGone)) { try { Update-STIncidentNetwork -Incident $inc -Response $r -Pump $Pump } catch { Write-STLog ERROR "network accounting failed: $_" } }
     $inc.verdict = Get-STVerdictLine $inc
     $inc.dirty = $true
     try { Write-STIncidentReport $inc } catch { Write-STLog ERROR "report write failed: $_" }
@@ -1232,4 +1369,4 @@ Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-S
     ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
-    ConvertFrom-STGuardAttempt, Add-STLockdownAttempt
+    ConvertFrom-STGuardAttempt, Add-STLockdownAttempt, Format-STBytes, ConvertFrom-STLeak, Update-STIncidentNetwork, Get-STLeakVerdict, Get-STLeakText

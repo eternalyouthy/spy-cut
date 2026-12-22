@@ -228,6 +228,8 @@ try {
         $task = Get-STTask 'Watcher'; $running = $task -and $task.State -eq 4
         $uptimeH = if ($hb) { ([datetime]::UtcNow - [datetime]::Parse($hb.startedUtc, $null, 'RoundtripKind')).TotalHours } else { 0 }
     }
+    # The watcher restarts its trace session by itself; one that stays down is worth a line in the log.
+    if ($running -and $hb -and $hb.PSObject.Properties['netAccounting'] -and $hb.netAccounting -and -not $hb.netAccounting.running) { Note "network accounting is not running: $($hb.netAccounting.lastError)" }
     if (-not $running -or $age -gt 180) {
         Write-STLog WARN ("watchdog: watcher {0} (heartbeat age {1:N0} s); restarting" -f $(if ($running) { 'hung' } else { 'not running' }), $age)
         Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'

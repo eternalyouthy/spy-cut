@@ -218,6 +218,7 @@ namespace SpyCut.Core
         public bool LockdownActive;                   // set after a successful lockdown, or from state.json at start
         public ILockdown Lockdown = new FirewallLockdown();
         public LockdownGuard Guard;                   // armed after every successful lockdown (D51)
+        public NetAccounting Net;                     // who sent what in the last minute (D61); null = not running (tests)
         public readonly ProcMap Map;
         public readonly Hotlist Hot;
         public long Responses, Kills, LockdownsApplied;
@@ -293,6 +294,7 @@ namespace SpyCut.Core
             {
                 var r = new ResponseResult { Trigger = trigger, Armed = Armed, EventUtc = eventUtc, StartUtc = DateTime.UtcNow };
                 Responses++;
+                if (Net != null) Net.Ring.Hold(eventUtc);     // keep the minute before this event until the report has read it
                 var held = new List<Held>();
                 _hotlistByCmd = hotlistByCommandLine;
                 try { Run(r, pid, expectedImage, eventUtc, alreadySuspended, held); }

@@ -22,7 +22,7 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 > shortcut. A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
 > choose so): **unknown unsigned programs and scripts are killed and the network is cut from the
 > first minute.** To only watch, install with `-Mode Test`.
-> CI runs a full cycle (install, kill, lockdown, report, quarantine, restore, learning and its
+> CI runs a full cycle (install, kill, lockdown, report with the leak check, quarantine, restore, learning and its
 > review, uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
 > are swapped for rules that block only a test network, and the parts that need a desktop
 > (message box, Desktop reports, UAC, the Restore window, Remote Desktop, the adapter
@@ -313,6 +313,8 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   with `-KeepRdpFromLan`, inbound RDP from private ranges); restore removes the filters,
   uninstall removes the provider and sublayer too. `netsh wfp show filters` lists them.
 * **Event source** `SpyCut` in the Application log.
+* **Event tracing (ETW) session** `SpyCut`, only while the watcher runs, for
+  ["Did anything leak?"](#did-anything-leak). `logman query -ets` lists it.
 * **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
   used only in Armed and Learn mode.
 
@@ -347,7 +349,8 @@ Test mode SpyCut only writes the report and shows the message box; the report sa
 6. **Report** for every logged-on user in their own folder `%ProgramData%\SpyCut\user-reports\<SID>`
    (they can read it, only SpyCut writes it), opened by the `SpyCut reports` shortcut on their
    Desktop, plus the full copy in `%ProgramData%\SpyCut\reports`;
-   a **message box** in every session, and an entry in the Application log.
+   a **message box** in every session, and an entry in the Application log. Both the report and the
+   box say whether the program [sent anything](#did-anything-leak) after it read your data.
 
 Windows logs process creation slightly *after* the process starts, so a relaunched copy can
 run for a fraction of a second before it is killed. By then the network is already off.
@@ -355,6 +358,31 @@ run for a fraction of a second before it is killed. By then the network is alrea
 **Remote access warning.** A lockdown cuts off Remote Desktop unless you installed with
 `-KeepRdpFromLan` (LAN only). Tailscale, ZeroTier, RustDesk, AnyDesk, TeamViewer and Parsec
 are always cut off. If the adapter fallback is used, no exemption works at all.
+
+### Did anything leak?
+
+SpyCut sees a read only after it has happened, so after an alert the real question is whether the data left
+the PC. The report answers it with numbers (section 3a): how many bytes the program and everything it
+started sent after the read, how much of that before the kill and before the network was off, where to,
+and one conclusion:
+
+| Sent after the read | The report says |
+|---|---|
+| Nothing | The theft most likely failed |
+| Less than 4 KB | Possible: perhaps only the set-up of a connection, but a few passwords would fit |
+| 4 KB or more | **Assume your data was stolen**: change your passwords from another device |
+| Cannot be told (events lost, program still running, ...) | Unclear or unknown, and why |
+
+* **What is recorded:** for each program, how many bytes it sent to which address, and the names it looked up
+  (DNS). It stays in memory only: 60 seconds for the byte counts (up to two minutes after an alert), 10 minutes for the names.
+  Only an alert writes something to disk: the numbers of the program in question, plus the programs that
+  sent the most in the same time, for comparison.
+* **What is never recorded:** content. SpyCut does not decrypt or store your traffic. That would need
+  a certificate that can open all your HTTPS, and a buffer full of your passwords and cookies: exactly
+  what a stealer is looking for. ([D47](docs/DECISIONS.md) has the details.)
+* **Limits:** sizes cannot prove *what* was sent. If a stealer makes another program send the data
+  (for example by injecting code into it), it is missing from the count. The same goes for WSL, virtual machines and
+  files copied to a network share. If in doubt, change your passwords.
 
 ### A lockdown cannot be lifted by accident or by malware
 
@@ -499,7 +527,8 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
 | 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
-| 5 | "Did anything leak?" network accounting, [alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
+| 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
+| 5 | [Alerts when SpyCut itself is stopped](#planned-before-v10-if-spycut-itself-is-stopped), resistance to CPU starvation, full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, decoys, quarantine of script payloads, Sysmon | |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
 

@@ -78,6 +78,7 @@ D49 (when one app may read another app's data).
 **Did anything leak?**
 
 * [D47](#d47--did-anything-leak-from-traffic-metadata-never-from-decrypted-traffic) "Did anything leak?" from traffic metadata, never from decrypted traffic
+* [D61](#d61-network-accounting-as-built) Network accounting as built
 
 **Keeping the tool itself safe**
 
@@ -993,7 +994,7 @@ reads profile data.
 
 ## D47 — "Did anything leak?" from traffic metadata, never from decrypted traffic
 
-*Status: planned, not implemented yet.*
+*Status: implemented; [D61](#d61-network-accounting-as-built) says what was built differently (finer buckets) and why.*
 
 The read that triggers an alert (4663) is logged after it happened, so the honest question after every
 incident is whether the stolen data left the PC before the kill and the lockdown. The report should
@@ -1444,6 +1445,10 @@ were already reported: "No response was run", with a "NOT stopped" box, about a 
   cleared. A report lists at most 200 events; later reads of the same process, up to the last one it counted, are covered too.
 * **A read that is not in the report yet**, but was made before SpyCut killed that very process (same PID and image, between its start
   and the kill), is added to the existing report: no second box, no second response.
+* **The previous watcher's own reads are not a theft.** To recognise a copied Telegram session the watcher reads the real
+  `key_datas` itself. It ignores its own reads by PID, but after a restart they carry the PID of the old watcher: they were
+  reported as "powershell.exe read Telegram", and if they were younger than 30 s the network was cut again. The heartbeat names the
+  old watcher; its reads are skipped if PID, image, account and start time fit, until the log shows a new process with that PID.
 * **Everything else is reported as before**, also when it comes from the same program: a new process, or a read that was
   really missed. If a report cannot be read, its events are reported again: twice is better than never.
 * **"Reported" is not "stopped".** If the report says the process was not stopped and the event is younger than 30 s, the
@@ -1453,6 +1458,38 @@ Considered and rejected: saving the last record id after every incident (events 
 would be lost without a report); a separate file of handled records (the reports already hold them).
 
 Known gap: in Test mode, a read in the last second before a forced stop can still get a report of its own.
+
+## D61: Network accounting as built
+
+D47 decided what to record and what never to record. Building it settled the rest:
+
+* **Buckets of 10 ms, not of one second.** The kill comes some 50 ms after the read. With one-second buckets, the bytes sent before
+  the read, before the kill and after it would all be in the same bucket, and the split is the whole point. Above a fixed number of
+  buckets the ring falls back to one second, so memory stays bounded. An alert keeps its data for up to two minutes; otherwise
+  60 seconds are kept. Names from DNS answers are kept for 10 minutes: programs look a name up once and use it for long.
+* **Whose traffic counts.** The program, everything it started (also children that have already exited) and a parent that is not
+  validly signed. A signed parent, such as the browser a download was opened from, has traffic of its own: it appears only in the
+  list of other senders. Process start times are compared, so an earlier process with the same ID is not blamed.
+* **The verdict** follows what left the PC after the read. 4 KB or more: assume the data was stolen. Less, but not zero: possible (a
+  TLS connection set-up is about that size, and so are a few passwords). Zero: "the theft most likely failed", but **only if the
+  count is complete**. If events were lost or late, the program is still running (Test mode), the read is too old, or the program passed data to another
+  one on this PC, the report says "unclear". If the session was not running, it says "unknown". A Windows process that
+  sends data for others (`svchost.exe`) is always "unclear". Traffic to 127.0.0.1 has not left the PC and is listed separately.
+* **Only where there was a read.** For a program started on a copied Telegram session the report shows the numbers without a
+  conclusion about theft. Low-severity reports have no such section.
+* **The response does not wait for it.** The count is made after the kill and the lockdown and before the message box, so the box can
+  say it. A marker event of our own shows when all earlier events have arrived (about 0.1 s, at most 1 s).
+* **The session is repaired by the watcher itself.** If another program stops it, it starts again after a few seconds, less often each time it fails.
+  A session left over from a killed watcher is replaced at the start, and uninstall stops it. The watchdog only logs
+  that it is down; an alert for a blinded sensor belongs to the planned self-tests.
+* **DNS names and paths are untrusted text.** Line breaks and invisible characters are replaced, so a name cannot forge a line
+  of the report.
+
+Measured in Windows Sandbox: the count matched what a local listener received to the byte, from 100 bytes to 160 MB and also when the sender was
+killed in the middle of sending; no event was lost at 116 MB/s.
+
+Known gaps: traffic of WSL, virtual machines and raw sockets is not attributed to a program; a file copied to a network share is sent by the
+Windows kernel, not by the program (it appears among the other senders); a stealer that makes another program send its data is not seen.
 
 ## Open items
 
