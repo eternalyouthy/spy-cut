@@ -127,7 +127,14 @@ public static class Suspect
                 sec = int.Parse(a[3]);
                 var s = ConnectPrivate(a[1], a[2]);
                 var end = DateTime.UtcNow.AddSeconds(sec);
-                while (DateTime.UtcNow < end) { SendZeros(s, 1000); Thread.Sleep(2); }
+                // Once per millisecond. Sleep would wait about 16 ms, and SpyCut can stop the program within that gap.
+                var gap = System.Diagnostics.Stopwatch.StartNew();
+                while (DateTime.UtcNow < end)
+                {
+                    SendZeros(s, 1000);
+                    while (gap.Elapsed.TotalMilliseconds < 1) Thread.SpinWait(50);
+                    gap.Restart();
+                }
                 return 0;
             }
             else if (mode == "respawn")
