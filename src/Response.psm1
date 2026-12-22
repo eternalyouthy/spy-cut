@@ -198,6 +198,47 @@ function Find-STIncidentById {
     } catch { return $null }
 }
 
+function ConvertTo-STUtc($v) {
+    if (-not $v) { return [datetime]::MinValue }
+    if ($v -is [datetime]) { return $v.ToUniversalTime() }
+    return [datetime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+}
+
+function Get-STReportedReads {
+    <#
+        What the incident reports of the last minutes contain, for the backlog replay after a restart of the watcher
+        (SpyCut.Core.ReportedReads). The replay reads at most 10 minutes back, and a report is written after its
+        events, so older files cannot matter. An unreadable report is skipped: its reads are then reported again.
+    #>
+    param([int]$MaxAgeMinutes = 11, [int]$MaxReports = 200)
+    $known = New-Object SpyCut.Core.ReportedReads
+    $dir = (Get-STPaths).Reports
+    if (-not (Test-Path -LiteralPath $dir)) { return $known }
+    $since = [datetime]::UtcNow.AddMinutes(-$MaxAgeMinutes)
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter 'SpyCut_ALERT_*.json' -File | Where-Object { $_.LastWriteTimeUtc -ge $since } |
+               Sort-Object LastWriteTimeUtc -Descending | Select-Object -First $MaxReports)
+    foreach ($f in $files) {
+        try {
+            $i = Read-STJson $f.FullName
+            if (-not $i) { continue }
+            $r = Get-Prop $i 'response'; $p = Get-Prop $i 'process'; $events = @(Get-Prop $i 'events' @())
+            $killed = [bool](Get-Prop $r 'killed' $false)
+            $settled = $killed -or (Get-Prop $r 'offenderGone' $false) -or (Get-Prop $r 'offenderProtected' $false) -or
+                       (Get-Prop $i 'severity') -eq 'low' -or -not (Test-STRespondingMode ([string](Get-Prop $i 'mode')))
+            foreach ($e in $events) {
+                $known.AddRecord([int64](Get-Prop $e 'recordId' 0), (ConvertTo-STUtc (Get-Prop $e 'timeUtc')), $f.BaseName, ($settled -or (Get-Prop $e 'type') -eq 'relaunch'))
+            }
+            if (-not $p) { continue }
+            $from = ConvertTo-STUtc (Get-Prop $p 'startedUtc')
+            if ($from -eq [datetime]::MinValue) { $from = ConvertTo-STUtc (Get-Prop $i 'firstUtc') }
+            $countedTo = if ([int](Get-Prop $i 'eventCount' 0) -gt $events.Count) { ConvertTo-STUtc (Get-Prop $i 'lastUtc') } else { [datetime]::MinValue }
+            $killedAt = if ($killed) { ConvertTo-STUtc (Get-Prop $r 'endUtc') } else { [datetime]::MinValue }
+            $known.AddOffender([int](Get-Prop $p 'pid' 0), [string](Get-Prop $p 'image'), $from, $countedTo, $killedAt, $f.BaseName, [bool]$settled)
+        } catch { Write-STLog WARN "report $($f.Name) not read, its reads may be reported again: $($_.Exception.Message)" }
+    }
+    return $known
+}
+
 function New-STIncident {
     param($Item, [string]$Mode, [string]$Key, [string]$Severity, [switch]$NoReportFile)
     $e = $Item.Event; $d = $Item.Decision; $s = $Item.Snapshot; $r = $Item.Response
@@ -230,6 +271,34 @@ function New-STIncident {
     return $inc
 }
 
+function Join-STLateResponse {
+    <#
+        A response that arrives after its incident was opened: the incident takes it over (verdict, report, box and
+        restore advice all read $inc.response). Also when an earlier response did not kill the process and this one
+        did; never the other way round ("already gone" after a kill). Returns $true if it was taken over.
+    #>
+    param([Parameter(Mandatory)]$Incident, [Parameter(Mandatory)]$Item)
+    $new = ConvertFrom-STResponse $Item.Response
+    $old = Get-Prop $Incident 'response'
+    if (-not $new -or ($old -and ((Get-Prop $old 'killed' $false) -or -not $new.killed))) { return $false }
+    # What Get-STPlannedActions wrote ("no response was run ...") is no longer true.
+    $keep = @(@($Incident.actions) | Where-Object { $_ -and $_.action -notin 'none', 'none (Test mode)', 'report only' })
+    $Incident.actions = @($keep) + @(ConvertFrom-STResponseActions $Item.Response)
+    $Incident.response = $new
+    # Taken while the process was frozen: fills what the first event could not know.
+    $s = $Item.Snapshot; $p = $Incident.process
+    if ($s) {
+        $started = ConvertTo-STIso $s.CreatedUtc
+        $facts = @{ commandLine = $s.CommandLine; startedUtc = $started; parentPid = $s.ParentPid; parentImage = $s.ParentImage; parentCommandLine = $s.ParentCommandLine
+                    ancestry = @($s.Ancestry); sessionId = $s.SessionId; userSid = $s.UserSid }
+        foreach ($n in $facts.Keys) { if (-not $p.$n -and $facts[$n]) { $p.$n = $facts[$n] } }
+        if (-not $s.Error) { $p.snapshotError = $null }
+    }
+    # A box already sent for this incident said "NOT stopped": one more with what really happened.
+    $Incident.notified = $false
+    return $true
+}
+
 function Add-STIncidentItem {
     <# Adds a pump item (alert / crossapp / verify-failed / relaunch) to its incident. Returns the incident; .isNew on first event. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, [switch]$NoReportFile)
@@ -248,6 +317,11 @@ function Add-STIncidentItem {
     $inc = $script:Incidents[$key]
     if (-not $inc -and $isRelaunch -and $Item.Hot) { $inc = Find-STIncidentById ([string]$Item.Hot.IncidentId) }
     if (-not $inc -and $sev -eq 'low') { $inc = Find-STQuietLowIncident $key }
+    # Replayed after a restart of the watcher, and part of an incident reported before it.
+    $listed = $false
+    $known = [string](Get-Prop $e 'IncidentId')
+    if (-not $inc -and $known) { $inc = Find-STIncidentById $known }
+    if ($inc -and $known) { $listed = [bool]@(@($inc.events) | Where-Object { $_.recordId -eq $e.RecordId -and $_.timeUtc -eq $evt.timeUtc }).Count }
     $isNew = $false
     if (-not $inc) {
         $isNew = $true
@@ -266,10 +340,12 @@ function Add-STIncidentItem {
         }
         if (-not $isNew -and $Item.Response) { $inc.actions = @($inc.actions) + @(ConvertFrom-STResponseActions $Item.Response) }
     }
+    $late = $false
+    if (-not $isNew -and -not $isRelaunch -and $Item.Response) { $late = Join-STLateResponse -Incident $inc -Item $Item }
     if ($sev -eq 'high' -and $inc.severity -ne 'high') { $inc.severity = 'high'; $inc.kind = $Item.Type; $inc.dirty = $true }
-    $inc.eventCount++
+    if (-not $listed) { $inc.eventCount++ }
     $inc.lastUtc = ConvertTo-STIso $e.TimeUtc
-    if (@($inc.events).Count -lt $script:MaxEventsPerIncident) { $inc.events = @($inc.events) + $evt }
+    if (-not $listed -and @($inc.events).Count -lt $script:MaxEventsPerIncident) { $inc.events = @($inc.events) + $evt }
     if (-not $isRelaunch) {
         $tgt = if ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
         if (@($inc.targets) -notcontains $tgt) { $inc.targets = @($inc.targets) + $tgt }
@@ -280,6 +356,7 @@ function Add-STIncidentItem {
     $inc.verdict = Get-STVerdictLine $inc
     $inc.dirty = $true
     $inc | Add-Member -NotePropertyName isNew -NotePropertyValue $isNew -Force
+    $inc | Add-Member -NotePropertyName lateResponse -NotePropertyValue $late -Force
     return $inc
 }
 
@@ -698,7 +775,7 @@ function Format-STIncidentText {
 
 function Get-STIncidentJson {
     param([Parameter(Mandatory)]$Incident)
-    $copy = $Incident | Select-Object -Property * -ExcludeProperty dirty, written, isNew, reportBase, notified, quiet
+    $copy = $Incident | Select-Object -Property * -ExcludeProperty dirty, written, isNew, lateResponse, reportBase, notified, quiet
     return ($copy | ConvertTo-Json -Depth 8)
 }
 
@@ -942,6 +1019,7 @@ function Invoke-STIncidentPipeline {
     $inc = Add-STIncidentItem -Item $Item -Mode $Mode
     $r = $Item.Response
     $relaunch = $Item.Type -eq 'relaunch'
+    $late = [bool]$inc.lateResponse        # the incident was open already and has only now got its response
     # A further event of a known incident: the 1-second flush (Sync-STIncidentReports) rewrites the report.
     if (-not $inc.isNew -and -not $r -and -not $relaunch) { return $inc }
     $adapters = @()
@@ -970,15 +1048,16 @@ function Invoke-STIncidentPipeline {
     # 3. report (+ Desktop copies), message box, event log. A failed report must not cost the user the box, the
     #    event log entry or the quarantine; the incident stays dirty and the 1-second flush tries again.
     try { Write-STIncidentReport $inc } catch { $inc.dirty = $true; Write-STLog ERROR "report write failed: $_" }
-    if ($inc.isNew -and -not $relaunch) {
+    if (($inc.isNew -or $late) -and -not $relaunch) {
         $hint = if ($Options -and $Options.restoreShortcut) { "double-click the '$($Options.restoreShortcut)' shortcut on your Desktop" } else { $null }
         try { [void](Send-STIncidentAlert -Incident $inc -RestoreHint $hint) } catch { Write-STLog ERROR "message box failed: $_" }
     }
-    if ($inc.isNew -or $relaunch) { Write-STIncidentEventLog -Incident $inc -Relaunch:$relaunch }
+    if ($inc.isNew -or $late -or $relaunch) { Write-STIncidentEventLog -Incident $inc -Relaunch:$relaunch }
 
     # 4. facts of the image file (fast; must be read before quarantine moves the file)
-    if ($inc.isNew) {
-        try { Invoke-STIncidentFileFacts -Incident $inc } catch { Write-STLog ERROR "file facts failed: $_" }
+    if ($inc.isNew -or $late) {
+        # A late response: the facts are known already, but its hotlist entry still needs the hash.
+        if (-not $inc.process.sha256) { try { Invoke-STIncidentFileFacts -Incident $inc } catch { Write-STLog ERROR "file facts failed: $_" } }
         if ($Pump -and $inc.process.sha256 -and $inc.process.image) { $Pump.Hot.SetHash([string]$inc.process.image, [string]$inc.process.sha256, [int64]$inc.process.size) }
     }
 
@@ -1149,7 +1228,7 @@ function Write-STSystemAlert {
 }
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
-    Get-STIncidents, Reset-STIncidents, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
+    Get-STIncidents, Reset-STIncidents, Get-STReportedReads, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
     ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,

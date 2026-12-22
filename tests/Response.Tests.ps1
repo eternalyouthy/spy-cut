@@ -755,3 +755,343 @@ Describe 'Review fixes: hotlist hash, one response per process, lockdown without
         } finally { try { $p.Kill() } catch { }; $pump.Dispose() }
     }
 }
+
+Describe 'A program that reads several files while its response is running' {
+    # The second read arrives before the response of the first one is finished. Seen for real with a program that
+    # reads Local State and Login Data: killed, network cut, but the report said "No response was run".
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory (Join-Path $TestDrive 'bin')
+    $names = 'Local State', 'Login Data', 'Cookies'
+    foreach ($n in $names) { [IO.File]::WriteAllText((Join-Path $TestDrive $n), 'x') }
+
+    function New-TestPump {
+        $f = New-Object SpyCut.Core.TargetFilter
+        foreach ($n in $names) { $f.AddFileTarget((Join-Path $TestDrive $n), -1, 'app', $n) }
+        $pu = New-Object SpyCut.Core.Pump($f, (Join-Path $TestDrive 'l3.txt'), $win)
+        $pu.Responder.Armed = $true; $pu.Responder.LockdownEnabled = $false; $pu.Responder.KillAncestors = $false
+        return $pu
+    }
+    function New-Read([int]$ProcId, [string]$File) {
+        $e = New-Object SpyCut.Core.RawEvent; $e.EventId = 4663; $e.RecordId = 1; $e.TimeUtc = [datetime]::UtcNow
+        $e.ObjectName = Join-Path $TestDrive $File; $e.AccessMask = 1; $e.ProcessId = $ProcId; $e.ProcessName = $exe
+        return $e
+    }
+    function Get-Items($Pump, [int]$Count, [int]$TimeoutMs = 10000) {
+        $out = @(); $it = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($out.Count -lt $Count -and $sw.ElapsedMilliseconds -lt $TimeoutMs) { if ($Pump.Queue.TryTake([ref]$it, 100)) { $out += $it } }
+        return $out
+    }
+    function Get-ResponderLock($Pump) { return [SpyCut.Core.Responder].GetField('_lock', [Reflection.BindingFlags]'NonPublic, Instance').GetValue($Pump.Responder) }
+
+    It 'queues nothing about the process until its response is done, then the response first' {
+        $pump = New-TestPump
+        $p = Start-Process -FilePath $exe -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+        $gate = Get-ResponderLock $pump
+        try {
+            Start-Sleep -Milliseconds 300
+            [Threading.Monitor]::Enter($gate)          # the response cannot finish while this is held
+            try {
+                $pump.StartResponder()
+                $pump.Process((New-Read $p.Id 'Local State'))
+                $pump.Process((New-Read $p.Id 'Login Data'))
+                Start-Sleep -Milliseconds 300
+                $pump.Queue.Count | Should Be 0
+                # the program ends before the next event is seen: its start time can no longer be read
+                $p.Kill(); [void]$p.WaitForExit(5000)
+                $pump.Process((New-Read $p.Id 'Cookies'))
+                $pump.Queue.Count | Should Be 0
+            } finally { [Threading.Monitor]::Exit($gate) }
+            $items = @(Get-Items $pump 3)
+            $items.Count | Should Be 3
+            $items[0].Response | Should Not BeNullOrEmpty
+            ($items | ForEach-Object { $_.Decision.Target.Items }) -join '|' | Should Be 'Local State|Login Data|Cookies'
+            @($items[1..2] | Where-Object { $_.Response }).Count | Should Be 0
+            @($items | ForEach-Object { $_.IncidentKey } | Select-Object -Unique).Count | Should Be 1
+            $items[1].IncidentKey | Should Be $items[0].Response.Key
+            $pump.Responder.Responses | Should Be 1
+            # a read seen after the response joins the same incident at once
+            $pump.Process((New-Read $p.Id 'Cookies'))
+            $late = @(Get-Items $pump 1)
+            $late[0].IncidentKey | Should Be $items[0].Response.Key
+            $late[0].Response | Should BeNullOrEmpty
+        } finally { try { $p.Kill() } catch { }; $pump.Dispose() }
+    }
+    It 'still reports every read when no response can be run (queue closed or full)' {
+        $pump = New-TestPump
+        $pump.Responder.Armed = $true
+        $rq = [SpyCut.Core.Pump].GetField('_respond', [Reflection.BindingFlags]'NonPublic, Instance').GetValue($pump)
+        $job = [Activator]::CreateInstance([SpyCut.Core.Pump].GetNestedType('RespondJob', [Reflection.BindingFlags]'NonPublic'), $true)
+        while ($rq.TryAdd($job)) { }                    # responder not started: the queue stays full
+        $p = Start-Process -FilePath $exe -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            $pump.Process((New-Read $p.Id 'Local State')); $pump.Process((New-Read $p.Id 'Login Data'))
+            $items = @(Get-Items $pump 2 3000)
+            $items.Count | Should Be 2
+            @($items | Where-Object { $_.Response }).Count | Should Be 0
+            $items[0].Message | Should Match 'response queue full'
+        } finally { try { $p.Kill() } catch { }; while ($rq.TryTake([ref]$job)) { }; $pump.Dispose() }
+    }
+}
+
+Describe 'Incident and response in either order (Armed, synthetic, no boxes)' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd2\SpyCut')
+    $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory (Join-Path $TestDrive 'bin2')
+    $key = "4242|638000000000000000|$exe"
+
+    function New-Item4663([string]$Items, $Response) {
+        $e = New-Object SpyCut.Core.RawEvent
+        $e.EventId = 4663; $e.ProcessId = 4242; $e.ProcessName = $exe; $e.ObjectName = "X:\ud\$Items"; $e.TimeUtc = [datetime]::UtcNow; $e.AccessMask = 1; $e.Live = $true
+        $d = New-Object SpyCut.Core.Decision
+        $d.Target = New-Object SpyCut.Core.TargetHit; $d.Target.AppName = 'Google Chrome'; $d.Target.Items = $Items
+        $d.ObjectName = $e.ObjectName; $d.Image = $exe; $d.Reason = 'process is not whitelisted for this data'
+        $it = New-Object SpyCut.Core.PumpItem; $it.Type = 'alert'; $it.Event = $e; $it.Decision = $d; $it.IncidentKey = $key; $it.Message = $d.Reason
+        if ($Response) { $it.Response = $Response; $it.Snapshot = $Response.Offender }
+        return $it
+    }
+    function New-KillResponse {
+        $r = New-Object SpyCut.Core.ResponseResult
+        $r.Trigger = 'alert'; $r.Armed = $true; $r.Key = $key; $r.EventUtc = [datetime]::UtcNow; $r.Killed = $true
+        $r.EventToFreezeMs = 5; $r.EventToKillMs = 8; $r.EventToLockdownMs = 30
+        $r.LockdownAttempted = $true; $r.LockdownOk = $true; $r.Lockdown = New-Object SpyCut.Core.LockdownResult; $r.Lockdown.Ok = $true; $r.Lockdown.Method = 'wfp'
+        $r.Offender = New-Object SpyCut.Core.ProcSnapshot; $r.Offender.Pid = 4242; $r.Offender.Image = $exe; $r.Offender.CommandLine = 'suspect.exe read'
+        $m = New-Object SpyCut.Core.Member; $m.Pid = 4242; $m.Image = $exe; $m.Role = 'offender'; $m.Killed = $true; $r.Members.Add($m)
+        foreach ($a in 'freeze', 'kill', 'lock down network') { $r.Act($a, "4242 $exe", $true, $null) }
+        return $r
+    }
+
+    foreach ($order in 'response first', 'response second') {
+        Context $order {
+            Reset-STIncidents
+            Mock -ModuleName Response Send-STIncidentAlert { $script:testBoxes += @((Get-STAlertText -Incident $Incident).Title); $Incident.notified = $true; 1 }
+            Mock -ModuleName Response Write-STIncidentEventLog { }
+            Mock -ModuleName Response Invoke-STIncidentEnrichment { }
+            Mock -ModuleName Response Invoke-STQuarantine { [pscustomobject]@{ status = 'would quarantine'; originalPath = $Image; reason = $null; quarantinePath = $null } }
+            & (Get-Module Response) { $script:testBoxes = @() }
+            $with = New-Item4663 'Local State' (New-KillResponse); $without = New-Item4663 'Login Data' $null
+            $seq = if ($order -eq 'response first') { $with, $without } else { $without, $with }
+            $first = Invoke-STIncidentPipeline -Item $seq[0] -Mode Armed -Pump $null -Options $null
+            $firstVerdict = $first.verdict
+            $inc = Invoke-STIncidentPipeline -Item $seq[1] -Mode Armed -Pump $null -Options $null
+            Sync-STIncidentReports
+            $boxes = @(& (Get-Module Response) { $script:testBoxes })
+
+            It 'is one incident that says killed and blocked, in TXT and JSON' {
+                @(Get-STIncidents).Count | Should Be 1
+                $inc.id | Should Be $first.id
+                $inc.eventCount | Should Be 2
+                $inc.verdict | Should Match 'Process killed, network blocked\.'
+                $txt = [IO.File]::ReadAllText("$($inc.reportBase).txt")
+                $txt | Should Match 'Process killed, network blocked\.'
+                $txt | Should Not Match '(?i)no response was run'
+                $txt | Should Match 'lock down network: ok'
+                $txt | Should Match 'The network stays OFF until you restore it'
+                $txt | Should Match 'Google Chrome: Local State'; $txt | Should Match 'Google Chrome: Login Data'
+                $j = Get-Content -Raw "$($inc.reportBase).json" | ConvertFrom-Json
+                $j.response.killed | Should Be $true; $j.response.lockdownOk | Should Be $true
+                (@($j.actions | ForEach-Object { $_.action }) -join ',') | Should Be 'freeze,kill,lock down network'
+                $j.process.commandLine | Should Be 'suspect.exe read'
+            }
+            It 'quarantines the killed image and reads its hash' {
+                @($inc.quarantine).Count | Should Be 1
+                $inc.process.sha256 | Should Be (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+            }
+            It 'ends with a box that says stopped' {
+                $boxes[-1] | Should Be 'SpyCut: possible password theft stopped'
+                if ($order -eq 'response first') { $boxes.Count | Should Be 1 }
+                else { $firstVerdict | Should Match 'No response was run'; $boxes.Count | Should Be 2 }     # the first box was wrong: it is corrected
+            }
+        }
+    }
+
+    It 'does not let a later "already gone" replace the kill, and sends no second box' {
+        Reset-STIncidents
+        Mock -ModuleName Response Send-STIncidentAlert { $Incident.notified = $true; 1 }
+        Mock -ModuleName Response Write-STIncidentEventLog { }
+        Mock -ModuleName Response Invoke-STIncidentEnrichment { }
+        Mock -ModuleName Response Invoke-STQuarantine { [pscustomobject]@{ status = 'would quarantine'; originalPath = $Image; reason = $null; quarantinePath = $null } }
+        $inc = Invoke-STIncidentPipeline -Item (New-Item4663 'Local State' (New-KillResponse)) -Mode Armed -Pump $null -Options $null
+        $gone = New-KillResponse; $gone.Killed = $false; $gone.OffenderGone = $true; $gone.Actions.Clear(); $gone.Act('kill', '4242', $false, 'process already gone')
+        $inc = Invoke-STIncidentPipeline -Item (New-Item4663 'Login Data' $gone) -Mode Armed -Pump $null -Options $null
+        $inc.verdict | Should Match 'Process killed, network blocked\.'
+        @($inc.actions).Count | Should Be 3
+        Assert-MockCalled -ModuleName Response Send-STIncidentAlert -Times 1 -Exactly -Scope It
+    }
+    It 'still says NOT stopped when really nothing was run' {
+        Reset-STIncidents
+        $inc = Add-STIncidentItem -Item (New-Item4663 'Login Data' $null) -Mode Armed -NoReportFile
+        $inc.verdict | Should Match 'No response was run\.'
+        $inc.reportBase = 'X:\r\SpyCut_ALERT_1'
+        (Get-STAlertText -Incident $inc).Title | Should Match 'NOT stopped'
+    }
+    Reset-STIncidents
+    Set-STInstallRootOverride $null
+}
+
+Describe 'Backlog replay after a restart of the watcher' {
+    # The heartbeat remembers the last record only every 60 s: a restart soon after an alert reads the same records
+    # again. Seen for real: a second report and a box "NOT stopped" about a program that had been killed.
+    $exe = Join-Path $TestDrive 'app\reader.exe'        # never started: the process of an old event is gone
+    $names = 'Local State', 'Login Data', 'Cookies'
+    foreach ($n in $names) { [IO.File]::WriteAllText((Join-Path $TestDrive $n), 'x') }
+    $deadPid = 999996                                   # no such process
+    $t0 = [datetime]::UtcNow.AddSeconds(-90)
+
+    function New-Read([long]$Record, [string]$File, [datetime]$Utc, [int]$ProcId = $deadPid, [string]$Image = $exe) {
+        $e = New-Object SpyCut.Core.RawEvent; $e.EventId = 4663; $e.RecordId = $Record; $e.TimeUtc = $Utc
+        $e.ObjectName = Join-Path $TestDrive $File; $e.AccessMask = 1; $e.ProcessId = $ProcId; $e.ProcessName = $Image
+        return $e
+    }
+    function New-Item4663($Event, $Response) {
+        $d = New-Object SpyCut.Core.Decision
+        $d.Target = New-Object SpyCut.Core.TargetHit; $d.Target.AppName = 'app'; $d.Target.Items = Split-Path -Leaf $Event.ObjectName
+        $d.ObjectName = $Event.ObjectName; $d.Image = $Event.ProcessName; $d.Reason = 'process is not whitelisted for this data'
+        $it = New-Object SpyCut.Core.PumpItem; $it.Type = 'alert'; $it.Event = $Event; $it.Decision = $d; $it.IncidentKey = "$($Event.ProcessId)|638000000000000000|$exe"; $it.Message = $d.Reason
+        if ($Response) { $it.Response = $Response; $it.Snapshot = $Response.Offender }
+        return $it
+    }
+    function New-Response([datetime]$At, [bool]$Killed = $true) {
+        $r = New-Object SpyCut.Core.ResponseResult
+        $r.Trigger = 'alert'; $r.Armed = $true; $r.Key = "$deadPid|638000000000000000|$exe"; $r.EventUtc = $At; $r.StartUtc = $At; $r.EndUtc = $At.AddSeconds(1); $r.Killed = $Killed
+        $r.LockdownAttempted = $true; $r.LockdownOk = $true; $r.Lockdown = New-Object SpyCut.Core.LockdownResult; $r.Lockdown.Ok = $true
+        $r.Offender = New-Object SpyCut.Core.ProcSnapshot; $r.Offender.Pid = $deadPid; $r.Offender.Image = $exe; $r.Offender.CreatedUtc = $At.AddSeconds(-1)
+        $r.Act('kill', "$deadPid $exe", $Killed, $null)
+        return $r
+    }
+    function Use-NewFolder([string]$Name) {
+        Set-STInstallRootOverride (Join-Path $TestDrive "$Name\SpyCut"); Reset-STIncidents
+        & (Get-Module Response) { $script:testBoxes = @(); $script:testLogged = 0 }
+    }
+    function Get-Boxes { return @(& (Get-Module Response) { $script:testBoxes }) }
+    function Get-Logged { return (& (Get-Module Response) { $script:testLogged }) }
+    function Get-ReportFiles { return @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json' -ErrorAction SilentlyContinue) }
+    # What the watcher does after a restart: nothing in memory, the reports on disk, the old events read again.
+    function Invoke-Replay([object[]]$Events, [string]$Mode = 'Armed', [int]$WaitForItems = 0) {
+        Reset-STIncidents
+        $f = New-Object SpyCut.Core.TargetFilter
+        foreach ($n in $names) { $f.AddFileTarget((Join-Path $TestDrive $n), -1, 'app', $n) }
+        $pump = New-Object SpyCut.Core.Pump($f, (Join-Path $TestDrive 'l4.txt'), $win)
+        $pump.Responder.Armed = ($Mode -ne 'Test'); $pump.Responder.LockdownEnabled = $false
+        try {
+            $pump.Reported = Get-STReportedReads
+            if ($WaitForItems) { $pump.StartResponder() }
+            foreach ($e in $Events) { $e.Replayed = $true; $pump.Process($e) }
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $it = $null; $n = 0
+            while ($pump.Queue.TryTake([ref]$it, 50) -or ($n -lt $WaitForItems -and $sw.ElapsedMilliseconds -lt 10000)) {
+                if ($it) { $n++; [void](Invoke-STIncidentPipeline -Item $it -Mode $Mode -Pump $pump -Options $null); $it = $null }
+            }
+            Sync-STIncidentReports
+            return [pscustomobject]@{ items = $n; known = $pump.BacklogKnown; last = $pump.LastRecordId; responses = $pump.Responder.Responses; map = $pump.Map.Count }
+        } finally { $pump.Dispose() }
+    }
+    function Set-Mocks {
+        Mock -ModuleName Response Send-STIncidentAlert { if (-not $Incident.notified) { $script:testBoxes += @((Get-STAlertText -Incident $Incident).Title) }; $Incident.notified = $true; 1 }
+        Mock -ModuleName Response Write-STIncidentEventLog { $script:testLogged++ }
+        Mock -ModuleName Response Invoke-STIncidentEnrichment { }
+        Mock -ModuleName Response Invoke-STIncidentFileFacts { }
+        Mock -ModuleName Response Invoke-STQuarantine { [pscustomobject]@{ status = 'would quarantine'; originalPath = $Image; reason = $null; quarantinePath = $null } }
+    }
+    # The alert before the restart: records 696 and 697 of a program that was killed.
+    function Write-FirstAlert {
+        [void](Invoke-STIncidentPipeline -Item (New-Item4663 (New-Read 696 'Local State' $t0) (New-Response $t0)) -Mode Armed -Pump $null -Options $null)
+        [void](Invoke-STIncidentPipeline -Item (New-Item4663 (New-Read 697 'Login Data' $t0.AddMilliseconds(20)) $null) -Mode Armed -Pump $null -Options $null)
+        Sync-STIncidentReports
+        & (Get-Module Response) { $script:testBoxes = @(); $script:testLogged = 0 }
+    }
+
+    It 'does not report again what a report already contains' {
+        Set-Mocks; Use-NewFolder 'r1'; Write-FirstAlert
+        $before = [IO.File]::ReadAllText((Get-ReportFiles)[0].FullName)
+        $x = Invoke-Replay @((New-Read 696 'Local State' $t0), (New-Read 697 'Login Data' $t0.AddMilliseconds(20)))
+        $x.items | Should Be 0; $x.known | Should Be 2; $x.last | Should Be 697
+        @(Get-ReportFiles).Count | Should Be 1
+        [IO.File]::ReadAllText((Get-ReportFiles)[0].FullName) | Should Be $before
+        @(Get-Boxes).Count | Should Be 0; Get-Logged | Should Be 0
+    }
+    It 'reports a read that was really missed while the watcher was down' {
+        Set-Mocks; Use-NewFolder 'r2'; Write-FirstAlert
+        $other = Join-Path $TestDrive 'app\other.exe'
+        $x = Invoke-Replay @((New-Read 697 'Login Data' $t0.AddMilliseconds(20)), (New-Read 720 'Login Data' $t0.AddSeconds(30) 999992 $other))
+        $x.known | Should Be 1; $x.items | Should Be 1; $x.responses | Should Be 0
+        @(Get-ReportFiles).Count | Should Be 2
+        $inc = @(Get-STIncidents)[0]
+        $inc.process.image | Should Be $other
+        $inc.liveDetection | Should Be $false
+        $inc.verdict | Should Match 'No response was run\.'
+        (@(Get-Boxes) -join '|') | Should Match 'NOT stopped'
+        Get-Logged | Should Be 1
+    }
+    It 'reports a new process that has the PID and image of the killed one' {
+        Set-Mocks; Use-NewFolder 'r3'; Write-FirstAlert
+        $x = Invoke-Replay @(New-Read 730 'Login Data' $t0.AddSeconds(40))
+        $x.items | Should Be 1; $x.known | Should Be 0
+        @(Get-ReportFiles).Count | Should Be 2
+        @(Get-Boxes).Count | Should Be 1
+    }
+    It 'is not fooled by record ids that start again at 1 after the Security log was cleared' {
+        Set-Mocks; Use-NewFolder 'r4'; Write-FirstAlert
+        $x = Invoke-Replay @(New-Read 696 'Local State' $t0.AddSeconds(45))
+        $x.items | Should Be 1; $x.known | Should Be 0
+        @(Get-ReportFiles).Count | Should Be 2
+    }
+    It 'adds a read the report had not got yet to the report of the killed process, without a new box' {
+        Set-Mocks; Use-NewFolder 'r5'; Write-FirstAlert
+        $x = Invoke-Replay @((New-Read 697 'Login Data' $t0.AddMilliseconds(20)), (New-Read 698 'Cookies' $t0.AddMilliseconds(30)))
+        $x.items | Should Be 1; $x.known | Should Be 1; $x.responses | Should Be 0
+        @(Get-ReportFiles).Count | Should Be 1
+        $j = Read-STJson (Get-ReportFiles)[0].FullName
+        $j.eventCount | Should Be 3
+        (@($j.events | ForEach-Object { $_.recordId }) -join ',') | Should Be '696,697,698'
+        $j.verdict | Should Match 'Process killed, network blocked\.'
+        @(Get-Boxes).Count | Should Be 0; Get-Logged | Should Be 0
+    }
+    It 'runs no second response for a read of the killed process, even seconds after it' {
+        Set-Mocks; Use-NewFolder 'r6'
+        $now = [datetime]::UtcNow.AddSeconds(-5)
+        [void](Invoke-STIncidentPipeline -Item (New-Item4663 (New-Read 800 'Local State' $now) (New-Response $now)) -Mode Armed -Pump $null -Options $null)
+        $x = Invoke-Replay @((New-Read 800 'Local State' $now), (New-Read 801 'Login Data' $now.AddMilliseconds(20)))
+        $x.known | Should Be 1; $x.items | Should Be 1; $x.responses | Should Be 0
+        @(Get-ReportFiles).Count | Should Be 1
+        @(Get-Boxes).Count | Should Be 1                 # the one of the first alert
+    }
+    It 'knows the reads beyond the 200 a report lists' {
+        Set-Mocks; Use-NewFolder 'r7'
+        for ($k = 0; $k -lt 205; $k++) { $inc = Add-STIncidentItem -Item (New-Item4663 (New-Read (1000 + $k) 'Cookies' $t0.AddMilliseconds($k)) $null) -Mode Test }
+        Write-STIncidentReport $inc
+        @($inc.events).Count | Should Be 200
+        $x = Invoke-Replay @((New-Read 1010 'Cookies' $t0.AddMilliseconds(10)), (New-Read 1204 'Cookies' $t0.AddMilliseconds(204))) -Mode Test
+        $x.known | Should Be 2; $x.items | Should Be 0
+        $x = Invoke-Replay @(New-Read 1300 'Login Data' $t0.AddSeconds(20)) -Mode Test
+        $x.known | Should Be 0; $x.items | Should Be 1
+    }
+    It 'still responds to a recent reported read whose process was not stopped, in the same report' {
+        Set-Mocks; Use-NewFolder 'r8'
+        $now = [datetime]::UtcNow.AddSeconds(-5)
+        [void](Invoke-STIncidentPipeline -Item (New-Item4663 (New-Read 900 'Local State' $now) $null) -Mode Armed -Pump $null -Options $null)
+        @(Get-Boxes)[0] | Should Match 'NOT stopped'
+        $x = Invoke-Replay @(New-Read 900 'Local State' $now) -WaitForItems 1
+        $x.responses | Should Be 1; $x.items | Should Be 1
+        @(Get-ReportFiles).Count | Should Be 1
+        (Read-STJson (Get-ReportFiles)[0].FullName).eventCount | Should Be 1
+    }
+    It 'keeps a known process start for the PID map only' {
+        Set-Mocks; Use-NewFolder 'r9'
+        $e = New-Object SpyCut.Core.RawEvent; $e.EventId = 4688; $e.RecordId = 950; $e.TimeUtc = [datetime]::UtcNow.AddSeconds(-5)
+        $e.NewProcessId = $deadPid; $e.NewProcessName = $exe; $e.ProcessId = 999992; $e.ParentProcessName = "$sys\svchost.exe"
+        $known = New-Object SpyCut.Core.ReportedReads; $known.AddRecord(950, $e.TimeUtc, 'x', $true)
+        $pump = New-Object SpyCut.Core.Pump((New-Object SpyCut.Core.TargetFilter), (Join-Path $TestDrive 'l5.txt'), $win)
+        $h = New-Object SpyCut.Core.HotEntry; $h.Image = $exe; $pump.Hot.Add($h)
+        try {
+            $pump.Reported = $known; $e.Replayed = $true; $pump.Process($e)
+            $pump.Map.Count | Should Be 1; $pump.PendingResponses | Should Be 0; $pump.BacklogKnown | Should Be 1
+            $e.Replayed = $false; $pump.Process($e)      # a live event is never compared with old reports
+            $pump.PendingResponses | Should Be 1
+        } finally { $pump.Dispose() }
+    }
+    It 'skips a damaged report and reads the others' {
+        Set-Mocks; Use-NewFolder 'r10'; Write-FirstAlert
+        [IO.File]::WriteAllText((Join-Path (Get-STPaths).Reports 'SpyCut_ALERT_20260101-000000.json'), '{ "events": [ {')
+        (Get-STReportedReads).Count | Should Be 2
+    }
+    Reset-STIncidents
+    Set-STInstallRootOverride $null
+}

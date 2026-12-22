@@ -371,10 +371,12 @@ try {
     Step 'Watcher restart with a remembered record (planned 24 h restart, reboot, reinstall): reads must still be seen'
     $old = Read-STJson $hbPath
     Check ($old -and [int64]$old.lastRecordId -gt 0) 'heartbeat remembers the last record (the restart replays a backlog)'
+    $reportsBefore = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json').Count
     Stop-STTask 'Watcher'; Start-Sleep -Seconds 2; Start-STTask 'Watcher'
     $restarted = Wait-For { $h = Read-STJson $hbPath; $h -and [string]$h.pid -ne [string]$old.pid -and $h.mode -eq 'Armed' } 60000
     Check $restarted 'watcher restarted'
     Start-Sleep -Seconds 3
+    Check (@(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json').Count -eq $reportsBefore) 'after the restart: replayed events that were already reported open no second report'
     $dir = New-SimDir
     $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir
     $t = Invoke-Trial -N 97 -Exe $exe

@@ -237,7 +237,7 @@ function New-STHeartbeat {
         received4663 = $Pump.Received4663; received4688 = $Pump.Received4688; procMap = $Pump.Map.Count
         hotlist = $Pump.Hot.Count; relaunches = $Pump.Relaunches; responses = $Pump.Responder.Responses; kills = $Pump.Responder.Kills
         lockdownActive = $Pump.Responder.LockdownActive; pendingResponses = $Pump.PendingResponses
-        backlogReplayed = $Pump.BacklogReplayed; backlogError = $Pump.BacklogError
+        backlogReplayed = $Pump.BacklogReplayed; backlogKnown = $Pump.BacklogKnown; backlogError = $Pump.BacklogError
         selfReads = $Pump.SelfReads; learning = $Pump.Learning; learnedReads = $Pump.Candidates
         sessionCopy = [pscustomobject][ordered]@{ roots = $Pump.Sessions.Count; checks = $Pump.Sessions.Checks; candidates = $Pump.Sessions.Candidates; hits = $Pump.Sessions.Hits; lastError = $Pump.Sessions.LastError }
         securityLogFlush = $(if ($Flusher) { [pscustomobject][ordered]@{ intervalMs = $Flusher.IntervalMs; running = $Flusher.Running; flushes = $Flusher.Flushes

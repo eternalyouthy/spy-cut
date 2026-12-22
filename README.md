@@ -193,12 +193,12 @@ already on the PC would be trusted forever. And if something unsigned is caught 
 have been there before SpyCut: the report says so and starts with what to do about your passwords.
 
 When the time is up, a message box asks you to open the Restore window (the `SpyCut` shortcut) and
-choose **Review learned programs / switch to Armed**. You do not have to wait for that: the
-same button works from the first day, and the list next to it (**Learn for**) changes the length.
+choose **Learning > Review learned programs**. You do not have to wait for that: the same button works
+from the first day, and below it you can pick another length (3, 7 or 14 days).
 The review shows each program, its publisher, and whose data it read:
 
-* checked for you: signed, in a folder only administrators can change;
-* unchecked, with a warning: signed, but in a folder any program can write to, or part of Windows
+* ticked for you: signed, in a folder only administrators can change;
+* not ticked, with a warning: signed, but in a folder any program can write to, or part of Windows
   (Explorer reads files for whoever sits at the keyboard);
 * never listed: unsigned programs and script hosts. For those there is only the false-positive button of
   the alert itself.
@@ -221,14 +221,19 @@ does not stand out, `install.ps1 -RandomRestoreShortcut` gives it a random innoc
 picks another). That is obscurity, not security. An existing file of yours with the same
 name is never replaced. At logon, a missing shortcut is put back for logged-on users.
 
-Double-click it and confirm the UAC prompt. The window lists the alerts (newest first) and
-the quarantined files (original path, SHA-256, signature). **Open report**, read it, then
-tick **"I have read the report"**. Only then do the buttons work:
+Double-click it and confirm the UAC prompt. If the network is off, the first page says what happened and
+shows the way back in three steps: **Open report**, read it, tick **"I have read the report"**,
+**Restore network**. **Alerts** lists all alerts with their details, **Quarantine** the files SpyCut moved
+away (original path, SHA-256, signature). The window is dark; **Dark | Light** at the top changes that. A click on
+the SpyCut name at the top shows the version and where new ones are published: SpyCut never goes online, so it does not
+update itself.
+
+The buttons work only after the tick:
 
 * **Restore network** reverts exactly what the lockdown changed: SpyCut's block filters and
   rules, disabled adapters, firewall profiles it turned on. It clears the relaunch watch list.
   Quarantined files stay in quarantine.
-* **False positive: restore and whitelist this program** puts the file back from quarantine
+* **False positive: trust this program** puts the file back from quarantine
   (original location, permissions and Mark-of-the-Web), adds the program to the whitelist
   for the apps named in the alert (not for the others), and restores the network.
   * A **validly signed** program is whitelisted by path **and** signer. If it lives in a

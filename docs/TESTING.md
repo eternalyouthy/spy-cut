@@ -74,7 +74,11 @@ That is what test 4 measures.
    Expected: the window dies, the network goes off, a message box names the report and the
    shortcut.
 3. Double-click the shortcut. Expected: a UAC prompt, then the window with the alert.
+   * The first page says that the network is off and why. The focus is on **Open report**, never on **Restore network**.
    * The buttons stay disabled until "I have read the report" is ticked.
+   * By keyboard: Tab reaches every button with a visible frame, Space ticks the box, Esc answers a question with "no".
+   * Dark | Light changes the colours at once; the choice is still there after reopening the window.
+   * **Restore network** asks once more. While it works the window cannot be closed.
    * **Restore network** brings the network back. `status.ps1` then shows no active lockdown.
    * The report (install folder) ends with a "DECISION (Restore window)" block.
 4. Repeat with an unsigned program: build one with
@@ -86,26 +90,30 @@ That is what test 4 measures.
 5. Locked quarantine: keep the test program open from a second process
    (`[IO.File]::Open(...)` with `FileShare.Read`) while it gets killed. Expected:
    * Deny Execute in place; once the file is free, the watchdog moves it (within 5 minutes);
-   * the Restore window shows "blocked in place";
+   * the Restore window shows "Blocked in place" under **Quarantine**;
    * False positive removes the block, and the watchdog leaves the file where it is.
 6. `install.ps1 -NewRestoreShortcut`: the `SpyCut` shortcuts disappear, randomly named ones
    appear; `install.ps1` without it brings `SpyCut` back.
    `uninstall.ps1`: all shortcuts are gone.
+7. Click the SpyCut name in the title bar. Expected: a panel with the version. **SpyCut on GitHub** opens the page in your normal
+   browser, which must **not** run elevated (Task Manager, Details, column "Elevated"). Esc closes the panel.
+8. As administrator, damage `%ProgramData%\SpyCut\app\src\RestoreWindow.xaml` and open the window. Expected: a plain
+   message box that names `emergency-restore.cmd`. Reinstall afterwards.
 
 ## 3a. Learning mode (manual, clean VM)
 
 1. First install with `install.cmd`. Expected: it asks how to start. Try a wrong answer (`99`): it asks again.
    Answer `3`. The end of the install says *Learn, 3 days*, lists unsigned autostart programs (if any) and
    recommends the Defender Offline scan.
-2. Restore window: a line *Learning phase: day 1 ...*, the list **Learn for:** shows 3 days. Choose another
-   length, close and reopen the window: it is kept. `status.ps1` shows the same.
+2. Restore window, **Learning**: *Learning: day 1*, 3 days is selected. Choose another length, close and reopen the window: it is
+   kept. `status.ps1` shows the same. After `install.ps1 -LearnDays 21` it says "Now: 21 days" and none of the three is selected.
 3. Read a browser's `Login Data` with a signed third-party program that is not in the catalog (an editor with a
    valid signature, for example). Expected: no box, no lockdown; within seconds it is in the list of
-   **Review learned programs / switch to Armed**.
+   **Learning > Review learned programs**.
 4. Run `tests\sim\sim-copy-login-data.ps1`. Expected: the full response, as in Armed mode; the box and the report
    say that the program may have been on this PC before.
 5. Review: the buttons need "I have read the list". A program in a user-writable folder is unchecked and asks once
-   more. **Trust checked programs and switch to Armed**: the program from step 3 reads the same file without an
+   more. **Trust ticked, switch to full protection**: the program from step 3 reads the same file without an
    alert, and is stopped when it reads another app's file.
 6. Proposal: set the length to 1 day, wait a day (or set the VM's clock forward). Expected: one message box, and a
    reminder at the next logon, at most one per 8 hours.

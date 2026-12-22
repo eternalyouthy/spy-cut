@@ -29,7 +29,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 try {
     $gitArgs = @('-C', $repo, 'ls-files') + $(if ($WorkingTree) { '--cached', '--others', '--exclude-standard' } else { @() })
     $files = @(git @gitArgs) | Where-Object { $_ -match '^src/' -or $_ -match '^[^/]+\.(ps1|cmd)$' -or $_ -eq 'LICENSE' -or $_ -in 'tools/installer/run-setup.ps1', 'tools/installer/SetupParams.psm1' }
-    foreach ($need in 'install.ps1', 'uninstall.ps1', 'src/targets.json', 'tools/installer/run-setup.ps1', 'tools/installer/SetupParams.psm1') { if ($files -notcontains $need) { throw "not in git: $need (commit it first, or use -WorkingTree)" } }
+    foreach ($need in 'install.ps1', 'uninstall.ps1', 'src/targets.json', 'src/Theme.xaml', 'src/RestoreWindow.xaml', 'src/Review.xaml', 'tools/installer/run-setup.ps1', 'tools/installer/SetupParams.psm1') { if ($files -notcontains $need) { throw "not in git: $need (commit it first, or use -WorkingTree)" } }
     $dirty = @(git -C $repo status --porcelain -- $files tools/installer).Count -gt 0
     if ($dirty -and -not $WorkingTree) { throw 'uncommitted changes in the shipped files: commit them first (the exe is built from HEAD), or use -WorkingTree' }
 
@@ -68,7 +68,7 @@ try {
     if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
     $refs = 'System.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll', 'WPF\WindowsBase.dll', 'WPF\PresentationCore.dll', 'WPF\PresentationFramework.dll', 'WPF\UIAutomationTypes.dll'
     $cscArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/warnaserror+', "/out:$OutFile", "/win32icon:$icon", "/win32manifest:$(Join-Path $PSScriptRoot 'Setup.manifest')",
-        "/resource:$zip,payload.zip", "/resource:$(Join-Path $PSScriptRoot 'Setup.xaml'),Setup.xaml", "/resource:$icon,spycut.ico") + @($refs | ForEach-Object { "/reference:$(Join-Path $fw $_)" }) + @((Join-Path $PSScriptRoot 'Setup.cs'), $asm)
+        "/resource:$zip,payload.zip", "/resource:$(Join-Path $PSScriptRoot 'Setup.xaml'),Setup.xaml", "/resource:$(Join-Path $repo 'src\Theme.xaml'),Theme.xaml", "/resource:$icon,spycut.ico") + @($refs | ForEach-Object { "/reference:$(Join-Path $fw $_)" }) + @((Join-Path $PSScriptRoot 'Setup.cs'), $asm)
     & $csc @cscArgs
     if ($LASTEXITCODE) { throw "csc failed ($LASTEXITCODE)" }
     Write-Host "Built $OutFile ($([math]::Round((Get-Item -LiteralPath $OutFile).Length / 1KB)) KB, version $info, $($files.Count) files inside)" -ForegroundColor Green

@@ -28,6 +28,8 @@ namespace SpyCut.Core
         public string SubjectDomain;
         public string LogonId;
         public bool Live = true;
+        public bool Replayed;          // read again from the log after a restart of the watcher
+        public string IncidentId;      // replayed: the report (written before the restart) this event belongs to
         // 4688 (process creation) only; for 4688, ProcessId is the CREATOR's PID
         public int NewProcessId;
         public string NewProcessName;

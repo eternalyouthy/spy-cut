@@ -7,6 +7,9 @@
 // Hotlist: images killed in an incident. A 4688 for a hotlisted image (or a renamed copy with the
 // same size and SHA-256) means something is restarting the stealer: the relaunch is killed again
 // and its creator identified (loader vs. Task Scheduler / service / WMI / Run key).
+//
+// ReportedReads: the events recent incident reports already contain, so that the backlog replay after a
+// restart of the watcher does not report them a second time.
 
 using System;
 using System.Collections.Concurrent;
@@ -307,6 +310,65 @@ namespace SpyCut.Core
             using (var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var h = System.Security.Cryptography.SHA256.Create())
                 return BitConverter.ToString(h.ComputeHash(s)).Replace("-", "");
+        }
+    }
+
+    /// <summary>
+    /// What the incident reports of the last minutes contain. Filled once before the backlog replay, read-only
+    /// afterwards. An event is recognised by record id AND time: the ids start again at 1 when the log is cleared.
+    /// </summary>
+    public sealed class ReportedReads
+    {
+        sealed class Record { public string IncidentId; public bool Settled; }
+        sealed class Offender { public int Pid; public string Image; public DateTime FromUtc, CountedToUtc, KilledUtc; public string IncidentId; public bool Settled; }
+        readonly Dictionary<string, Record> _records = new Dictionary<string, Record>();
+        readonly List<Offender> _offenders = new List<Offender>();
+
+        public int Count { get { return _records.Count; } }
+
+        static string Key(long recordId, DateTime utc) { return recordId + "|" + utc.Ticks; }
+
+        /// <summary>settled: nothing is left to do about the process (killed, gone, low severity, Test mode).</summary>
+        public void AddRecord(long recordId, DateTime timeUtc, string incidentId, bool settled)
+        {
+            if (recordId > 0) _records[Key(recordId, timeUtc)] = new Record { IncidentId = incidentId, Settled = settled };
+        }
+
+        /// <summary>
+        /// countedToUtc: the report lists only its first events; later reads up to this time are counted in it.
+        /// killedUtc: when the process was killed. DateTime.MinValue = does not apply.
+        /// </summary>
+        public void AddOffender(int pid, string image, DateTime fromUtc, DateTime countedToUtc, DateTime killedUtc, string incidentId, bool settled)
+        {
+            _offenders.Add(new Offender { Pid = pid, Image = PathNorm.Normalize(image), FromUtc = fromUtc, CountedToUtc = countedToUtc, KilledUtc = killedUtc, IncidentId = incidentId, Settled = settled });
+        }
+
+        /// <summary>
+        /// True: already reported, nothing to do. False: handle the event; if it belongs to a report, IncidentId is
+        /// set, and Live is cleared when the process was killed back then (no second response).
+        /// </summary>
+        public bool Covers(RawEvent e, bool responding)
+        {
+            Record r;
+            if (_records.TryGetValue(Key(e.RecordId, e.TimeUtc), out r)) return Done(e, r.IncidentId, r.Settled, responding);
+            if (e.EventId != 4663) return false;
+            string img = PathNorm.Normalize(e.ProcessName);
+            foreach (var o in _offenders)
+            {
+                if (o.Pid != e.ProcessId || e.TimeUtc < o.FromUtc || !string.Equals(o.Image, img, StringComparison.OrdinalIgnoreCase)) continue;
+                if (e.TimeUtc <= o.CountedToUtc) return Done(e, o.IncidentId, o.Settled, responding);
+                // Not in the report yet, but read before SpyCut killed the process: it belongs there.
+                if (e.TimeUtc <= o.KilledUtc) { e.IncidentId = o.IncidentId; e.Live = false; return false; }
+            }
+            return false;
+        }
+
+        // Reported, but the process was not stopped and the event is recent: the response still gets its chance.
+        static bool Done(RawEvent e, string incidentId, bool settled, bool responding)
+        {
+            if (settled || !e.Live || !responding) return true;
+            e.IncidentId = incidentId;
+            return false;
         }
     }
 }

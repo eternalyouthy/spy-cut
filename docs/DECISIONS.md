@@ -60,6 +60,9 @@ D49 (when one app may read another app's data).
 * [D19](#d19--emergency-network-restore-that-needs-no-generated-file) Emergency network restore that needs no generated file
 * [D26](#d26--the-restore-shortcut-random-name-elevated-written-safely) The Restore shortcut: random name, elevated, written safely
 * [D27](#d27--restore-window-read-first-revert-exactly-what-was-changed) Restore window: read first, revert exactly what was changed
+* [D58](#d58-the-restore-window-in-the-look-of-the-setup-window) The Restore window in the look of the setup window
+* [D59](#d59-further-reads-of-a-program-wait-for-the-response-to-the-first-one) Further reads of a program wait for the response to the first one
+* [D60](#d60-a-restart-of-the-watcher-does-not-report-the-same-reads-twice) A restart of the watcher does not report the same reads twice
 * [D29](#d29--restore-from-quarantine) Restore from quarantine
 * [D40](#d40--the-restore-shortcut-is-called-spycut-chromes-moved-metrics-files) The Restore shortcut is called "SpyCut"; Chrome's moved metrics files
 * [D51](#d51--a-lockdown-that-firewall-off-does-not-lift-and-no-silent-unlock) A lockdown that "firewall off" does not lift, and no silent unlock
@@ -529,7 +532,7 @@ of install, and changed with `install.ps1 -NewRestoreShortcut`.
 ## D27 — Restore window: read first, revert exactly what was changed
 
 *Status: extended by D51 (the record is written ended first, and the WFP filters are removed) and D54
-(restore works without a usable record).*
+(restore works without a usable record). The rules below still hold; the window itself was rebuilt in WPF (D58).*
 
 The elevated WinForms window lists alert reports and quarantined files. Every action button
 stays disabled until "I have read the report" is ticked.
@@ -1338,6 +1341,8 @@ D44 is the design. These points were settled while building it:
 * **A report during learning says that the program may have been here before SpyCut**, and puts the "if
   something was stolen" steps first.
 
+*Status: the Restore window offers 3, 7 and 14 days only (D58); the other lengths stay in `install.ps1 -LearnDays`.*
+
 **Length.** The automatic length of D44 (7 days with the last 3 quiet, at most 14) stays the default. The user can choose 1 to
 60 days instead, or skip learning and start in Armed mode: at a first install (a question), with
 `install.ps1 -LearnDays` / `-Mode Armed`, or later in the Restore window. A short period may miss a weekly backup, and Armed without
@@ -1368,7 +1373,7 @@ trains people to click yes, and a stealer's box looks the same).
   drawing every control by hand. The theme is a choice of two named halves (Dark, Light), not a switch: a
   switch next to "Dark theme" leaves open what "on" means.
 * **Fewer choices than the script.** The window offers 3, 7 (preset) and 14 days. Everything from 1 to 60 days and
-  the automatic length stay in `install.ps1 -LearnDays` and the Restore window. Three days miss weekly programs;
+  the automatic length stay in `install.ps1 -LearnDays`. Three days miss weekly programs;
   that costs false alarms later, not protection.
 * **Closing is refused while it works.** Half an install is worse than waiting for a minute.
 * **An update cut off halfway still starts.** The new core DLL is on disk about 20 seconds before the new config is, and
@@ -1382,6 +1387,72 @@ trains people to click yes, and a stealer's box looks the same).
 
 Considered and rejected: rewriting the installer in C# (two installers to keep equal); an MSI (needs a
 toolset, and custom actions would run the same scripts); reading the answers from the console output.
+
+## D58: The Restore window in the look of the setup window
+
+The window and its dialogs were rebuilt in WPF. What it may do did not change (D27, D28, D56); how it asks did.
+
+* **One look, one source.** Colours and styles are in `src/Theme.xaml`, used by this window and embedded in the setup
+  exe, so the two cannot drift apart. The layout is the window's own: name, pages and theme sit in one line
+  on top, the whole width belongs to the content.
+* **One way out for a stressed user.** With the network off, the first page shows what happened and three steps: open the
+  report, tick "I have read the report", restore. The other two choices are below, quieter. The window starts with
+  the newest alert of the current lockdown, not the newest of all: a low-severity report written later must not hide the
+  reason the network is off. With the network on, Restore and Keep offline are not shown at all.
+* **It never says "safe".** Without a lockdown it says what is known: "Your network is not blocked by SpyCut".
+* **Data is text, never markup.** The window runs elevated and shows names and paths an attacker chose. XAML is loaded only
+  from files in the protected install folder; data goes through the same clean-up as before into text fields, never into
+  the caption of a button (where "_" would vanish) and never into something clickable.
+* **Questions answer "no" by themselves.** Esc, closing the window and the first focus all mean the careful answer. A
+  running restore cannot be interrupted, and a second click does nothing.
+* **Slow work off the window's thread.** Restore, whitelisting and the review run in a second runspace, which also reads the
+  first data while the window is being built. If it cannot be created, the same functions run on the window's thread.
+* **Three learning lengths**, as in the setup window. Another stored length is shown as it is and stays until the user picks one.
+* **Behaviour apart from the window.** `RestoreActions.psm1` holds what a click does, `RestoreWindow.psm1` what is on the screen.
+  The window can be built with made-up data, without elevation or an install; that is how it is tested.
+* **If the window cannot be built**, a plain message box still names the emergency script. The theme is kept in
+  `data\window.json`; a missing or damaged file means dark.
+* **"About" links to GitHub, but SpyCut stays offline.** A click on the name shows the version and says that SpyCut does not update
+  itself. The three addresses are fixed in the code. A browser started by an elevated window would be elevated too, so
+  the user's desktop (Explorer) is asked to open the page; if there is none, the address is shown instead.
+
+Considered and rejected: restyling WinForms (every control drawn by hand, twice for two themes); an update check (SpyCut makes
+no connections, and the check would tell a server who uses it); starting the browser directly.
+
+## D59: Further reads of a program wait for the response to the first one
+
+A program that read two protected files was killed and the network was cut, but the box and the report said "NOT stopped". The
+second read went to the report queue at once, the first one only when its response was finished, so the incident was
+opened without a response and the later one was ignored.
+
+* **Waiting is per process and only for the report.** While the response to a process runs, its further reads are parked and queued
+  right after it, into the same incident. Freeze, kill and lockdown wait for nothing. At most 1000 reads are parked per
+  process; more are only counted.
+* **A failed response releases them too**, so a program that really was not stopped is still reported as such.
+* **A late response is taken over.** If an incident is already open without one (or with one that did not kill), verdict, actions and
+  report are corrected and one more box says what really happened. Never the other way round: "already gone" does not
+  replace a kill.
+
+## D60: A restart of the watcher does not report the same reads twice
+
+After a restart the watcher reads the event log again from the last record in the heartbeat. The heartbeat is written every 60 s,
+and not at all when the task is ended by force. A reinstall soon after an alert therefore opened a second incident for reads that
+were already reported: "No response was run", with a "NOT stopped" box, about a program that had been killed.
+
+* **The reports are the memory.** Before the replay the watcher reads the JSON reports of the last minutes. A replayed event whose
+  record id and time are both in one of them is skipped. The time matters: record ids start again at 1 when the Security log is
+  cleared. A report lists at most 200 events; later reads of the same process, up to the last one it counted, are covered too.
+* **A read that is not in the report yet**, but was made before SpyCut killed that very process (same PID and image, between its start
+  and the kill), is added to the existing report: no second box, no second response.
+* **Everything else is reported as before**, also when it comes from the same program: a new process, or a read that was
+  really missed. If a report cannot be read, its events are reported again: twice is better than never.
+* **"Reported" is not "stopped".** If the report says the process was not stopped and the event is younger than 30 s, the
+  response still runs, into the same report.
+
+Considered and rejected: saving the last record id after every incident (events that were received but still waiting in the queue
+would be lost without a report); a separate file of handled records (the reports already hold them).
+
+Known gap: in Test mode, a read in the last second before a forced stop can still get a report of its own.
 
 ## Open items
 

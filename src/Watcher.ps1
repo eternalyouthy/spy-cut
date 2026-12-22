@@ -149,6 +149,8 @@ if ($after -gt 0) { try { $pump.SkipLiveUpToRecordId = [SpyCut.Core.Pump]::Newes
 try { $pump.Start($query, $false) }
 catch { Write-STLog ERROR "watcher: event subscription failed ($query): $_"; exit 5 }
 if ($after -gt 0 -and $pump.SkipLiveUpToRecordId -gt 0) {
+    # The remembered record is up to 60 s old: what was already reported since then must not be reported again.
+    try { $pump.Reported = Get-STReportedReads } catch { Write-STLog WARN "recent reports not read, some reads may be reported twice: $_" }
     $backlogQuery = New-STWatcherQuery -ExcludeProcess (Get-STXPathExclusions $cfg) -AfterRecordId $after -MaxAgeMs 600000
     $pump.ReplayBacklog($backlogQuery, [int64]$pump.SkipLiveUpToRecordId)
 }

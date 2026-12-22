@@ -415,21 +415,29 @@ Describe 'review dialog' {
         [pscustomobject]@{ Image = 'C:\Users\<user>\AppData\Local\Notes\notes.exe'; Name = 'Notes'; Signer = 'Fabrikam'; UserWritable = $true; Windows = $false; Exists = $true; Checked = $false; Note = 'risky'; Apps = @(); AppText = 'x'; Count = 1; FirstUtc = $T0.ToString('o'); LastUtc = $T0.ToString('o'); Parent = '' }
         [pscustomobject]@{ Image = 'C:\gone.exe'; Name = ''; Signer = 'Fabrikam'; UserWritable = $true; Windows = $false; Exists = $false; Checked = $false; Note = 'gone'; Apps = @(); AppText = 'x'; Count = 1; FirstUtc = ''; LastUtc = ''; Parent = '' })
     It 'needs "I have read", returns the checked programs, and asks about risky ones' {
-        $script:asked = 0; $script:answer = $false
-        $ui = New-STReviewDialog -Rows $rows -Learning -Confirm { param($t) $script:asked++; $script:answer }
-        try {
-            [void]$ui.Form.Handle; [void]$ui.List.Handle
-            $ui.Arm.Enabled | Should Be $false; Submit-STReview $ui 'arm'; $ui.Result.Action | Should Be ''
-            $ui.Read.Checked = $true; $ui.Arm.Enabled | Should Be $true
-            $ui.List.Items[2].Checked = $true; $ui.List.Items[2].Checked | Should Be $false            # the file is gone
-            $ui.List.Items[1].Checked = $true
-            Submit-STReview $ui 'arm'; $script:asked | Should Be 1; $ui.Result.Action | Should Be ''
-            $script:answer = $true
-            Submit-STReview $ui 'arm'; $ui.Result.Action | Should Be 'arm'; @($ui.Result.Trust).Count | Should Be 2
-        } finally { $ui.Form.Dispose() }
+        $script:asked = 0; $script:answer = $false; $script:done = 0
+        $ui = New-STReviewDialog -Rows $rows -Learning -Confirm { param($t) $script:asked++; $script:answer } -Done { $script:done++ }
+        $ui.Arm.IsEnabled | Should Be $false; Submit-STReview $ui 'arm'; $ui.Result.Action | Should Be ''
+        $ui.Read.IsChecked = $true; Update-STReviewButtons $ui; $ui.Arm.IsEnabled | Should Be $true
+        Set-STReviewTick $ui 2 $true; $ui.List.Items[2].Checked | Should Be $false            # the file is gone
+        Set-STReviewTick $ui 1 $true; $ui.List.Items[1].Checked | Should Be $true
+        Submit-STReview $ui 'arm'; $script:asked | Should Be 1; $ui.Result.Action | Should Be ''; $script:done | Should Be 0
+        $script:answer = $true
+        Submit-STReview $ui 'arm'; $ui.Result.Action | Should Be 'arm'; @($ui.Result.Trust).Count | Should Be 2; $script:done | Should Be 1
+    }
+    It 'trusts no risky program when nobody can be asked, and nothing on "Decide later"' {
+        $ui = New-STReviewDialog -Rows $rows -Learning
+        $ui.Read.IsChecked = $true; Set-STReviewTick $ui 1 $true
+        Submit-STReview $ui 'arm'; $ui.Result.Action | Should Be ''
+        Close-STReview $ui; $ui.Result.Action | Should Be ''; @($ui.Result.Trust).Count | Should Be 0
+    }
+    It 'takes the defaults from the review, never a file that is gone' {
+        $gone = $rows[2].PSObject.Copy(); $gone.Checked = $true
+        $ui = New-STReviewDialog -Rows @($rows[0], $rows[1], $gone) -Learning
+        @($ui.List.Items | ForEach-Object { $_.Checked }) -join ',' | Should Be 'True,False,False'
     }
     It 'offers no mode switch outside learning mode' {
         $ui = New-STReviewDialog -Rows $rows
-        try { $ui.Arm.Parent | Should BeNullOrEmpty; $ui.Keep.Text | Should Be 'Trust checked programs' } finally { $ui.Form.Dispose() }
+        $ui.Arm.Visibility | Should Be 'Collapsed'; $ui.Keep.Content | Should Be 'Trust ticked programs'
     }
 }

@@ -12,20 +12,30 @@ function New-File([string]$Path, [string]$Content = 'x') {
 }
 
 Describe 'Restore.ps1 source' {
-    $file = Join-Path $repo 'src\Restore.ps1'
+    $files = 'Restore.ps1', 'Restore.psm1', 'RestoreActions.psm1', 'RestoreWindow.psm1', 'ReviewDialog.psm1' | ForEach-Object { Join-Path $repo "src\$_" }
     It 'parses without errors and is pure ASCII' {
-        $errs = $null
-        [void][Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errs)
-        @($errs).Count | Should Be 0
-        @([IO.File]::ReadAllBytes($file) | Where-Object { $_ -gt 127 }).Count | Should Be 0
-        @([IO.File]::ReadAllBytes((Join-Path $repo 'src\Restore.psm1')) | Where-Object { $_ -gt 127 }).Count | Should Be 0
+        foreach ($file in $files) {
+            $errs = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errs)
+            @($errs).Count | Should Be 0
+            @([IO.File]::ReadAllBytes($file) | Where-Object { $_ -gt 127 }).Count | Should Be 0
+        }
     }
     It 'never evaluates report or state content as code' {
-        (Get-Content -LiteralPath $file -Raw) -match 'Invoke-Expression|\biex\b|ScriptBlock\]::Create' | Should Be $false
-        (Get-Content -LiteralPath (Join-Path $repo 'src\Restore.psm1') -Raw) -match 'Invoke-Expression|\biex\b|ScriptBlock\]::Create' | Should Be $false
+        foreach ($file in $files) { (Get-Content -LiteralPath $file -Raw) -match 'Invoke-Expression|\biex\b|ScriptBlock\]::Create' | Should Be $false }
+    }
+    It 'builds XAML only from files next to it' {
+        foreach ($file in $files) {
+            foreach ($l in (Get-Content -LiteralPath $file | Where-Object { $_ -match 'XamlReader' })) { $l -match "XamlReader\]::Parse\(\[IO\.File\]::ReadAllText\(\(Join-Path \`$PSScriptRoot '\w+\.xaml'\)\)\)" | Should Be $true }
+        }
+    }
+    It 'names the emergency script when the window cannot be shown' {
+        $s = Get-Content -LiteralPath $files[0] -Raw
+        $s.IndexOf('New-STRestoreWindow') | Should BeLessThan $s.IndexOf('could not show its window')
+        $s | Should Match 'could not show its window[^\r\n]+run`n\$emergency'
+        $s | Should Match "'RunAs|-Verb RunAs"; $s | Should Match 'Global\\SpyCut\.RestoreUI'; $s | Should Match 'ExpectedSha256 \$cfg\.core\.sha256'
     }
 }
-
 Describe 'Shortcut name' {
     It 'is two different words plus two digits' {
         $rnd = New-Object Random 42

@@ -42,7 +42,7 @@ namespace SpyCut.Core
     {
         sealed class VerifyJob { public RawEvent Event; public Decision Decision; public bool Suspended; public DateTime? Created; public ProcSnapshot Snapshot;
                                  public readonly ConcurrentQueue<RawEvent> More = new ConcurrentQueue<RawEvent>(); }     // learning: reads that arrived meanwhile
-        sealed class RespondJob { public string Type; public RawEvent Event; public Decision Decision; public bool Suspended; public HotEntry Hot; public string Message; public bool HashCheck; }
+        sealed class RespondJob { public string Type; public RawEvent Event; public Decision Decision; public bool Suspended; public HotEntry Hot; public string Message; public bool HashCheck; public KeyClaim Claim; }
 
         static readonly EventLogPropertySelector Selector = new EventLogPropertySelector(new[] {
             "Event/EventData/Data[@Name='SubjectUserSid']",
@@ -72,7 +72,15 @@ namespace SpyCut.Core
         Thread _responderThread;
         readonly BlockingCollection<RespondJob> _respond = new BlockingCollection<RespondJob>(1000);
         // pid|image -> incident key: later items of an offender (even after it was killed) join its incident
-        sealed class KeyClaim { public string Key; public DateTime Utc; public long CreatedTicks; }
+        sealed class KeyClaim
+        {
+            public string Key; public DateTime Utc; public long CreatedTicks;
+            // Until the response is queued, further reads of the process wait here: reported on their own they would
+            // say "not stopped" about a program that is being killed at this very moment. Guarded by lock(this claim).
+            public bool Done;
+            public readonly List<PumpItem> Waiting = new List<PumpItem>();
+        }
+        const int MaxWaiting = 1000;                // per process; more reads are only counted (Overflow)
         // pid|image -> the offender's incident: later events of the SAME process (same start time) join it and get no
         // second response. A claim expires after 30 min, and a different start time (PID reused) never matches.
         readonly ConcurrentDictionary<string, KeyClaim> _keys = new ConcurrentDictionary<string, KeyClaim>(StringComparer.OrdinalIgnoreCase);
@@ -81,16 +89,49 @@ namespace SpyCut.Core
         /// <summary>Forgets all offender claims (the lockdown ended: a new event is a new incident).</summary>
         public void ClearKeys() { _keys.Clear(); }
 
-        /// <summary>Claims the response for this process; false if this very process already has one.</summary>
-        bool TryClaim(string pk, long createdTicks)
+        /// <summary>
+        /// Claims the response for this process; false if this very process already has one. claim: the new claim, or
+        /// the one that is in the way (null if it went away in the meantime).
+        /// </summary>
+        bool TryClaim(string pk, long createdTicks, out KeyClaim claim)
         {
             var mine = new KeyClaim { Utc = DateTime.UtcNow, CreatedTicks = createdTicks };
+            claim = mine;
             if (_keys.TryAdd(pk, mine)) return true;
             KeyClaim old;
-            if (!_keys.TryGetValue(pk, out old)) return _keys.TryAdd(pk, mine);
+            if (!_keys.TryGetValue(pk, out old)) { if (_keys.TryAdd(pk, mine)) return true; _keys.TryGetValue(pk, out claim); return false; }
             bool reused = createdTicks != 0 && old.CreatedTicks != 0 && createdTicks != old.CreatedTicks;
             bool stale = (DateTime.UtcNow - old.Utc).TotalMinutes > KeyClaimMinutes;
-            return (reused || stale) && _keys.TryUpdate(pk, mine, old);
+            if ((reused || stale) && _keys.TryUpdate(pk, mine, old)) return true;
+            claim = old;
+            return false;
+        }
+
+        /// <summary>Parks a further read while the response of its process is still running; false if there is nothing to wait for.</summary>
+        bool Park(KeyClaim claim, PumpItem item)
+        {
+            if (claim == null) return false;
+            lock (claim)
+            {
+                if (claim.Done) return false;
+                if (claim.Waiting.Count < MaxWaiting) claim.Waiting.Add(item); else Interlocked.Increment(ref Overflow);
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// The response is queued (or there will be none): the reads that waited follow it, into the same incident.
+        /// Call it after the response item was queued, never before.
+        /// </summary>
+        void Release(KeyClaim claim)
+        {
+            if (claim == null) return;
+            lock (claim)
+            {
+                claim.Done = true;
+                foreach (var w in claim.Waiting) { w.IncidentKey = claim.Key; TryEnqueue(w); }
+                claim.Waiting.Clear();
+            }
         }
 
         public long Received, Dropped, Allowed, Enqueued, Overflow, Errors, Verified, VerifyFailed, Suspends, LastRecordId;
@@ -204,13 +245,16 @@ namespace SpyCut.Core
         /// <summary>Live events up to this record id are skipped: the backlog reader delivers them (no duplicates).</summary>
         public long SkipLiveUpToRecordId;
         public long BacklogReplayed;
+        /// <summary>What was reported before the restart; null = unknown (every replayed event is reported).</summary>
+        public ReportedReads Reported;
+        public long BacklogKnown;                    // replayed events that a report already contained
         public string BacklogError;
 
         /// <summary>
         /// Reads the events the watcher missed while it was down, with an ordinary reader (not the subscription:
         /// a live subscription whose query combined a record/age bound with the ProcessName exclusions delivered
         /// no 4663 at all on a real Windows 11). Runs on its own thread; events younger than 30 s are acted on as
-        /// live ones, older ones only reported (Process decides by age).
+        /// live ones, older ones only reported (Process decides by age). What Reported covers is not reported again.
         /// </summary>
         public void ReplayBacklog(string xpath, long upToRecordId)
         {
@@ -229,7 +273,7 @@ namespace SpyCut.Core
                             if (rec == null) { er.Dispose(); continue; }
                             RawEvent e;
                             long id = rec.RecordId ?? 0;
-                            try { if (upToRecordId > 0 && id > upToRecordId) { continue; } e = Parse(rec); e.ReceivedUtc = DateTime.UtcNow; }
+                            try { if (upToRecordId > 0 && id > upToRecordId) { continue; } e = Parse(rec); e.ReceivedUtc = DateTime.UtcNow; e.Replayed = true; }
                             catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = ex.Message; continue; }
                             finally { rec.Dispose(); }
                             Process(e);
@@ -301,6 +345,13 @@ namespace SpyCut.Core
             if (e.RecordId > Interlocked.Read(ref LastRecordId)) Interlocked.Exchange(ref LastRecordId, e.RecordId);
             // Events replayed from the backlog (watcher was down) are reported but never acted on.
             e.Live = (DateTime.UtcNow - e.TimeUtc).TotalSeconds < 30;
+            var reported = Reported;
+            if (e.Replayed && reported != null && reported.Covers(e, RespondEnabled && Responder.Armed))
+            {
+                Interlocked.Increment(ref BacklogKnown);
+                if (e.EventId != 4688) return;
+                e.Live = false;                      // still needed for the PID map, but no second relaunch or session-copy alert
+            }
             if (e.EventId == 4688) { ProcessCreated(e); return; }
             if (e.ProcessId == SelfPid) { Interlocked.Increment(ref SelfReads); return; }
             Interlocked.Increment(ref Received4663);
@@ -444,15 +495,22 @@ namespace SpyCut.Core
         {
             string pk = e.ProcessId + "|" + e.ProcessName;
             DateTime? created = e.Live && RespondEnabled ? Proc.GetCreationUtc(e.ProcessId) : null;
-            if (e.Live && RespondEnabled && TryClaim(pk, created.HasValue ? created.Value.Ticks : 0))
+            KeyClaim claim = null, failed = null;
+            if (e.Live && RespondEnabled)
             {
-                // claimed; the incident key is filled in by the responder
-                if (_respond.TryAdd(new RespondJob { Type = type, Event = e, Decision = d, Suspended = suspended, Message = msg })) return;
-                KeyClaim dummy; _keys.TryRemove(pk, out dummy);
-                msg = (msg == null ? "" : msg + "; ") + "response queue full";
+                if (TryClaim(pk, created.HasValue ? created.Value.Ticks : 0, out claim))
+                {
+                    // claimed; the incident key is filled in by the responder
+                    if (_respond.TryAdd(new RespondJob { Type = type, Event = e, Decision = d, Suspended = suspended, Message = msg, Claim = claim })) return;
+                    KeyClaim dummy; _keys.TryRemove(pk, out dummy);
+                    msg = (msg == null ? "" : msg + "; ") + "response queue full";
+                    failed = claim; claim = null;
+                }
             }
             if (suspended) ResumeTracked(e.ProcessId);       // never leave a process frozen without a responder
+            if (Park(claim, new PumpItem { Type = type, Event = e, Decision = d, Message = msg ?? (d != null ? d.Reason : null) })) return;
             Raise(type, e, d, null, false, msg);
+            Release(failed);
         }
 
         void RespondLoop()
@@ -497,8 +555,8 @@ namespace SpyCut.Core
                     }
                     var r = Responder.Respond(job.Type, e.ProcessId, e.ProcessName, e.TimeUtc, job.Suspended);
                     StampDelivery(r, e);
-                    string pk = e.ProcessId + "|" + e.ProcessName;
-                    KeyClaim c; if (_keys.TryGetValue(pk, out c)) { c.Key = r.Key; c.Utc = DateTime.UtcNow; if (c.CreatedTicks == 0 && r.Offender != null && r.Offender.CreatedUtc != default(DateTime)) c.CreatedTicks = r.Offender.CreatedUtc.Ticks; }
+                    KeyClaim c = job.Claim;
+                    if (c != null) { c.Key = r.Key; c.Utc = DateTime.UtcNow; if (c.CreatedTicks == 0 && r.Offender != null && r.Offender.CreatedUtc != default(DateTime)) c.CreatedTicks = r.Offender.CreatedUtc.Ticks; }
                     if (job.Suspended)
                     {
                         if (r.Killed || !Responder.Armed || r.OffenderGone) LedgerRemove(e.ProcessId);   // else stays suspended, ledger resumes it on restart
@@ -511,6 +569,7 @@ namespace SpyCut.Core
                     Interlocked.Increment(ref Errors); LastError = "responder: " + ex.Message;
                     TryEnqueue(new PumpItem { Type = "error", Event = job.Event, Decision = job.Decision, Message = "response failed: " + ex.Message });
                 }
+                finally { Release(job.Claim); }
                 PruneKeys();
             }
         }

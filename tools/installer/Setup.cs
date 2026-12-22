@@ -250,6 +250,7 @@ namespace SpyCut.Setup
         {
             start = o;
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Setup.xaml")) Window = (Window)XamlReader.Load(s);
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("Theme.xaml")) Window.Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Load(s));
             try { using (Stream i = Assembly.GetExecutingAssembly().GetManifestResourceStream("spycut.ico")) if (i != null) Window.Icon = BitmapFrame.Create(i, BitmapCreateOptions.None, BitmapCacheOption.OnLoad); } catch (Exception) { }
             SetTheme(o.Light, false);
             Get<RadioButton>(o.Light ? "ThemeLight" : "ThemeDark").IsChecked = true;
@@ -291,24 +292,12 @@ namespace SpyCut.Setup
         }
 
         // ------------------------------------------------------------ look
-        static readonly string[,] Colors = {     // key, dark, light
-            { "Bg", "#0B0D12", "#F5F7FA" }, { "Side", "#0F1218", "#FFFFFF" }, { "Card", "#151922", "#FFFFFF" }, { "CardHover", "#1C212C", "#EEF3FA" }, { "Line", "#262C39", "#DCE2EB" },
-            { "Text", "#F1F4F9", "#141820" }, { "Muted", "#9AA5B8", "#566176" }, { "Accent", "#2E9FFF", "#0B6BCB" }, { "AccentFill", "#0A78DA", "#0B6BCB" }, { "AccentFillHover", "#1C8CF0", "#0A5DB2" },
-            { "AccentSoft", "#1A0090FF", "#100B6BCB" }, { "Off", "#3A4254", "#C0C9D6" }, { "Ok", "#3AD195", "#0C7A4E" }, { "Warn", "#F5B84C", "#8F5B00" }, { "Err", "#FF7272", "#C02B2B" }, { "LogoTop", "#F4F4F2", "#141414" } };
-
-        static Color Hex(string s) { return (Color)ColorConverter.ConvertFromString(s); }
-
+        /// Copies one palette of Theme.xaml into the window; everything refers to it with DynamicResource.
         public void SetTheme(bool lightTheme, bool fade)
         {
             if (fade) FadeFromNow();
             light = lightTheme;
-            for (int i = 0; i < Colors.GetLength(0); i++)
-            {
-                var b = new SolidColorBrush(Hex(Colors[i, light ? 2 : 1])); b.Freeze();
-                Window.Resources[Colors[i, 0]] = b;
-            }
-            var g = new RadialGradientBrush(Hex(light ? "#220090FF" : "#3A0090FF"), Hex("#000090FF")); g.Freeze();
-            Window.Resources["Glow"] = g;
+            foreach (DictionaryEntry e in (ResourceDictionary)Window.Resources.MergedDictionaries[0][light ? "Light" : "Dark"]) Window.Resources[e.Key] = e.Value;
         }
 
         /// Cross-fade: a picture of the old look on top, fading out.

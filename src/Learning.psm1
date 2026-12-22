@@ -18,6 +18,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Response.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Restore.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking     # signature cache I/O
 
 $script:MinDays = 7
 $script:QuietDays = 3

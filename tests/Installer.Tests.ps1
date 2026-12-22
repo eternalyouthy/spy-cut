@@ -82,10 +82,12 @@ Describe 'SpyCut-Setup.exe' {
     }
     It 'gives both themes the same colours to fill, readable text included' {
         Add-Type -AssemblyName PresentationCore
-        $c = [SpyCut.Setup.SetupWindow].GetField('Colors', [Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
-        $lum = { param($hex) $k = [Windows.Media.ColorConverter]::ConvertFromString($hex); $v = @($k.R, $k.G, $k.B | ForEach-Object { $x = $_ / 255; if ($x -le 0.03928) { $x / 12.92 } else { [Math]::Pow(($x + 0.055) / 1.055, 2.4) } }); 0.2126 * $v[0] + 0.7152 * $v[1] + 0.0722 * $v[2] }
-        foreach ($t in 1, 2) {
-            $h = @{}; for ($r = 0; $r -lt $c.GetLength(0); $r++) { $h[$c[$r, 0]] = $c[$r, $t] }
+        Add-Type -AssemblyName PresentationFramework
+        $res = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $repo 'src\Theme.xaml')))
+        @($res['Dark'].Keys | Sort-Object) -join ',' | Should Be (@($res['Light'].Keys | Sort-Object) -join ',')
+        $lum = { param($k) $v = @($k.R, $k.G, $k.B | ForEach-Object { $x = $_ / 255; if ($x -le 0.03928) { $x / 12.92 } else { [Math]::Pow(($x + 0.055) / 1.055, 2.4) } }); 0.2126 * $v[0] + 0.7152 * $v[1] + 0.0722 * $v[2] }
+        foreach ($t in 'Dark', 'Light') {
+            $h = @{}; foreach ($k in 'Text', 'Muted', 'Accent', 'Ok', 'Warn', 'Err', 'Bg', 'Side', 'Card', 'CardHover') { $h[$k] = $res[$t][$k].Color }
             foreach ($fg in 'Text', 'Muted', 'Accent', 'Ok', 'Warn', 'Err') { foreach ($bg in 'Bg', 'Side', 'Card', 'CardHover') {
                 $a = & $lum $h[$fg]; $b = & $lum $h[$bg]
                 $ratio = ([Math]::Max($a, $b) + 0.05) / ([Math]::Min($a, $b) + 0.05)

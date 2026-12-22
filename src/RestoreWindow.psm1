@@ -1,0 +1,658 @@
+#Requires -Version 5.1
+<#
+    SpyCut - the Restore window (D58): what is on the screen, and what a click asks for. What is done about it is in
+    RestoreActions.psm1; the layout in RestoreWindow.xaml, colours and styles in Theme.xaml.
+
+    The window runs elevated and shows text an attacker may have written (paths, names, signers, report contents). It
+    goes through ConvertTo-STDisplayText into TextBlock.Text / TextBox.Text only: never into XAML, never into the
+    Content of a button, never clickable.
+
+    Slow work runs in a runspace of its own, so the window keeps painting. One thing at a time: while something is
+    running or a question is open, every other button does nothing and the window does not close.
+#>
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
+foreach ($m in 'Common', 'Restore', 'Learning', 'ReviewDialog', 'RestoreActions') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }
+
+class STAlertRow { [int]$Index; [string]$When; [string]$Level; [string]$Verdict; [string]$Title }
+class STFileRow { [string]$Name; [string]$Path; [string]$Signature; [string]$Sha; [string]$Status; [string]$Title }
+
+$script:W = $null                       # the window being shown
+$script:LearnDays = 3, 7, 14            # the only lengths offered
+# What the window asks for -> the function that does it (RestoreActions.psm1, Learning.psm1).
+$script:Work = @{ Load = 'Get-STRestoreData'; Restore = 'Invoke-STWindowRestore'; Keep = 'Invoke-STKeepOffline'; Case = 'Get-STFalsePositiveCase'; Trust = 'Invoke-STFalsePositive'
+                  Days = 'Set-STLearningDays'; Rows = 'Get-STLearningReview'; Review = 'Invoke-STReviewDecision'; Open = 'Open-STReport'; Theme = 'Save-STWindowTheme'; Link = 'Open-STLink' }
+
+function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
+function Get-El([string]$Name) { return $script:W.Window.FindName($Name) }
+function Set-Shown($Element, [bool]$On) { $Element.Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
+function Set-Look($Element, [string]$Style) { $Element.SetResourceReference([Windows.FrameworkElement]::StyleProperty, $Style) }
+function Set-Colour($Element, $Property, [string]$Key) { $Element.SetResourceReference($Property, $Key) }
+function Test-Animated { return ($script:W.Window.IsVisible -and [Windows.SystemParameters]::ClientAreaAnimation) }
+
+# ------------------------------------------------------------------ building
+function New-STRestoreWindow {
+    <#
+        Builds the window without showing it: no elevation, no install needed.
+        -Backend: { name = scriptblock } replaces parts of $script:Work (tests, screenshots); called with the arguments as one
+        hashtable. -Answer: called instead of waiting for a click, with the sheet's description; returns 'yes' or 'no', or
+        the typed word. -Start: starts reading the data in the background right away (Show-STRestoreWindow shows it).
+        Returns { Window; Data; ... }.
+    #>
+    param([ValidateSet('Dark', 'Light')][string]$Theme = 'Dark', [string]$Emergency = '', [string]$Icon, [string]$InstallRoot, [hashtable]$Backend = @{}, [scriptblock]$Answer, [switch]$Start)
+    $script:W = [pscustomobject]@{
+        Window = $null; Data = $null; Emergency = $Emergency; InstallRoot = $InstallRoot; Backend = $Backend; Answer = $Answer
+        Alert = $null; DefaultAlert = -1; Opened = $false; Review = $null; Filling = $false
+        Working = $false; Busy = $false; CloseAfter = $false; Sheet = $null; Reply = 'no'; Frame = $null; Poll = $null; Job = $null
+        Shell = $null; Starting = $null; Local = $false; FocusBefore = $null
+    }
+    if ($Start) { Start-Background }
+    $w = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RestoreWindow.xaml')))
+    $w.Resources.MergedDictionaries.Add([Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Theme.xaml'))))
+    $script:W.Window = $w
+    if ($Icon -and [IO.File]::Exists($Icon)) { try { $w.Icon = [Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $Icon), 'None', 'OnLoad') } catch { Write-STLog WARN "restore window: icon not loaded: $_" } }
+    $area = [Windows.SystemParameters]::WorkArea          # small screens and high scaling
+    $w.MinWidth = [Math]::Min($w.MinWidth, $area.Width); $w.MinHeight = [Math]::Min($w.MinHeight, $area.Height)
+    $w.Width = [Math]::Min($w.Width, $area.Width); $w.Height = [Math]::Min($w.Height, $area.Height)
+    (Get-El 'ThemeLight').IsChecked = $Theme -eq 'Light'; (Get-El 'ThemeDark').IsChecked = $Theme -ne 'Light'
+    Set-STWindowTheme $Theme
+    Update-Steps
+
+    (Get-El 'ThemeDark').add_Checked({ Set-STWindowTheme 'Dark' -Fade -Save })
+    (Get-El 'ThemeLight').add_Checked({ Set-STWindowTheme 'Light' -Fade -Save })
+    foreach ($p in 'Home', 'Alerts', 'Quarantine', 'Learning') { $n = Get-El "Nav$p"; $n.Tag = $p; $n.add_Checked({ param($s, $e) Set-STWindowPage $s.Tag }) }
+    (Get-El 'MoreBtn').add_Click({ (Get-El 'NavAlerts').IsChecked = $true })
+    (Get-El 'HistoryBtn').add_Click({ (Get-El 'NavAlerts').IsChecked = $true })
+    (Get-El 'LearnOpenBtn').add_Click({ (Get-El 'NavLearning').IsChecked = $true })
+    (Get-El 'AlertList').add_SelectionChanged({ if (-not $script:W.Filling) { Select-Alert } })
+    (Get-El 'ReadBox').add_Checked({ Update-Steps }); (Get-El 'ReadBox').add_Unchecked({ Update-Steps })
+    foreach ($b in 'OpenBtn', 'OpenBtn2') { (Get-El $b).add_Click({ Invoke-Safely { Invoke-OpenReport } }) }
+    foreach ($b in 'RestoreBtn', 'RestoreBtn2') { (Get-El $b).add_Click({ Invoke-Safely { Invoke-RestoreNetwork } }) }
+    foreach ($b in 'FalseBtn', 'FalseBtn2') { (Get-El $b).add_Click({ Invoke-Safely { Invoke-FalsePositive } }) }
+    (Get-El 'KeepBtn').add_Click({ Invoke-Safely { Invoke-KeepOffline } })
+    (Get-El 'ReviewBtn').add_Click({ Invoke-Safely { Open-Review } })
+    foreach ($d in $script:LearnDays) { $c = Get-El "Days$d"; $c.Tag = $d; $c.add_Click({ param($s, $e) $script:W.Job = [int]$s.Tag; Invoke-Safely { Set-LearnDays ([int]$script:W.Job) } }) }
+    (Get-El 'SheetYes').add_Click({ Close-Sheet 'yes' }); (Get-El 'SheetNo').add_Click({ Close-Sheet 'no' })
+    (Get-El 'AboutBtn').add_Click({ Show-STWindowAbout }); (Get-El 'AboutClose').add_Click({ Hide-STWindowAbout })
+    (Get-El 'About').add_MouseLeftButtonDown({ param($s, $e) if ($e.OriginalSource -eq $s) { Hide-STWindowAbout } })          # a click next to the card
+    foreach ($p in 'Repo', 'Releases', 'Author') { $b = Get-El "About$p"; $b.Tag = $p; $b.add_Click({ param($s, $e) Invoke-Link $s.Tag }) }
+    (Get-El 'MinBtn').add_Click({ $script:W.Window.WindowState = 'Minimized' })
+    (Get-El 'MaxBtn').add_Click({ $script:W.Window.WindowState = if ($script:W.Window.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' } })
+    (Get-El 'CloseBtn').add_Click({ $script:W.Window.Close() })
+    (Get-El 'PageHome').add_SizeChanged({ [Windows.Controls.Canvas]::SetLeft((Get-El 'HeroGlow'), ((Get-El 'PageHome').ActualWidth - 1000) / 2) })
+    # A maximized window without a system frame reaches past the screen by the width of that frame.
+    $w.add_StateChanged({ $t = [Windows.SystemParameters]::WindowResizeBorderThickness.Left + 4; (Get-El 'Frame').Margin = New-Object Windows.Thickness ($(if ($script:W.Window.WindowState -eq 'Maximized') { $t } else { 0 })) })
+    $w.add_PreviewKeyDown({ param($s, $e)
+        if ($e.Key -ne 'Escape') { return }
+        if ($script:W.Busy) { $e.Handled = $true } elseif ((Get-El 'About').IsVisible) { Hide-STWindowAbout; $e.Handled = $true } elseif ($script:W.Sheet) { Close-Sheet 'no'; $e.Handled = $true } elseif ($script:W.Review) { Close-STReview $script:W.Review; $e.Handled = $true }
+    })
+    $w.add_Closing({ param($s, $e)
+        if ($script:W.Busy) { $e.Cancel = $true }                                                                             # finish first
+        elseif ($script:W.Working) { $e.Cancel = $true; $script:W.CloseAfter = $true; if ($script:W.Sheet) { Close-Sheet 'no' } }        # an open question: "no", then close
+    })
+    return $script:W
+}
+
+function Show-STRestoreWindow {
+    <# Shows the window, then puts the data in it (the window is there at once; reading takes a moment). Returns when it is closed. #>
+    $w = $script:W.Window
+    $w.Topmost = $true          # once in front of whatever is open
+    $w.add_ContentRendered({ Invoke-Safely { Invoke-Reload; $script:W.Window.Topmost = $false; [void]$script:W.Window.Activate()
+        # after the activation is through: Windows gives the focus to the first tab otherwise
+        [void]$script:W.Window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ if (-not $script:W.Working) { Set-FirstFocus } }) } })
+    try { [void]$w.ShowDialog() } finally { if ($script:W.Shell) { try { $script:W.Shell.Dispose() } catch { } } }
+}
+
+# ------------------------------------------------------------------ look
+function Set-STWindowTheme {
+    param([Parameter(Mandatory)][ValidateSet('Dark', 'Light')][string]$Theme, [switch]$Fade, [switch]$Save)
+    $w = $script:W.Window
+    $frame = Get-El 'Frame'
+    if ($Fade -and $frame.ActualWidth -ge 1 -and (Test-Animated)) {
+        # a picture of the old colours fades out over the new ones
+        $dpi = [Windows.PresentationSource]::FromVisual($w).CompositionTarget.TransformToDevice.M11
+        $shot = New-Object Windows.Media.Imaging.RenderTargetBitmap ([int][Math]::Ceiling($frame.ActualWidth * $dpi)), ([int][Math]::Ceiling($frame.ActualHeight * $dpi)), (96 * $dpi), (96 * $dpi), ([Windows.Media.PixelFormats]::Pbgra32)
+        $shot.Render($frame)
+        $img = Get-El 'Fade'; $img.Source = $shot; $img.Visibility = 'Visible'
+        $a = New-Object Windows.Media.Animation.DoubleAnimation 1, 0, ([Windows.Duration][TimeSpan]::FromMilliseconds(260))
+        $a.add_Completed({ $i = Get-El 'Fade'; $i.Visibility = 'Collapsed'; $i.Source = $null })
+        $img.BeginAnimation([Windows.UIElement]::OpacityProperty, $a)
+    }
+    $colours = $w.Resources.MergedDictionaries[0][$Theme]
+    foreach ($k in $colours.Keys) { $w.Resources[$k] = $colours[$k] }
+    if ($Save) { try { [void](Invoke-Work 'Theme' @{ Theme = $Theme } -Here) } catch { Write-STLog WARN "restore window: theme not saved: $_" } }
+}
+
+function Set-STWindowPage {
+    <# Home | Alerts | Quarantine | Learning | Review #>
+    param([Parameter(Mandatory)][ValidateSet('Home', 'Alerts', 'Quarantine', 'Learning', 'Review')][string]$Page)
+    foreach ($p in 'Home', 'Alerts', 'Quarantine', 'Learning', 'Review') {
+        $e = Get-El "Page$p"
+        Set-Shown $e ($p -eq $Page)
+        if ($p -eq $Page -and (Test-Animated)) { $e.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0, 1, ([Windows.Duration][TimeSpan]::FromMilliseconds(180)))) }
+    }
+    if ($Page -ne 'Review') { (Get-El "Nav$Page").IsChecked = $true }
+}
+
+# ------------------------------------------------------------------ data on the screen
+function Format-Local([string]$Utc) {
+    if (-not $Utc) { return '' }
+    try { return [datetime]::Parse($Utc, $null, 'RoundtripKind').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { return ConvertTo-STDisplayText $Utc 40 }
+}
+function Format-Level($Alert) {
+    if ($Alert.error) { return 'Unreadable' }
+    if ($Alert.kind -eq 'tamper') { return 'SpyCut' }
+    $s = ConvertTo-STDisplayText $Alert.severity 20
+    if ($s) { return $s.Substring(0, 1).ToUpperInvariant() + $s.Substring(1) }
+    return ''
+}
+function Format-Signature([string]$Status) {
+    <# Reports say 'NotSigned', 'Valid (Embedded, signer: Name)' or 'Valid (Name)'; errors come as text. #>
+    if (-not $Status) { return '' }
+    if ($Status -match '^Valid(?: \((?:\w+, signer: )?(?<who>.+)\))?$') { if ($Matches['who']) { return "Signed by $(ConvertTo-STDisplayText $Matches['who'] 80)" }; return 'Signed' }
+    if ($Status -eq 'NotSigned') { return 'Not signed' }
+    return "Signature: $(ConvertTo-STDisplayText $Status 60)"
+}
+function Format-Verdict($Alert) {
+    if ($Alert.error) { return ConvertTo-STDisplayText $Alert.error 1000 }
+    if ($Alert.verdict) { return ConvertTo-STDisplayText $Alert.verdict 1000 }
+    return 'The report has no summary. Open it to see what happened.'
+}
+function Format-Quarantine($Record) {
+    if (-not $Record) { return '' }
+    if ($Record.inQuarantine) { return 'The file is in quarantine' }
+    return 'Blocked in place (the move is retried every 5 minutes)'
+}
+function Get-LeafName([string]$Path) { return ConvertTo-STDisplayText (@($Path -split '\\')[-1]) 160 }          # not Path.GetFileName: it throws on odd characters
+function Get-QuarantineOf($Alert) {
+    foreach ($q in @($script:W.Data.Quarantine)) { if ($q -and $Alert -and $Alert.image -and [string]::Equals($q.originalPath, $Alert.image, [StringComparison]::OrdinalIgnoreCase)) { return $q } }
+    foreach ($q in @($script:W.Data.Quarantine)) { if ($q -and $Alert -and $q.incidentId -eq $Alert.id) { return $q } }
+    return $null
+}
+
+function Update-STWindowData {
+    <# Puts what Get-STRestoreData returned on the screen. #>
+    param([Parameter(Mandatory)]$Data)
+    $script:W.Data = $Data
+    $alerts = @($Data.Alerts); $files = @($Data.Quarantine)
+
+    # network
+    $off = [bool]$Data.LockActive
+    Set-Colour (Get-El 'HeroGlow') ([Windows.Shapes.Shape]::FillProperty) $(if ($off) { 'GlowErr' } else { 'Glow' })
+    if ($off -and -not $Data.Recorded) {
+        (Get-El 'HeroTitle').Text = 'SpyCut''s network block is in place'
+        (Get-El 'HeroText').Text = 'The record of when and why it began is missing. Read the newest report before you turn the network back on.'
+    } elseif ($off) {
+        $n = @($Data.LockIds).Count
+        (Get-El 'HeroTitle').Text = 'Your network is off'
+        (Get-El 'HeroText').Text = "SpyCut cut it on $(Format-Local $Data.LockSince)$(if ($n) { " ($n $(if ($n -eq 1) { 'alert' } else { 'alerts' }))" }). Read the report first."
+    } else {
+        (Get-El 'HeroTitle').Text = 'Your network is not blocked by SpyCut'
+        (Get-El 'HeroText').Text = 'There is nothing to turn back on. Past alerts are listed under Alerts.'
+    }
+    Set-Shown (Get-El 'Wire') $true; Set-Shown (Get-El 'WireOff') $off; Set-Shown (Get-El 'WireOn') (-not $off)
+    Set-Shown (Get-El 'OffArea') $off; Set-Shown (Get-El 'CalmArea') (-not $off)
+    Set-Shown (Get-El 'RestoreBtn2') $off
+
+    # mode
+    $t = switch ($Data.Mode) {
+        'Armed' { @('Full protection (Armed)', 'A program SpyCut does not know that reads your saved passwords is stopped, and the network is blocked.') }
+        'Learn' { @('Learning', 'Unknown unsigned programs and scripts are stopped. Unknown signed programs are only recorded.') }
+        'Test' { @('Test', 'SpyCut only reports. Nothing is stopped and the network is never blocked.') }
+        default { @('Unknown', 'SpyCut''s settings could not be read.') }
+    }
+    (Get-El 'ModeTitle').Text = $t[0]; (Get-El 'ModeText').Text = $t[1]
+    $ver = [string](Get-Prop $Data 'Version')
+    (Get-El 'VersionText').Text = if ($ver) { "SpyCut $(ConvertTo-STDisplayText $ver 20)" } else { '' }
+    (Get-El 'AboutVersion').Text = if ($ver) { "Version $(ConvertTo-STDisplayText $ver 20)" } else { '' }
+
+    Update-Learning $Data
+
+    # alerts
+    (Get-El 'AlertsCount').Text = [string]$alerts.Count
+    Set-Shown (Get-El 'AlertsBody') ($alerts.Count -gt 0); Set-Shown (Get-El 'AlertsNone') ($alerts.Count -eq 0)
+    Set-Shown (Get-El 'HistoryBtn') ($alerts.Count -gt 0)
+    if ($alerts.Count) { (Get-El 'LastTitle').Text = (Format-Local $alerts[0].utc); (Get-El 'LastText').Text = Format-Verdict $alerts[0] }
+    else { (Get-El 'LastTitle').Text = 'No alerts yet'; (Get-El 'LastText').Text = 'If a program reads your saved passwords, the report appears here and on your Desktop.' }
+    $rows = New-Object Collections.Generic.List[object]
+    $first = -1
+    for ($i = 0; $i -lt $alerts.Count; $i++) {
+        $a = $alerts[$i]; $r = New-Object STAlertRow
+        $r.Index = $i; $r.When = Format-Local $a.utc; $r.Level = Format-Level $a; $v = Format-Verdict $a
+        $r.Verdict = if ($v.Length -gt 200) { $v.Substring(0, 200) } else { $v }
+        if (-not $r.When) { $r.When = ConvertTo-STDisplayText $a.id 60 }
+        $r.Title = "$($r.When), $($r.Level): $($r.Verdict)"
+        $rows.Add($r)
+        if ($first -lt 0 -and @($Data.LockIds) -contains $a.id) { $first = $i }          # the newest alert of this lockdown ...
+    }
+    if ($first -lt 0 -and $alerts.Count) { $first = 0 }                                  # ... or simply the newest
+    $script:W.DefaultAlert = $first
+    $script:W.Filling = $true
+    $list = Get-El 'AlertList'
+    try { $list.ItemsSource = $rows; $list.SelectedIndex = $first } finally { $script:W.Filling = $false }
+
+    # quarantine
+    (Get-El 'QuarantineCount').Text = [string]$files.Count
+    (Get-El 'QuarantineHead').Text = if ($files.Count) { "$($files.Count) file$(if ($files.Count -ne 1) { 's' }) moved away" } else { 'Nothing in quarantine' }
+    (Get-El 'QuarantineText').Text = if ($files.Count) { 'Nothing can start them again. To get one back, choose "False positive" for its alert.' } else { 'When SpyCut stops an unsigned program, it moves the file here.' }
+    $rows = New-Object Collections.Generic.List[object]
+    foreach ($q in $files) {
+        $r = New-Object STFileRow
+        $r.Name = Get-LeafName $q.originalPath; $r.Path = ConvertTo-STDisplayText $q.originalPath 400; $r.Signature = Format-Signature $q.signature; $r.Sha = "SHA-256 $(ConvertTo-STDisplayText $q.sha256 80)"
+        $r.Status = if ($q.inQuarantine) { 'In quarantine' } elseif ($q.stillInPlace) { 'Blocked in place, move is retried' } else { 'Missing' }
+        $r.Title = "$($r.Name), $($r.Status), $($r.Path)"
+        $rows.Add($r)
+    }
+    (Get-El 'QuarantineList').ItemsSource = $rows
+    Select-Alert
+}
+
+function Update-Learning($Data) {
+    $lp = $Data.Progress; $learning = $Data.Mode -eq 'Learn' -and $lp; $open = if ($lp) { $lp.Open } else { 0 }
+    $show = [bool]($learning -or $open)
+    Set-Shown (Get-El 'NavLearning') $show; Set-Shown (Get-El 'CalmLearning') $show
+    if (-not $show) { return }
+    (Get-El 'LearningCount').Text = if ($open) { [string]$open } else { '' }
+    $day = [int][math]::Floor($lp.Days)
+    if ($learning -and $lp.Due) {
+        $title = 'Learning is ready to finish'
+        $text = if ($open) { "SpyCut has been learning for $day days. $open signed program(s) wait for your decision." } else { "SpyCut has been learning for $day days. There is nothing to decide: finish and switch to full protection." }
+    } elseif ($learning) {
+        $title = "Learning: day $($day + 1)"
+        $text = "$(if ($open) { "$open signed program(s) recorded so far" } else { 'No unknown signed program recorded so far' }). You do not have to wait: switch to full protection whenever you like."
+    } else {
+        $title = "$open learned program(s) never reviewed"
+        $text = if ($Data.Mode -eq 'Armed') { 'They were recorded while learning. Full protection stops them.' } else { 'They were recorded while learning. They are not trusted.' }
+    }
+    (Get-El 'LearnTitle').Text = $title; (Get-El 'CalmLearnTitle').Text = if ($learning -and -not $lp.Due) { "Day $($day + 1)" } else { $title }
+    foreach ($n in 'LearnText', 'CalmLearnText') { (Get-El $n).Text = $text }
+    (Get-El 'LearnIntro').Text = if ($learning) { 'SpyCut records signed programs that read your passwords, so it knows them later. You decide which ones to trust; full protection is switched on there too.' } else { 'Signed programs that read your passwords while SpyCut was learning. You decide which ones to trust.' }
+    Set-Shown (Get-El 'LearnTrack') ([bool]$learning); Set-Shown (Get-El 'DaysBox') ([bool]$learning)
+    if (-not $learning) { return }
+    # one block per day; the filled ones are over
+    $of = if ($lp.Chosen) { [int]$lp.Chosen } else { 14 }
+    $track = Get-El 'LearnTrack'; $track.Children.Clear()
+    for ($i = 0; $i -lt $of; $i++) {
+        $b = New-Object Windows.Controls.Border; $b.CornerRadius = New-Object Windows.CornerRadius 4; $b.Margin = New-Object Windows.Thickness $(if ($of -gt 21) { 1 } else { 3 }), 0, $(if ($of -gt 21) { 1 } else { 3 }), 0
+        Set-Colour $b ([Windows.Controls.Border]::BackgroundProperty) $(if ($lp.Due -or $i -le $day) { 'AccentFill' } else { 'Line' })
+        [void]$track.Children.Add($b)
+    }
+    foreach ($d in $script:LearnDays) { (Get-El "Days$d").IsChecked = $d -eq $lp.Chosen }
+    (Get-El 'DaysText').Text = if ($script:LearnDays -contains $lp.Chosen) { 'SpyCut then asks you to finish. It never switches to full protection by itself.' } else { "Now: $(Format-STLearningDays $lp.Chosen). It stays like this unless you pick another length." }
+}
+
+function Select-Alert {
+    <# Shows the selected alert on the network page and in the details. #>
+    $i = (Get-El 'AlertList').SelectedIndex
+    $a = if ($i -ge 0) { @($script:W.Data.Alerts)[$i] } else { $null }
+    if ($script:W.Alert -and (-not $a -or $a.id -ne $script:W.Alert.id)) { $script:W.Opened = $false }
+    $script:W.Alert = $a
+    $q = if ($a) { Get-QuarantineOf $a } else { $null }
+
+    $verdict = if ($a) { Format-Verdict $a } else { 'SpyCut has no alert report on this PC.' }
+    $image = if ($a) { ConvertTo-STDisplayText $a.image 400 } else { '' }
+    (Get-El 'WhatHead').Text = if ($a -and $i -ne $script:W.DefaultAlert) { "THE ALERT YOU SELECTED, $(Format-Local $a.utc)" } else { 'WHAT HAPPENED' }
+    Set-Shown (Get-El 'MoreBtn') (@($script:W.Data.Alerts).Count -gt 1)
+    (Get-El 'WhatVerdict').Text = $verdict
+    (Get-El 'WhatProgram').Text = $image; Set-Shown (Get-El 'WhatProgram') ([bool]$image)
+    Set-Shown (Get-El 'WhatHint') ([bool]($a -and $a.txt))
+    $tags = Get-El 'WhatTags'; $tags.Children.Clear()
+    if ($a) {
+        if (-not $a.error -and $a.signature) { Add-Tag $tags (Format-Signature $a.signature) $(if ($a.signature -match '^Valid\b') { 'Muted' } else { 'Err' }) }
+        if ($q) { Add-Tag $tags $(if ($q.inQuarantine) { 'File in quarantine' } else { 'File blocked in place' }) 'Muted' }
+        if ($a.error) { Add-Tag $tags 'Report unreadable' 'Warn' }
+        if ($a.mode -eq 'Test') { Add-Tag $tags 'Test mode: nothing was stopped' 'Warn' }
+    }
+    Set-Shown $tags ($tags.Children.Count -gt 0)
+
+    (Get-El 'DetWhen').Text = if ($a) { (@((Format-Local $a.utc), (Format-Level $a)) | Where-Object { $_ }) -join '   ' } else { '' }
+    (Get-El 'DetVerdict').Text = if (-not $a) { 'No alert selected.' } elseif ($a.error) { 'This report could not be read' } else { $verdict }
+    (Get-El 'DetError').Text = if ($a) { ConvertTo-STDisplayText $a.error 300 } else { '' }
+    Set-Shown (Get-El 'DetErrorBox') ([bool]($a -and $a.error))
+    $f = Get-El 'DetFields'; $f.Children.Clear()
+    if ($a) {
+        foreach ($x in @(@('Program', $a.image, 400), @('Signature', (Format-Signature $a.signature), 200), @('SHA-256', $a.sha256, 80), @('Quarantine', (Format-Quarantine $q), 200),
+                         @('Mode', $a.mode, 20), @('Severity', $a.severity, 20), @('Report', $a.txt, 400))) { if ($x[1]) { Add-Field $f $x[0] (ConvertTo-STDisplayText $x[1] $x[2]) } }
+    }
+    Update-Steps
+}
+
+function Add-Tag($Panel, [string]$Text, [string]$Colour) {
+    $b = New-Object Windows.Controls.Border
+    $b.CornerRadius = New-Object Windows.CornerRadius 11; $b.BorderThickness = New-Object Windows.Thickness 1; $b.Padding = New-Object Windows.Thickness 11, 3, 11, 4; $b.Margin = New-Object Windows.Thickness 0, 0, 8, 6
+    Set-Colour $b ([Windows.Controls.Border]::BorderBrushProperty) $(if ($Colour -eq 'Muted') { 'Line' } else { $Colour })
+    $t = New-Object Windows.Controls.TextBlock; $t.Text = $Text; $t.FontSize = 12; $t.FontWeight = 'SemiBold'
+    Set-Colour $t ([Windows.Controls.TextBlock]::ForegroundProperty) $Colour
+    $b.Child = $t; [void]$Panel.Children.Add($b)
+}
+
+function Add-Field($Panel, [string]$Label, [string]$Value) {
+    $g = New-Object Windows.Controls.Grid; $g.Margin = New-Object Windows.Thickness 0, 8, 0, 0
+    foreach ($x in 96, 0) { $c = New-Object Windows.Controls.ColumnDefinition; if ($x) { $c.Width = New-Object Windows.GridLength $x }; $g.ColumnDefinitions.Add($c) }
+    $t = New-Object Windows.Controls.TextBlock; $t.Text = $Label; $t.Margin = New-Object Windows.Thickness 0, 2, 0, 0
+    Set-Colour $t ([Windows.Controls.TextBlock]::ForegroundProperty) 'Muted'
+    $v = New-Object Windows.Controls.TextBox; Set-Look $v 'Field'; $v.Text = $Value
+    if ($Label -in 'Program', 'SHA-256', 'Report') { $v.FontFamily = New-Object Windows.Media.FontFamily 'Cascadia Mono, Consolas'; $v.FontSize = 12.5 }
+    [Windows.Automation.AutomationProperties]::SetName($v, $Label)
+    [Windows.Controls.Grid]::SetColumn($v, 1); [void]$g.Children.Add($t); [void]$g.Children.Add($v); [void]$Panel.Children.Add($g)
+}
+
+function Update-Steps {
+    <# Which buttons work, and which one is next: 1 open the report, 2 tick "I have read", 3 restore. #>
+    $a = $script:W.Alert; $read = [bool](Get-El 'ReadBox').IsChecked; $off = [bool](Get-Prop $script:W.Data 'LockActive' $false)
+    $canOpen = [bool]($a -and $a.txt)
+    foreach ($n in 'RestoreBtn', 'RestoreBtn2') { (Get-El $n).IsEnabled = $read -and $off }
+    foreach ($n in 'FalseBtn', 'FalseBtn2') { (Get-El $n).IsEnabled = [bool]($read -and $a -and $a.image -and -not $a.error) }
+    foreach ($n in 'OpenBtn', 'OpenBtn2') { (Get-El $n).IsEnabled = $canOpen }
+    (Get-El 'OpenBtn').Content = if ($canOpen -or -not $script:W.Data) { 'Open report' } else { 'No report found' }
+    $opened = $script:W.Opened -or -not $canOpen
+    $next = if ($read) { 3 } elseif ($opened) { 2 } else { 1 }
+    Set-Look (Get-El 'OpenBtn') $(if ($next -eq 1) { 'BtnMain' } else { 'Btn' })
+    Set-Look (Get-El 'RestoreBtn') $(if ($next -eq 3) { 'BtnMain' } else { 'Btn' })
+    Set-Look (Get-El 'RestoreBtn2') $(if ($read) { 'BtnMain' } else { 'Btn' })
+    foreach ($i in 1, 2, 3) {
+        $done = ($i -eq 1 -and $script:W.Opened) -or ($i -eq 2 -and $read)
+        $dot = Get-El "Dot$i"; $num = Get-El "Num$i"
+        $num.Text = if ($done) { [string][char]0x2713 } else { [string]$i }
+        Set-Colour $dot ([Windows.Shapes.Shape]::StrokeProperty) $(if ($done) { 'Ok' } elseif ($i -eq $next) { 'AccentFill' } else { 'Muted' })
+        if ($i -eq $next -and -not $done) { Set-Colour $dot ([Windows.Shapes.Shape]::FillProperty) 'AccentFill'; $num.Foreground = [Windows.Media.Brushes]::White }
+        else { Set-Colour $dot ([Windows.Shapes.Shape]::FillProperty) 'Side'; Set-Colour $num ([Windows.Controls.TextBlock]::ForegroundProperty) $(if ($done) { 'Ok' } else { 'Muted' }) }
+    }
+}
+
+function Set-FirstFocus {
+    <# On the first step of the way back online, never on "Restore network". #>
+    foreach ($n in 'OpenBtn', 'ReadBox', 'HistoryBtn', 'NavHome') { $e = Get-El $n; if ($e.IsVisible -and $e.IsEnabled) { [void]$e.Focus(); return } }
+}
+
+# ------------------------------------------------------------------ questions, results, "please wait"
+function Set-STWindowSheet {
+    <#
+        Fills and shows the sheet; does not wait. -Kind: Ask | Danger | Done | Problem | Busy. -Program: a path, shown by itself.
+        -Items: plain lines; -Problems: lines in the warning box. -Word: also asks for a typed word.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('Ask', 'Danger', 'Done', 'Problem', 'Busy')][string]$Kind, [string]$Title, [string]$Text = '', [string]$Program = '', [string[]]$Items = @(),
+          [string[]]$Problems = @(), [string]$ProblemHead = 'Problems', [string]$Word = '', [string]$Yes = '', [string]$No = '')
+    $Items = @($Items | Where-Object { $_ }); $Problems = @($Problems | Where-Object { $_ })
+    $script:W.Sheet = [pscustomobject]@{ Kind = $Kind; Title = $Title; Text = $Text; Program = $Program; Items = $Items; Problems = $Problems; Word = $Word; Yes = $Yes; No = $No }
+    $colour = @{ Ask = 'Accent'; Danger = 'Err'; Done = 'Ok'; Problem = 'Warn'; Busy = 'Accent' }[$Kind]
+    $shape = @{ Ask = 'M3,5 A5,5 0 1 1 8,11 L8,14 M8,18.6 L8,18.7'; Danger = 'M8,1 L8,12 M8,17.6 L8,17.7'; Problem = 'M8,1 L8,12 M8,17.6 L8,17.7'; Done = 'M0,6 L6,12 L16,0'; Busy = 'M8,0 L8,8 L14,11' }[$Kind]
+    $p = Get-El 'SheetPath'; $p.Data = [Windows.Media.Geometry]::Parse($shape)
+    Set-Colour $p ([Windows.Shapes.Shape]::StrokeProperty) $colour; Set-Colour (Get-El 'SheetFill') ([Windows.Shapes.Shape]::FillProperty) $colour
+    (Get-El 'SheetTitle').Text = $Title
+    (Get-El 'SheetText').Text = $Text; Set-Shown (Get-El 'SheetText') ([bool]$Text)
+    (Get-El 'SheetProgram').Text = $Program; Set-Shown (Get-El 'SheetProgram') ([bool]$Program)
+    $box = Get-El 'SheetItems'; $box.Children.Clear()
+    foreach ($l in $Items) {
+        $t = New-Object Windows.Controls.TextBlock; $t.Text = ConvertTo-STDisplayText $l 600; $t.TextWrapping = 'Wrap'; $t.Margin = New-Object Windows.Thickness 0, 6, 0, 0
+        Set-Colour $t ([Windows.Controls.TextBlock]::ForegroundProperty) 'Muted'; [void]$box.Children.Add($t)
+    }
+    $box = Get-El 'SheetProblems'; $box.Children.Clear()
+    foreach ($l in $Problems) { $t = New-Object Windows.Controls.TextBlock; $t.Text = ConvertTo-STDisplayText $l 600; $t.TextWrapping = 'Wrap'; $t.Margin = New-Object Windows.Thickness 0, 5, 0, 0; [void]$box.Children.Add($t) }
+    (Get-El 'SheetProblemHead').Text = $ProblemHead; Set-Shown (Get-El 'SheetProblemBox') ($Problems.Count -gt 0)
+    Set-Shown (Get-El 'SheetScroll') ([bool]($Text -or $Program -or $Items.Count -or $Problems.Count))
+    (Get-El 'SheetInput').Text = ''; (Get-El 'SheetWordText').Text = if ($Word) { "Type $Word (capital letters)" } else { '' }; Set-Shown (Get-El 'SheetWord') ([bool]$Word)
+
+    $bYes = Get-El 'SheetYes'; $bNo = Get-El 'SheetNo'
+    $bYes.Content = $Yes; $bNo.Content = $No
+    Set-Shown $bYes ([bool]$Yes); Set-Shown $bNo ([bool]$No); Set-Shown (Get-El 'SheetButtons') ($Kind -ne 'Busy')
+    Set-Look $bYes $(if ($Kind -eq 'Danger') { 'BtnDanger' } else { 'BtnMain' })
+    $bYes.IsDefault = [bool]$Word -and $Kind -ne 'Busy'                     # Enter after typing the word; otherwise Enter presses the focused button
+    Set-Shown (Get-El 'SheetBar') ($Kind -eq 'Busy')
+    $move = (Get-El 'SheetRun').RenderTransform
+    if ($Kind -eq 'Busy') {
+        $a = New-Object Windows.Media.Animation.DoubleAnimation -150, 520, ([Windows.Duration][TimeSpan]::FromMilliseconds(1500)); $a.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+        $move.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $a)
+    } else { $move.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null) }
+
+    $s = Get-El 'Sheet'
+    if ($s.Visibility -ne 'Visible') {
+        $script:W.FocusBefore = [Windows.Input.Keyboard]::FocusedElement
+        $s.Visibility = 'Visible'
+        if (Test-Animated) { $s.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0, 1, ([Windows.Duration][TimeSpan]::FromMilliseconds(140)))) }
+    }
+    $s.UpdateLayout()
+    # The careful answer has the focus: the word to type, else "no", else the only button.
+    $f = if ($Kind -eq 'Busy') { $null } elseif ($Word) { Get-El 'SheetInput' } elseif ($No) { $bNo } else { $bYes }
+    if ($f) { [void]$f.Focus() } else { [Windows.Input.Keyboard]::ClearFocus() }
+}
+
+function Hide-STWindowSheet {
+    $script:W.Sheet = $null
+    (Get-El 'SheetRun').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null)
+    Set-Shown (Get-El 'Sheet') $false
+    $f = $script:W.FocusBefore; $script:W.FocusBefore = $null
+    if ($f -is [Windows.UIElement] -and $f.IsVisible -and $f.IsEnabled) { [void]$f.Focus() }
+}
+
+function Show-STWindowAbout {
+    <# "About", from the name in the title bar. Not while something is running or a question is open. #>
+    if ($script:W.Working) { return }
+    $data = $script:W.Data
+    (Get-El 'AboutNote').Text = if ($data -and $data.LockActive) { 'The network is off right now: links work after you restore it.' } else { '' }
+    Set-Shown (Get-El 'AboutNote') ([bool](Get-El 'AboutNote').Text)
+    $a = Get-El 'About'; $script:W.FocusBefore = [Windows.Input.Keyboard]::FocusedElement
+    $a.Visibility = 'Visible'
+    if (Test-Animated) {
+        $ms = [Windows.Duration][TimeSpan]::FromMilliseconds(240); $ease = New-Object Windows.Media.Animation.CubicEase; $ease.EasingMode = 'EaseOut'
+        $move = New-Object Windows.Media.Animation.DoubleAnimation -40, 0, $ms; $move.EasingFunction = $ease
+        $a.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0, 1, $ms))
+        (Get-El 'AboutCard').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $move)
+    }
+    $a.UpdateLayout(); [void](Get-El 'AboutClose').Focus()
+}
+
+function Hide-STWindowAbout {
+    Set-Shown (Get-El 'About') $false
+    $f = $script:W.FocusBefore; $script:W.FocusBefore = $null
+    if ($f -is [Windows.UIElement] -and $f.IsVisible -and $f.IsEnabled) { [void]$f.Focus() }
+}
+
+function Invoke-Link([string]$Page) {
+    $ok = $false; $why = ''
+    try { $ok = [bool]@(Invoke-Work 'Link' @{ Page = $Page } -Here)[-1] } catch { $why = $_.Exception.Message }
+    if ($ok) { return }
+    if ($why) { Write-STLog WARN "restore window: link not opened: $why" }
+    (Get-El 'AboutNote').Text = "The browser could not be opened. The address is $(Get-STLinkAddress $Page)"; Set-Shown (Get-El 'AboutNote') $true
+}
+
+function Close-Sheet([string]$Reply) {
+    if ($script:W.Busy -or -not $script:W.Sheet) { return }
+    $script:W.Reply = $Reply
+    if ($script:W.Frame) { $script:W.Frame.Continue = $false } else { Hide-STWindowSheet }
+}
+
+function Read-Sheet {
+    <# Shows the sheet and waits for the answer: 'yes', 'no', or the typed word (-Word). #>
+    param([hashtable]$Sheet)
+    Set-STWindowSheet @Sheet
+    if ($script:W.Answer) { $r = & $script:W.Answer $script:W.Sheet; Hide-STWindowSheet; return $r }
+    $script:W.Reply = 'no'
+    $script:W.Frame = New-Object Windows.Threading.DispatcherFrame
+    try { [Windows.Threading.Dispatcher]::PushFrame($script:W.Frame) } finally { $script:W.Frame = $null }
+    $r = $script:W.Reply
+    if ($r -eq 'yes' -and $script:W.Sheet.Word) { $r = "typed:$((Get-El 'SheetInput').Text)" }
+    Hide-STWindowSheet
+    return $r
+}
+
+function Show-Result([string]$Title, [string]$Text = '', [string[]]$Items = @(), [string[]]$Problems = @(), [string]$ProblemHead = 'Problems', [switch]$Problem) {
+    $kind = if ($Problem -or @($Problems | Where-Object { $_ }).Count) { 'Problem' } else { 'Done' }
+    [void](Read-Sheet @{ Kind = $kind; Title = $Title; Text = $Text; Items = $Items; Problems = $Problems; ProblemHead = $ProblemHead; Yes = 'OK' })
+}
+
+# ------------------------------------------------------------------ work
+function Start-Background {
+    <# A second runspace with the modules; it reads the first data while the window is being built. Without it everything runs on the window's own thread. #>
+    try {
+        $rs = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace(); $rs.Open()
+        $script:W.Shell = $rs
+        $ps = [PowerShell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript({ param($Src, $Root)
+            $ErrorActionPreference = 'Stop'
+            Import-Module (Join-Path $Src 'Learning.psm1') -DisableNameChecking
+            Import-Module (Join-Path $Src 'RestoreActions.psm1') -DisableNameChecking
+            Initialize-STRestoreActions -InstallRoot $Root
+            Get-STRestoreData }).AddArgument($PSScriptRoot).AddArgument($script:W.InstallRoot)
+        $script:W.Starting = [pscustomobject]@{ Shell = $ps; Async = $ps.BeginInvoke() }
+    } catch { Write-STLog WARN "restore window: no background runspace: $($_.Exception.Message)"; $script:W.Shell = $null; $script:W.Starting = $null }
+}
+
+function Wait-Async($Async) {
+    <# Keeps the window alive until the pipeline is finished. #>
+    if ($Async.IsCompleted) { return }
+    $script:W.Poll = [pscustomobject]@{ Async = $Async; Frame = (New-Object Windows.Threading.DispatcherFrame); Timer = (New-Object Windows.Threading.DispatcherTimer) }
+    $script:W.Poll.Timer.Interval = [TimeSpan]::FromMilliseconds(25)
+    $script:W.Poll.Timer.add_Tick({ if ($script:W.Poll.Async.IsCompleted) { $script:W.Poll.Timer.Stop(); $script:W.Poll.Frame.Continue = $false } })
+    $script:W.Poll.Timer.Start()
+    [Windows.Threading.Dispatcher]::PushFrame($script:W.Poll.Frame)
+}
+
+function Receive-Pipeline($Shell, $Async) {
+    <# Output of a finished pipeline; its error is thrown with the original message. #>
+    try { return @($Shell.EndInvoke($Async)) }
+    catch { $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }; throw $x.Message }
+    finally { $Shell.Dispose() }
+}
+
+function Invoke-Work {
+    <# Runs one entry of $script:Work. -Text: shows "please wait" meanwhile. -Here: on this thread (fast calls). #>
+    param([Parameter(Mandatory)][string]$Name, [hashtable]$With = @{}, [string]$Text, [switch]$Here)
+    if ($script:W.Backend.ContainsKey($Name)) { return (& $script:W.Backend[$Name] $With) }
+    $script:W.Busy = $true
+    try {
+        if ($Text) { Set-STWindowSheet -Kind Busy -Title $Text }
+        if (-not $Here -and $script:W.Starting) {
+            $s = $script:W.Starting; $script:W.Starting = $null
+            Wait-Async $s.Async
+            try { $first = Receive-Pipeline $s.Shell $s.Async; if ($Name -eq 'Load') { return $first } } catch { Write-STLog WARN "restore window: background runspace not usable: $($_.Exception.Message)"; $script:W.Shell = $null }
+        }
+        if ($Here -or -not $script:W.Shell) {
+            if (-not $script:W.Local) { Import-Module (Join-Path $PSScriptRoot 'RestoreActions.psm1') -DisableNameChecking; Initialize-STRestoreActions -InstallRoot $script:W.InstallRoot; $script:W.Local = $true }
+            return (& $script:Work[$Name] @With)
+        }
+        $ps = [PowerShell]::Create(); $ps.Runspace = $script:W.Shell
+        [void]$ps.AddCommand($script:Work[$Name]).AddParameters($With)
+        $a = $ps.BeginInvoke()
+        Wait-Async $a
+        return (Receive-Pipeline $ps $a)
+    } finally { $script:W.Busy = $false; if ($Text) { Hide-STWindowSheet } }
+}
+
+function Invoke-Safely([scriptblock]$Action) {
+    <# Every click ends up here: one at a time, and an error is shown with the way out. #>
+    if ($script:W.Working) { return }
+    $script:W.Working = $true
+    try { & $Action }
+    catch {
+        Write-STLog ERROR "restore window: $($_.Exception.Message) $($_.ScriptStackTrace)"
+        try { Show-Result 'Something went wrong' -Text "$(ConvertTo-STDisplayText $_.Exception.Message 800)`n`nIf the network is still off, run`n$($script:W.Emergency)" -Problem } catch { Write-STLog ERROR "restore window: $($_.Exception.Message)" }
+    } finally { $script:W.Working = $false }
+    if ($script:W.CloseAfter) { $script:W.Window.Close() }
+}
+
+function Invoke-Reload([string]$Text) { Update-STWindowData (@(Invoke-Work 'Load' -Text $Text)[0]) }
+function Get-AlertId { if ($script:W.Alert) { return [string]$script:W.Alert.id }; return '' }
+
+# ------------------------------------------------------------------ actions
+function Invoke-OpenReport {
+    if (-not $script:W.Alert) { return }
+    if (@(Invoke-Work 'Open' @{ Alert = $script:W.Alert } -Here)[0]) { $script:W.Opened = $true; Update-Steps }
+    else { Show-Result 'The report could not be opened' -Text 'The file is no longer in SpyCut''s reports folder.' -Problem }
+}
+
+function Invoke-RestoreNetwork {
+    $a = Read-Sheet @{ Kind = 'Ask'; Title = 'Turn the network back on?'; Yes = 'Restore network'; No = 'Cancel'
+                       Text = 'Quarantined files stay in quarantine. If this alert was a real attack, change your passwords from another device first (see the report).' }
+    if ($a -ne 'yes') { return }
+    $r = @(Invoke-Work 'Restore' @{ IncidentId = (Get-AlertId); State = $script:W.Data.State } -Text 'Turning the network back on...')[0]
+    if (@($r.Problems).Count) { Show-Result 'Network restore had problems' -Text "If the network is still off, run`n$($script:W.Emergency)" -Items $r.Done -Problems $r.Problems }
+    else { Show-Result 'SpyCut no longer blocks your network' -Items $r.Done }
+    Invoke-Reload 'Reading the current state...'
+}
+
+function Invoke-FalsePositive {
+    $a = $script:W.Alert
+    if (-not $a -or -not $a.image) { return }
+    $c = @(Invoke-Work 'Case' @{ Alert = $a; Quarantine = @($script:W.Data.Quarantine) } -Text 'Checking the program...')[0]
+    $image = ConvertTo-STDisplayText $a.image 400
+    if (-not $c.Policy.Allowed) {
+        Show-Result 'This program cannot be trusted' -Text "$($c.Policy.Reason.Substring(0, 1).ToUpperInvariant())$($c.Policy.Reason.Substring(1)).`n`nYou can still use 'Restore network'." -Problem
+        return
+    }
+    if ($c.Policy.NeedsConfirmation) {
+        $w = Read-Sheet @{ Kind = 'Danger'; Title = 'Are you sure you know this program?'; Program = $image; Word = (Get-STConfirmWord); Yes = 'Trust it'; No = 'Cancel'
+                           Text = "$(ConvertTo-STDisplayText $c.Policy.Warning 1200)`n`nIt may then read $($c.Scope)." }
+        if ($w -eq 'no') { return }
+        if (-not (Test-STConfirmationWord ($w -replace '^typed:', ''))) { Show-Result 'Not confirmed' -Text "You did not type $(Get-STConfirmWord). Nothing was changed." -Problem; return }
+    } else {
+        $w = Read-Sheet @{ Kind = 'Ask'; Title = 'Trust this program and restore the network?'; Program = $image; Yes = 'Trust and restore'; No = 'Cancel'
+                           Text = "Signed by: $(ConvertTo-STDisplayText $c.Signer 120)`n`nSpyCut will then allow this program (from this publisher, at this path) to read $($c.Scope)." }
+        if ($w -ne 'yes') { return }
+    }
+    $r = @(Invoke-Work 'Trust' @{ Case = $c; State = $script:W.Data.State } -Text 'Trusting the program...')[0]
+    if ($r.Ok) { Show-Result 'This program is trusted now' -Text 'SpyCut picks this up within about 10 seconds.' -Items $r.Notes -Problems $r.Problems }
+    elseif ($r.Failed -eq 'quarantine') { Show-Result 'Nothing was trusted' -Text 'The file could not be restored from quarantine.' -Problems $r.Problems -Problem }
+    else { Show-Result 'Trusting the program failed' -Text "$(ConvertTo-STDisplayText $r.Why 800)$(if ($r.Back) { "`n`nThe file goes $(ConvertTo-STDisplayText $r.Back 400)" })" -Problem }
+    Invoke-Reload 'Reading the current state...'
+}
+
+function Invoke-KeepOffline {
+    [void](Invoke-Work 'Keep' @{ IncidentId = (Get-AlertId) } -Text 'Saving your decision...')
+    $script:W.CloseAfter = $true
+}
+
+function Set-LearnDays([int]$Days) {
+    if ($script:W.Data.Learning -and $Days -eq (Get-Prop $script:W.Data.Learning 'days' 0)) { return }
+    [void](Invoke-Work 'Days' @{ Days = $Days })
+    Invoke-Reload
+}
+
+# ------------------------------------------------------------------ review of the learned programs
+function Open-Review {
+    $l = $script:W.Data.Learning
+    if (-not $l) { return }
+    $learning = $script:W.Data.Mode -eq 'Learn'; $lp = $script:W.Data.Progress; $day = [math]::Floor($lp.Days)
+    $prog = if (-not $learning) { '' } elseif ($lp.Due) { "SpyCut has been learning for $day days: time to decide." }
+            else { "SpyCut has been learning for $day day(s). A program that runs only once a week or month may still be missing: finishing now is possible, but may cause more false alarms later." }
+    $rows = @(Invoke-Work 'Rows' @{ Learning = $l } -Text 'Checking the learned programs...')
+    $script:W.Review = New-STReviewDialog -Rows $rows -Learning:$learning -Progress $prog -Done { param($u) Close-Review $u } -Confirm {
+        param($Text, $Risky)
+        $script:W.Working = $true
+        try {
+            $lines = @($Risky | Select-Object -First 8 | ForEach-Object { "$(ConvertTo-STDisplayText $_.Image 200)`n$(ConvertTo-STDisplayText $_.Note 300)" })
+            if ($Risky.Count -gt 8) { $lines += "... and $($Risky.Count - 8) more" }
+            return ((Read-Sheet @{ Kind = 'Danger'; Title = 'Trust these programs anyway?'; Text = $Text; Items = $lines; Yes = 'Trust them anyway'; No = 'Go back' }) -eq 'yes')
+        } finally { $script:W.Working = $false; if ($script:W.CloseAfter) { $script:W.Window.Close() } }
+    }
+    (Get-El 'PageReview').Child = $script:W.Review.Page
+    (Get-El 'Nav').IsEnabled = $false
+    Set-STWindowPage 'Review'
+    [void]$script:W.Review.List.Focus()
+}
+
+function Close-Review($Ui) {
+    $script:W.Review = $null
+    (Get-El 'Nav').IsEnabled = $true
+    (Get-El 'PageReview').Child = $null
+    Set-STWindowPage 'Learning'
+    if ($Ui.Result.Action) { $script:W.Job = $Ui.Result; Invoke-Safely { Complete-Review $script:W.Job } }
+    if ((Get-El 'ReviewBtn').IsVisible) { [void](Get-El 'ReviewBtn').Focus() }
+}
+
+function Complete-Review($Choice) {
+    $learning = $script:W.Data.Mode -eq 'Learn'
+    $r = @(Invoke-Work 'Review' @{ Trust = @($Choice.Trust); Arm = ($Choice.Action -eq 'arm'); Mode = $script:W.Data.Mode } -Text 'Saving your decision...')[0]
+    $n = @($r.Trusted).Count; $bad = @($r.Problems)
+    $title = if ($r.Armed) { 'SpyCut is now in Armed mode' } elseif ($bad.Count) { 'Not everything could be trusted' } else { 'Your decision is saved' }
+    $text = "$n program(s) trusted."
+    $text += if ($r.Armed) { ' Any other program that reads your saved passwords is stopped and the network is blocked.' }
+             elseif ($Choice.Action -eq 'arm') { ' Because of the problems below SpyCut did NOT switch to Armed mode. Open the review again, untick those programs and switch.' }
+             elseif ($learning) { " SpyCut keeps learning. The learning period starts over; length: $(Format-STLearningDays ([int](Get-Prop $script:W.Data.Learning 'days' 0)))." } else { '' }
+    Show-Result $title -Text $text -Problems $bad -ProblemHead 'Not trusted'
+    Invoke-Reload 'Reading the current state...'
+    if ((Get-El 'NavLearning').Visibility -ne 'Visible') { Set-STWindowPage 'Home' }
+}
+
+Export-ModuleMember -Function New-STRestoreWindow, Show-STRestoreWindow, Update-STWindowData, Set-STWindowTheme, Set-STWindowPage, Set-STWindowSheet, Hide-STWindowSheet, Show-STWindowAbout, Hide-STWindowAbout
