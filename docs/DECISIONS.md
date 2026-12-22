@@ -1587,6 +1587,77 @@ Known gap: 4719 and 4907 come from *Audit Policy Change* auditing, which Windows
 on: it is a setting of the PC that the detection does not need. If it is off, also after `auditpol /clear` (which raises the alert about the audit
 policy), a removed audit entry is found by the watchdog (5 minutes) or the self-test (20 minutes). 4719 itself came in every test.
 
+## D64: A browser on a copy of your profile is a theft, a throwaway profile is not
+
+*Implemented in 1.1 beta* (`src/Core/Browsers.cs`). Current stealers let the real browser decrypt the cookies: they start it with a
+debugging port and ask it. Google Chrome refuses debugging on its default profile folder since version 136, so they copy the profile
+first. Other Chromium builds do not have that check. The watcher therefore judges every start of a known browser (event 4688) by the profile it uses:
+
+| Profile | How it is recognised | Response |
+|---|---|---|
+| a copy of the user's | its `Local State` holds the same encryption key | full, with any suspicious switch or an unsigned launcher; a plain start is only counted |
+| the real one | the folder SpyCut found at install, also through a junction or another name | debugging: full if this browser obeys the switch or the launcher is unsigned, otherwise a report. `--headless` or `--load-extension` alone: full for an unsigned launcher, otherwise a report |
+| not checkable (a network folder) | its files are never opened | debugging: full for an unsigned launcher, otherwise a report |
+| a throwaway | a key of its own, or none | counted only |
+
+* **The key decides, not the folder.** The plan was to treat every debugged profile outside the real folder as serious. But a profile with a
+  key of its own holds nothing of the user's, and that is what test tools (Puppeteer, Playwright) use all day. A copy with the
+  user's key is what a thief needs.
+* **The parent never triggers anything.** A click on a link in a messenger starts the browser with an "unexpected" parent. The parent only decides who is stopped.
+* **Who is stopped.** A script host is stopped together with everything it started, the browser included. Any other launcher is judged like the parent of every offender: an
+  unsigned one in a user-writable folder is stopped too, a signed one is not. The browser is watched for a relaunch by its exact command line only, so the user's own browser still starts.
+* `--no-sandbox` alone is ignored: it is common and steals nothing.
+* **Copy and start are two programs, often two processes.** Reports within 60 s that belong together name each other. They are not merged into one.
+
+Rejected: reading the command line of running browsers all the time (4688 has it at the start).
+
+## D65: Four more browser signs
+
+* **A port in the user's browser.** Once a second the TCP table is read. A browser on the real profile that listens on a port may have had debugging switched
+  on from inside, where no command line shows it: a report. A script host or an unsigned program that connects to that port gets the full response, any other program a report.
+* **Event 257 of the browser's elevation service** (Application log): something other than the browser asked it for the cookie key and was
+  refused. The event names the program, which gets the full response (while learning, a signed one only a report). But any program can write into that log under any name, so
+  this is believed only if the writer is the `elevation_service.exe` in a folder that only administrators can change. Event 256 is ordinary noise.
+* **Sysmon event 10**, if Sysmon is installed: an unsigned program or a script host opened a browser with the right to read its memory. Report
+  only. SpyCut does not install Sysmon.
+* **Browser closed, then its files read:** only a sentence in the report. Users close browsers, too.
+
+Known gaps: debugging switched on inside a running browser without a TCP port (a pipe) is not seen; without Sysmon, memory reading is not seen at all.
+
+## D66: The script goes to quarantine, its host does not; developer mode
+
+A script host (PowerShell, `wscript`, `python`, `node`, ...) is signed and stays. The script it ran is what must not run again. The first file on its
+command line that exists, has a script file type and lies in a user-writable folder is moved to quarantine, with the same rules as a program. The command line is
+only read, never run. A script can be given back in the Restore window; that does **not** make the host trusted, because then every script would be.
+
+`install.ps1 -DeveloperMode` (off by default, kept on updates, off with `-DeveloperMode:$false`) is for people who
+debug their own browser profile at work: that becomes a report at most, and a port or a signed tool connecting to it is not mentioned. A copied profile and unsigned programs are answered in this mode, too.
+
+## D67: No message box for a browser that only looked at another browser's settings
+
+Edge reads Chrome's `Local State` at times without importing anything. That is still reported (low severity), but the message box comes only
+when passwords or cookies are read as well. A box about nothing teaches people to click boxes away.
+
+## D68: An icon next to the clock that cannot be closed
+
+*Implemented in 1.1 beta* (`src/Tray/Tray.cs`, `src/Tray.psm1`, `src/Core/TrayKeeper.cs`). It shows at a glance whether SpyCut works, and one click
+opens the window after an alert.
+
+* **Green / yellow / red.** Green needs a working self-test (D62), not only a running process. Yellow: test mode, learning finished, sensors not verified yet. Red: network off, an
+  alert nobody has looked at (opening the window counts as looking), or SpyCut not working.
+* **Silence is red.** The icon outlives the watcher on purpose. If its status does not change for 150 s it turns red by itself. A missing or damaged status is never green.
+* **It has no rights.** It runs as the user, reads one file and starts the same window as the Desktop shortcut; Windows asks for administrator rights as before. Restoring
+  the network from the icon without that prompt was rejected: malware running as the user could click it, too.
+* **No "Exit", no hiding.** The watcher starts it in each session where somebody is logged on, and again within about 10 seconds if it is ended (more slowly if it dies at once each time). On
+  Windows 11 it sets the switch that keeps its own icon on the taskbar, also after the user turned it off. Windows 10 has no such switch. There the icon can land behind the arrow.
+  An ended icon is no sign of tampering, and protection does not depend on it.
+* **The status file is public** to the users of the PC, so it holds a light, a title and a sentence, never a program, file or user name.
+* **A small program instead of a script:** about 23 MB of memory (PowerShell with a window needs several times that). It is compiled at install like the core and not signed. If
+  Windows blocks it (Smart App Control), install says so and goes on without an icon.
+
+Known gap: malware running as the user can end the icon for some seconds, or show a false one of its own. The icon informs; the
+reports, message boxes and the Restore window are what counts.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

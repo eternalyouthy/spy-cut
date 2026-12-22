@@ -52,8 +52,8 @@ not replace it.
   * a targeted attacker with admin rights who disables the tool;
   * raw-disk or Volume Shadow Copy reads, which bypass file auditing;
   * code injected into a running browser (including enabling DevTools from inside
-    `chrome.exe`); a v1.1 sensor will give partial coverage;
-  * reading browser process memory (only covered if Sysmon is installed, v1.1);
+    `chrome.exe`), except that SpyCut reports a browser that opens a local port;
+  * reading browser process memory (reported only if you have Sysmon installed);
   * kernel-level malware.
 * New App-Bound Encryption bypasses keep appearing in commodity stealers. The tool raises
   the cost of stealing; it is not airtight.
@@ -212,6 +212,21 @@ exactly like a stealer. Learning mode does not try to tell them apart: they are 
 `.exe` can then be allowed as a false positive, in exactly that version. A script cannot: that would mean
 trusting `python.exe` or PowerShell for every script, a stealer's included.
 
+### The icon next to the clock
+
+The SpyCut logo with a coloured light. A click opens the SpyCut window (Windows asks for administrator rights).
+
+| Light | Meaning |
+|---|---|
+| Green | SpyCut runs, and its last self-test saw everything it should |
+| Yellow | Needs you, or is not verified yet: learning is finished, test mode, just started |
+| Red | The network is off, there is a new alert, or **SpyCut is not working** |
+
+It cannot be closed or hidden: if it is ended, it comes back within about 10 seconds, and on Windows 11 it keeps itself on the taskbar (on Windows 10 you may have
+to drag it out from behind the arrow once). If the watcher stops, the icon turns red by itself within 3 minutes. The icon only shows and
+opens things: protection does not depend on it, and it cannot restore the network. It uses about 23 MB of memory. Green does not mean that
+nothing was stolen before.
+
 ### After an alert: the Restore window
 
 Install puts a shortcut named **SpyCut** on every user's Desktop. The gate is the Windows
@@ -297,6 +312,9 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   entry is ever removed.
 * **Security log size.** Only if you agree at install: raised to 256 MB, restored on
   uninstall.
+* **Status icon** `app\bin\SpyCut.Tray.exe`, compiled locally from `src\Tray\Tray.cs`. The watcher starts it with the rights of each logged-on user. It reads
+  `%ProgramData%\SpyCut\status.json` (a light and a sentence, readable by all users) and on Windows 11 sets `IsPromoted` for its own icon under
+  `HKCU\Control Panel\NotifyIconSettings`, so that it stays visible.
 * **Scheduled tasks** in the folder `\SpyCut`, all running as SYSTEM:
   * `Watcher`: at boot, restarted on failure;
   * `Watchdog`: every 5 minutes;
@@ -532,6 +550,19 @@ the report names the folder to delete. A separate Telegram of your own (another 
 another account) has a different key and is left alone. Starting a Telegram.exe from an
 unexpected folder on your *real* `tdata` is already caught as a read of your session.
 
+**Your browser, used by something else.** Newer stealers do not decrypt cookies themselves. They start the real browser on a copy of
+your profile, with a debugging port, and ask it. SpyCut looks at every start of a known browser:
+
+* a browser started for debugging, invisibly or with an extra extension on a **copy of your profile** (it holds the same key as yours): full response. If a
+  script or an unsigned program started it, that is stopped as well;
+* the same on your **real profile**: full response if an unsigned program did it or if the browser really opens itself to debugging that way (Chrome refuses), otherwise a report;
+* a browser with a **profile of its own**, as test tools use it: nothing;
+* a script or an unsigned program that connects to your browser's debugging port, or a program that asked for the cookie key and was refused (Chrome's event 257): full response;
+* your browser suddenly listening on a port, or, with Sysmon, a suspicious program reading the browser's memory: a report.
+
+If you debug your own browser profile at work, `install.ps1 -DeveloperMode` reports that instead of stopping it. Copies of your profile
+are still stopped. If the thief was a **script** (PowerShell, Python, ...), the script file goes to quarantine, too.
+
 Discovery runs for every local profile. It resolves each user's real folders from that
 user's registry, so OneDrive and GPO redirection work, and it never uses a hardcoded drive
 or name. It verifies every legitimate executable offline (embedded or catalog signature)
@@ -585,7 +616,7 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
 | 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | next |
-| v1.1 | Browser-launch abuse (Chrome 136+ CDP chain), browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon | |
+| v1.1 | Browser started on a copied profile or for debugging, browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon, status icon | **implemented** (unit tests; a real Chrome with a made-up profile; not yet tested on a VM) |
 | v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
 
 ### Planned: install recording (v1.2)

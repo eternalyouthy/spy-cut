@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '1.0 beta'
+$script:Version = '1.1 beta'
 
 function Get-STVersion { $script:Version }
 
@@ -22,6 +22,7 @@ function Copy-STAppFiles {
         @{ From = 'src';      Filter = '*.xaml'; To = 'src' },      # the Restore window and its look
         @{ From = 'src';      Filter = '*.psd1'; To = 'src' },      # LogoGeometry.psd1
         @{ From = 'src\Core'; Filter = '*.cs';   To = 'src\Core' },
+        @{ From = 'src\Tray'; Filter = '*.cs';   To = 'src\Tray' },
         @{ From = '.';        Filter = '*.ps1';  To = '.' },
         @{ From = '.';        Filter = 'emergency-restore.cmd'; To = '.' }
     )

@@ -110,7 +110,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 }
 
 $repo = $PSScriptRoot
-foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown', 'Response', 'Restore', 'Learning', 'Hygiene') {
+foreach ($m in 'Common', 'Discovery', 'Setup', 'Arming', 'Engine', 'Lockdown', 'Response', 'Restore', 'Learning', 'Hygiene', 'Tray') {
     Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking
 }
 
@@ -201,6 +201,8 @@ if ($runningWatcher) {
     for ($i = 0; $i -lt 40 -and (Get-STTask 'Watcher').State -eq 4; $i++) { Start-Sleep -Milliseconds 250 }
 }
 
+[void](Stop-STTray)                   # the running icon locks its file; the new watcher starts the new one
+
 # ---------------------------------------------------------------- install folder
 Write-Step "Preparing $($paths.Root) (changed only by SYSTEM and Administrators; data, logs, reports and quarantine closed to users)"
 foreach ($d in $paths.App, $paths.Data, $paths.Logs, $paths.Reports, $paths.Quarantine) {
@@ -259,6 +261,10 @@ try {
     Write-Warn "could not draw the icon ($($_.Exception.Message)); the Restore window and shortcut use a Windows icon."
     Write-STLog WARN "icon not drawn: $_"
 }
+Write-Step 'Building the status icon next to the clock (SpyCut.Tray.exe)'
+$noTray = New-STTrayExe -SourceDir (Join-Path $paths.App 'src')
+if ($noTray) { Write-Warn "no status icon: $noTray. Protection does not depend on it; open SpyCut with the Desktop shortcut."; Write-STLog WARN "status icon: $noTray" }
+else { Write-Host '  Green: works. Yellow: needs you. Red: alert, or SpyCut is not working. A click opens SpyCut.' }
 
 # ---------------------------------------------------------------- discovery
 Write-Step 'Discovering apps for every user profile (this verifies signatures, may take a minute)'

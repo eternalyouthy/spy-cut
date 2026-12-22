@@ -102,7 +102,8 @@ foreach ($part in 'Google', 'Chrome', 'User Data', 'Default') {
     $d = Join-Path $d $part
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null; $createdDirs.Add($d) }
 }
-$dummy = @{ (Join-Path $ud 'Local State') = '{}'; (Join-Path $ud 'Default\Preferences') = '{}'; $target = $null }
+$fakeKey = New-Object byte[] 96; (New-Object Random).NextBytes($fakeKey)
+$dummy = @{ (Join-Path $ud 'Local State') = '{"os_crypt":{"encrypted_key":"' + [Convert]::ToBase64String($fakeKey) + '"}}'; (Join-Path $ud 'Default\Preferences') = '{}'; $target = $null }
 foreach ($f in $dummy.Keys) {
     if (Test-Path -LiteralPath $f) { continue }
     if ($null -eq $dummy[$f]) { $b = New-Object byte[] 16384; (New-Object Random).NextBytes($b); [IO.File]::WriteAllBytes($f, $b) }
@@ -113,6 +114,18 @@ if ($createdDirs.Count -or $createdFiles.Count) { Step "Dummy Chrome profile: cr
 if (-not (Test-Path -LiteralPath $target)) { throw "No Login Data at the Chrome profile of this user; cannot run." }
 $before.saclTarget = Get-ExplicitAuditCount $target
 $before.saclRoot = Get-ExplicitAuditCount $ud -Dir
+
+# A copy of the browser's key file, as a thief would have it; also made BEFORE install. Throw-away machines only.
+$chromeExe = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$brTop = $null
+$stateText = [IO.File]::ReadAllText((Join-Path $ud 'Local State'))
+if (-not $chromeExe) { Step 'No Chrome on this machine: the copied-profile scenario is skipped' }
+elseif (-not [SpyCut.Core.BrowserWatch]::KeysIn($stateText).Count) { Step 'Chrome''s Local State holds no key: the copied-profile scenario is skipped' }
+else {
+    $brTop = Join-Path ([IO.Path]::GetTempPath()) ('st-e2e-br-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $brTop | Out-Null
+    [IO.File]::WriteAllText((Join-Path $brTop 'Local State'), $stateText)
+}
 
 # Dummy Telegram session + a byte-identical copy, both made BEFORE install (afterwards, copying the armed key would
 # itself be an alert). The copy sits deeper than the portable-app search looks. A real Telegram profile is never copied.
@@ -190,6 +203,25 @@ try {
     # Never run a trial with an unscoped lockdown: real WFP filters would cut this machine off.
     if (-not $ok) { throw 'the watcher did not confirm the TEST-NET lockdown scope; no trial is run' }
     Check ($hb.PSObject.Properties['netAccounting'] -and $hb.netAccounting -and [bool]$hb.netAccounting.running) 'network accounting is running'
+
+    Step 'Status icon next to the clock'
+    $trayExe = Join-Path $paths.App 'bin\SpyCut.Tray.exe'
+    Check (Test-Path -LiteralPath $trayExe) 'icon program compiled'
+    $ts = $null
+    for ($i = 0; $i -lt 60 -and -not $ts; $i++) { try { $ts = Read-STJson $paths.TrayStatus } catch { }; if (-not $ts) { Start-Sleep -Milliseconds 500 } }
+    Check ($ts -and $ts.light -in 'green', 'yellow') "status.json written ($(if ($ts) { "$($ts.light): $($ts.title)" } else { 'missing' }))"
+    Check (@(Get-STInstallAclProblems $paths.Root).Count -eq 0) 'install folder permissions as planned, with status.json'
+    $active = @([SpyCut.Core.Sessions]::List() | Where-Object { $_.State -eq 'Active' })
+    if ($active.Count) {
+        for ($i = 0; $i -lt 60 -and -not ([SpyCut.Core.TrayKeeper]::RunningIn($trayExe).Count); $i++) { Start-Sleep -Milliseconds 500 }
+        $have = [SpyCut.Core.TrayKeeper]::RunningIn($trayExe)
+        Check ($have.Count -ge 1) 'icon runs in the session of the logged-on user'
+        if ($have.Count) {
+            $old = @(Get-Process SpyCut.Tray)[0]; $old.Kill(); [void]$old.WaitForExit(5000)
+            for ($i = 0; $i -lt 60 -and -not ([SpyCut.Core.TrayKeeper]::RunningIn($trayExe).Count); $i++) { Start-Sleep -Milliseconds 500 }
+            Check ([SpyCut.Core.TrayKeeper]::RunningIn($trayExe).Count -ge 1) 'icon ended: it is started again'
+        }
+    } else { Step 'Nobody is logged on to a desktop here: the icon itself is not checked' }
     Start-Sleep -Seconds 3
 
     # ------------------------------------------------------------------ 4./5. trials
@@ -459,6 +491,19 @@ public sealed class E2ESink
     if ($ci) { Write-Host ('::notice::E2E lockdown undo -> blocked again (ms): ' + (($undoTimes.Keys | ForEach-Object { "$_ $($undoTimes[$_])" }) -join '; ') + "; attempts counted $undo, message boxes $boxes") }
     Restore-Network
 
+    if ($brTop) {
+        Step 'Chrome started on a copy of the profile with a debugging port, by a script'
+        # The launcher is a PowerShell of its own: it is stopped together with the browser.
+        $line = '-NoProfile -Command "Start-Process -FilePath ''{0}'' -ArgumentList ''--user-data-dir={1}'',''--headless'',''--remote-debugging-port=9333'',''about:blank''; Start-Sleep 40"' -f $chromeExe, $brTop
+        $lp = Start-Sim $ps $line
+        Check (Wait-For { $lp.HasExited } 30000) 'copied profile: the launcher was stopped'
+        $script:j = $null
+        [void](Wait-For { $script:j = @(Get-STAlertHistory -Max 5 | Where-Object { $_.json } | ForEach-Object { try { Read-STText $_.json | ConvertFrom-Json } catch { } } | Where-Object { $_.PSObject.Properties['browser'] -and $_.browser })[0]; $script:j })
+        Check ($script:j -and $script:j.severity -eq 'high') "copied profile: high severity ($(if ($script:j) { "$($script:j.severity): $($script:j.verdict)" } else { 'no report' }))"
+        Check (Wait-For { -not @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { [string]$_.CommandLine -like "*$brTop*" }).Count }) 'copied profile: no browser is left on the copy'
+        Restore-Network
+    }
+
     if ($tgCopy) {
         Step 'Telegram started on a copy of the session (a program next to a copied tdata, portable mode)'
         $tgApp = @($cfg.discovery.apps | Where-Object { $_.id -eq 'telegram' -and $_.status -eq 'ready' })
@@ -705,6 +750,7 @@ public sealed class E2ESink
     $out | Select-Object -Last 15 | ForEach-Object { Write-Host "  | $_" }
     Check ($code -eq 0) 'uninstall.ps1 exit code 0'
     Check (-not (Test-Path -LiteralPath (Join-Path $pd 'SpyCut'))) 'install folder removed'
+    Check (-not @(Get-Process SpyCut.Tray -ErrorAction SilentlyContinue).Count) 'status icon ended'
     $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
     $taskFolder = $true; try { [void]$svc.GetFolder('\SpyCut') } catch { $taskFolder = $false }
     Check (-not $taskFolder) 'scheduled task folder removed'
@@ -727,6 +773,7 @@ public sealed class E2ESink
     }
     foreach ($tn in $simTasks) { try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction Stop } catch { } }
     foreach ($d in $temps) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
+    if ($brTop -and (Test-Path -LiteralPath $brTop)) { Remove-Item -LiteralPath $brTop -Recurse -Force -ErrorAction SilentlyContinue }
     if ($tgTop -and (Test-Path -LiteralPath $tgTop)) { Remove-Item -LiteralPath $tgTop -Recurse -Force -ErrorAction SilentlyContinue }
     foreach ($f in $createdFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
     for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) { Remove-Item -LiteralPath $createdDirs[$i] -Recurse -Force -ErrorAction SilentlyContinue }

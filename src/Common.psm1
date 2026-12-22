@@ -61,6 +61,7 @@ function Get-STPaths {
         SigCache   = Join-Path $root 'data\sigcache.json'
         CoreDll    = Join-Path $root 'app\bin\SpyCut.Core.dll'
         Icon       = Join-Path $root 'spycut.ico'                # drawn at install (src\Logo.psm1), never shipped
+        TrayStatus = Join-Path $root 'status.json'               # what the icon next to the clock shows; readable by users
     }
 }
 
@@ -88,7 +89,7 @@ function Assert-STRuntimePath {
     if (Test-STPathUnder $Path $script:SourceRoot) {
         throw "Refusing to write runtime data under the code folder: $Path"
     }
-    $ok = $false
+    $ok = [string]::Equals((Get-STFullPath $Path), (Get-STFullPath $paths.TrayStatus), [StringComparison]::OrdinalIgnoreCase)      # this one file, not its folder
     foreach ($allowed in @($paths.Data, $paths.Logs, $paths.Reports, $paths.UserReports, $paths.Quarantine)) {
         if (Test-STPathUnder $Path $allowed) { $ok = $true; break }
     }
@@ -671,6 +672,7 @@ function Find-STReparseInside {
 #   Install folder layout (D42). Nobody but SYSTEM and Administrators can WRITE anywhere in it (code in
 #   it runs as SYSTEM, so a user-writable file would be a privilege escalation). Reading is split:
 #     root, app\, spycut.ico, user-reports\   Users read: code that is public anyway, the shortcut icon
+#     status.json                             Users read: the light for the icon next to the clock, no names
 #     data\ logs\ reports\ quarantine\        SYSTEM + Administrators only: config, every user's
 #                                             activity, malware
 #     user-reports\<SID>\                     that user read only: their own report copies

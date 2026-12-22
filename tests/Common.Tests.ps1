@@ -54,6 +54,9 @@ Describe 'Runtime write guard' {
         { Assert-STRuntimePath (Join-Path $p.Data 'config.json') } | Should Not Throw
         { Assert-STRuntimePath (Join-Path $p.Logs 'x.log') } | Should Not Throw
         { Assert-STRuntimePath (Join-Path $p.Reports 'r.txt') } | Should Not Throw
+        { Assert-STRuntimePath (Join-Path $p.Root 'status.json') } | Should Not Throw
+        { Assert-STRuntimePath (Join-Path $p.Root 'other.json') } | Should Throw
+        { Assert-STRuntimePath (Join-Path $p.Root 'status.json\x.json') } | Should Throw
     }
     It 'refuses the code folder (e.g. a git checkout)' {
         { Assert-STRuntimePath (Join-Path $repo 'src\config.json') } | Should Throw

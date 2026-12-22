@@ -47,6 +47,8 @@ It refuses to run if SpyCut is installed. What it does:
   restart, both undone by the false-positive restore;
 * Telegram started on a copy of a dummy session (random key bytes, copy made before install):
   stopped, reported as a session copy;
+* the status icon: compiled, its status written, running in the session of the logged-on user (if there is one) and started again after it was ended;
+* Chrome (if installed) started by a script on a copy of the profile with a debugging port: launcher and browser stopped, high severity;
 * did anything leak: the normal trials send nothing, and their reports must say so. Then a test program sends zero bytes
   to a listener on the machine's own private address, before and after its read, and another one lets its child do the
   sending. The numbers in the report must match what the listener received;
@@ -202,6 +204,25 @@ on the copy (next to it, or with `-workdir`), and deletes the folder. Expected p
 "powershell.exe read Telegram Desktop ..." (the copy step) and one "... was started on a COPY of
 your Telegram session ..." naming the temp folder. Starting your real Telegram, also with
 `-workdir` pointing at its real folder, must raise nothing. CI runs the same with a dummy session.
+
+## 3d. Browser on a copied profile (manual, Test mode)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-chrome-debug.ps1
+```
+
+It copies only Chrome's key file, starts Chrome invisibly on the copy with a debugging port and deletes the copy. Expected: a report about the read and one about
+the browser on a copy of your profile, naming each other. Then, with no report expected: click links in Telegram, Discord and a mail program; start a
+Playwright or Puppeteer script; use two Chrome profiles.
+
+## 3e. Status icon (manual)
+
+1. After the install the icon is on the taskbar, also after a restart of Windows and of `explorer.exe`.
+2. Hover: what it says fits the state. Left click: UAC, then the window. Right click: **Open SpyCut** and **Reports**, nothing to exit.
+3. End `SpyCut.Tray.exe` in the Task Manager: it is back within about 10 seconds. Turn it off under Settings > Taskbar > Other system tray icons: it is on again.
+4. Run a simulator in Test mode: the icon turns red within seconds, and is no longer red after you opened the window.
+5. Elevated: stop the `Watcher` and disable the `Watchdog` task: red within 3 minutes. Reinstall afterwards.
+6. A second user (fast user switching) has an icon of their own. Uninstall: the icon is gone.
 
 ## 4. Exfiltration race
 

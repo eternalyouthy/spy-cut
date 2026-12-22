@@ -25,7 +25,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $started = [datetime]::UtcNow
-foreach ($m in 'Common', 'Discovery', 'Engine', 'Arming', 'Lockdown', 'Quarantine', 'Response', 'Learning', 'SelfDefense') {
+foreach ($m in 'Common', 'Discovery', 'Engine', 'Arming', 'Lockdown', 'Quarantine', 'Response', 'Learning', 'SelfDefense', 'Tray') {
     Import-Module (Join-Path $PSScriptRoot "$m.psm1") -Force -DisableNameChecking
 }
 
@@ -188,6 +188,7 @@ if ($after -gt 0 -and $pump.SkipLiveUpToRecordId -gt 0) {
 }
 
 $pump.StartBrowserSensors()
+$tray = if ($me -eq (Get-STSid System)) { New-Object SpyCut.Core.TrayKeeper((Get-STTrayExe)) } else { $null }      # only SYSTEM can start it in the users' sessions
 $warmer = New-Object SpyCut.Core.CacheWarmer($pump)
 $warmer.Start([SpyCut.Core.CacheWarmer]::RootsFromPatterns($filter.Patterns))
 $flusher = New-Object SpyCut.Core.SecurityLogFlusher
@@ -216,7 +217,7 @@ $coreDll = if ($cfg.core -and $cfg.core.loadMode -eq 'dll') { [string]$cfg.core.
 
 if ($mode -eq 'Learn') { try { [void](Start-STLearning) } catch { Write-STLog ERROR "learning log: $_" } }
 $nextLearnCheck = [datetime]::UtcNow.AddMinutes(5)
-$nextBeat = [datetime]::MinValue; $nextCfgCheck = [datetime]::UtcNow.AddSeconds(10); $nextFlush = [datetime]::UtcNow; $nextPrune = [datetime]::UtcNow.AddSeconds(60)
+$nextBeat = [datetime]::MinValue; $nextCfgCheck = [datetime]::UtcNow.AddSeconds(3); $nextFlush = [datetime]::UtcNow; $nextPrune = [datetime]::UtcNow.AddSeconds(60)
 
 try {
     while ($true) {
@@ -242,7 +243,7 @@ try {
                             Write-Out ALERT ("[{0}] {1} PID {2}: {3}" -f $item.Type, $(if (-not $r.Armed) { 'Test' } elseif ($mode -eq 'Learn') { 'Learn' } else { 'Armed' }), $r.Offender.Pid, (@($r.Actions | ForEach-Object { "$($_.Action)=$(if ($_.Ok) { 'ok' } else { 'FAILED' })" }) -join ', '))
                         }
                         $inc = Invoke-STIncidentPipeline -Item $item -Mode $mode -Pump $pump -Options $options
-                        if ($inc.isNew) { Write-Out ALERT "[$($inc.severity)] $($inc.verdict)" }
+                        if ($inc.isNew) { Write-Out ALERT "[$($inc.severity)] $($inc.verdict)"; Invoke-STTrayRound -Mode $mode }
                         elseif ($Console) { Write-Host "    + $($item.Type) $($item.Event.ObjectName)" }
                     }
                 }
@@ -255,6 +256,7 @@ try {
         if ($now -ge $nextCfgCheck) {
             $nextCfgCheck = $now.AddSeconds(10)
             try { Sync-LockdownState $pump } catch { Write-STLog ERROR "state check failed: $_" }
+            Invoke-STTrayRound -Mode $mode -Keeper $tray
             # Security log cleared while running? The subscription may filter "after record N": resubscribe for
             # live events, and report it (clearing the Security log is a classic way to hide tracks).
             try {

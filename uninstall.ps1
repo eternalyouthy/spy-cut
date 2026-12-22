@@ -20,7 +20,7 @@ param([switch]$KeepReports)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-foreach ($m in 'Common', 'Arming', 'Lockdown', 'Quarantine', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Lockdown', 'Quarantine', 'Restore', 'Tray') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'uninstall.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
@@ -36,6 +36,9 @@ Step 'Stopping and removing scheduled tasks'
 Set-STStopReason uninstall
 try { Unregister-STTasks } catch { $problems.Add("tasks: $_") }
 Start-Sleep -Seconds 1
+
+Step 'Removing the status icon'
+try { [void](Stop-STTray) } catch { $problems.Add("status icon: $_") }
 
 $state = $null
 if (Test-Path -LiteralPath $paths.State) { try { $state = Read-STJson $paths.State } catch { $problems.Add("state.json unreadable: $_") } }
