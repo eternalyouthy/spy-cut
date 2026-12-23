@@ -47,6 +47,7 @@ It refuses to run if SpyCut is installed. What it does:
   restart, both undone by the false-positive restore;
 * Telegram started on a copy of a dummy session (random key bytes, copy made before install):
   stopped, reported as a session copy;
+* a recording of a harmless made-up installer: Run key, task, unsigned program, encoded command, bytes sent, copy without names; one that reads passwords is stopped and gets a red verdict;
 * the status icon: compiled, its status written, running in the session of the logged-on user (if there is one) and started again after it was ended;
 * Chrome (if installed) started by a script on a copy of the profile with a debugging port: launcher and browser stopped, high severity;
 * did anything leak: the normal trials send nothing, and their reports must say so. Then a test program sends zero bytes
@@ -223,6 +224,17 @@ Playwright or Puppeteer script; use two Chrome profiles.
 4. Run a simulator in Test mode: the icon turns red within seconds, and is no longer red after you opened the window.
 5. Elevated: stop the `Watcher` and disable the `Watchdog` task: red within 3 minutes. Reinstall afterwards.
 6. A second user (fast user switching) has an icon of their own. Uninstall: the icon is gone.
+
+## 3f. Recording (manual, clean VM or Windows Sandbox)
+
+1. **Record** > choose a normal signed installer > tick > **Start and record**. The administrator prompt of the installer looks as usual. Install, start the app, use it, **Stop and show result**.
+   The verdict is not red. Note size of `events.jsonl`, time and lost events (`summary.json`) for the README.
+2. `tests\sim\New-TestInstaller.ps1` builds a harmless dubious installer: yellow, with the Run key, the scheduled task, the unsigned program and the unreadable PowerShell command. Undo: `-Remove`.
+3. **I will start it myself**: start it from Explorer within 5 minutes. Not started: the window says so.
+4. An `.msi`: the files the Windows Installer service wrote are in it.
+5. Restart Windows while recording: Windows shows "SpyCut is saving the recording", then restarts; the recording is in the list.
+6. Close the window while recording: it asks. **Save a copy to share**: no name of yours in the ZIP.
+7. In Armed mode, record a simulator that reads passwords (section 2): it is stopped, the network is cut, the Network page shows it, and the verdict is red.
 
 ## 4. Exfiltration race
 

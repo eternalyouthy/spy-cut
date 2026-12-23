@@ -1658,6 +1658,29 @@ opens the window after an alert.
 Known gap: malware running as the user can end the icon for some seconds, or show a false one of its own. The icon informs; the
 reports, message boxes and the Restore window are what counts.
 
+## D69: Recording what one program does
+
+*Implemented in 1.2 beta* (`src/Core/Recorder.cs`, `src/Recording.psm1`, `src/recording-rules.json`, page **Record** in the window). The tripwire sees one moment, the read. A recording shows what
+a program leaves behind: dropped files, autostart entries, exceptions in Defender, connections.
+
+* **Our own event tracing session, not Procmon.** Its licence does not allow shipping it, and malware looks for it. ETW does not touch the watched program. The session exists only while
+  recording, apart from the one for "Did anything leak?", so that a flood in one cannot blind the other.
+* **One program tree, not the PC.** Whether a process belongs to it is checked first for every event. A child counts by its parent, also across the administrator prompt.
+  So does a program or script the tree wrote and something else started (a task, a service), and the Windows Installer service once the tree used `msiexec`. Each says so (`via`).
+* **Counted, not listed.** The same action on the same target is one row in memory; the file is written at the end. Limits: a million rows, or less than 5 GB free.
+* **Started by the desktop.** Explorer is asked to open the file, so it has the parent and the rights of a double-click, not the rights of SpyCut's window. A false parent
+  process number was rejected: that is an attack technique, and Defender reacts to it. Whoever wants to start the program themselves has 5 minutes for it.
+* **Before and after.** Autostart entries, Defender, root certificates, firewall exceptions, audit policy and the hosts file are compared, because such changes are often made by a Windows
+  service for the program. What cannot be attributed is reported as "during the recording".
+* **Fixed rules, three verdicts.** Red: something malware does and installers hardly ever do. Yellow: both do it, with the reason to judge by. Green says "Nothing suspicious seen during the
+  recording", and that this proves nothing. A recording with gaps is never green.
+* **It asks again for every program** that the user understands it really runs here. The tripwire is not paused.
+* **A restart does not lose it.** The window asks Windows to wait until the recording is saved.
+* **Names are taken out of the shared copy** by replacing, not by leaving lines out: the copy must still show what happened. It cannot recognise everything private, and says so.
+
+Known gaps: Store packages (`.msix`) are installed by a service and not followed; nor are drivers, injected code and other services. A malicious administrator can stop the session: the
+recording then ends as "ended by something else" and is not green.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

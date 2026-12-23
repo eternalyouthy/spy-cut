@@ -300,7 +300,7 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`), which are public anyway.
   `data\` (config and its approved copy, state, signature cache, heartbeats, signs of tampering of the last day, a small
   test file, the list of learned programs), `logs\`, `reports\` (every user's
-  incidents) and `quarantine\` are closed to users. `user-reports\<SID>\` holds each user's
+  incidents), `quarantine\` and `recordings\` are closed to users. `user-reports\<SID>\` holds each user's
   copy of the reports, readable by that user only, opened by the `SpyCut reports` shortcut
   on their Desktop. The watchdog checks this layout every 5 minutes and puts it back; it
   raises an alert if someone other than SYSTEM or Administrators could change something.
@@ -333,7 +333,8 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   uninstall removes the provider and sublayer too. `netsh wfp show filters` lists them.
 * **Event source** `SpyCut` in the Application log.
 * **Event tracing (ETW) session** `SpyCut`, only while the watcher runs, for
-  ["Did anything leak?"](#did-anything-leak). `logman query -ets` lists it.
+  ["Did anything leak?"](#did-anything-leak). `logman query -ets` lists it. A second one, `SpyCut.Recording`, exists only while you
+  [record a program](#recording-what-does-this-program-really-do).
 * **Quarantine folder** `%ProgramData%\SpyCut\quarantine` (SYSTEM and Administrators only),
   used only in Armed and Learn mode.
 
@@ -487,6 +488,35 @@ written specifically against SpyCut can still freeze it and fake its signs of li
 change. This makes the generic ways loud, not every way impossible. The signature cache and the catalog
 (`targets.json`) are protected by the folder's permissions only.
 
+### Recording: what does this program really do?
+
+Open SpyCut, go to **Record**, choose an installer, program, script or `.msi`, and press **Start and record**. SpyCut starts it exactly as a double-click
+would and writes down what it and everything it starts do: files, registry, programs and their command lines, loaded DLLs, connections (addresses, names,
+bytes). It also compares the PC before and after: what starts with Windows, Microsoft Defender's exceptions, root certificates, firewall exceptions, the
+hosts file. At the end you get a verdict and the reasons for it, from fixed rules ([`src/recording-rules.json`](src/recording-rules.json)).
+
+* **It ends** when you press Stop, 5 minutes after the program and all it started are gone, or after 15, 30 or 60 minutes. If the installer restarts the PC, SpyCut saves first.
+  A power cut loses the recording.
+* **Only this program**, not the whole PC, and never contents of files or traffic. Repeated actions are counted in one line, so it stays small: a program that wrote 20,000
+  files gave 5 MB and cost 0.4 s of processor time (Windows Sandbox).
+* **It stays on your PC**, in `%ProgramData%\SpyCut\recordings` (administrators only), until you delete it. **Save a copy to share** puts a ZIP into your `SpyCut reports` folder, in
+  which user and computer names, account numbers, private addresses, e-mail addresses and the names of your own files are replaced. Look through it before you publish it.
+  The format, for your own tools or an AI: [docs/RECORDING.md](docs/RECORDING.md).
+
+Read these limits before you rely on it:
+
+* **It is not a sandbox.** The program really runs. If it is a stealer, it steals while you record. SpyCut's protection stays on meanwhile, but try a file you don't trust in
+  Windows Sandbox or a virtual machine.
+* **Malware often waits**, for an hour, for the next restart, or until you are away. Nothing after the recording is in it. It can still show the autostart entry created to run later.
+* **"Nothing suspicious seen" does not mean "clean".** Malware that suspects it is being watched can stay quiet.
+* **A program running as administrator can notice the recording** in the list of Windows' tracing sessions. SpyCut does not touch the program itself, so nothing is to be seen from inside it.
+* **The raw data is a map of your PC:** user name, folders, file names, programs. Share only the copy.
+* **Large installers may run slightly slower.** A program that floods the PC with different actions (a million of them), or a disk with less than 5 GB free, ends the recording; the summary
+  calls such a flood suspicious.
+* **Blind spots:** drivers, code injected into other programs, Store apps (`.msix`), and work done by Windows services other than the Windows Installer. New autostart entries and
+  changed settings are listed all the same, whoever made them during the recording.
+* **An AI reading the data gives a second opinion.** It can miss things or make them up.
+
 ### How detection works
 
 1. Windows writes Security event 4663 when a process reads an audited file. By default
@@ -617,45 +647,7 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
 | 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | next |
 | v1.1 | Browser started on a copied profile or for debugging, browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon, status icon | **implemented** (unit tests; a real Chrome with a made-up profile; not yet tested on a VM) |
-| v1.2 | Install recording: what one installer and everything it started did (see below) | planned |
-
-### Planned: install recording (v1.2)
-
-You pick an installer (or any program), press Start, and SpyCut records what that program
-and every process it starts do, until the installed app has opened: files and DLLs it
-writes, registry changes, autostart entries, scheduled tasks and services it creates,
-Defender / firewall / audit-policy changes, the commands it runs, and where it connects
-(bytes, addresses, domain names; never contents). It records only that program's process
-tree, not the whole PC, and repeated actions are counted instead of logged one by one, so
-a recording stays small (measured sizes will be listed here). It stops when you press Stop,
-when the program and everything it started have exited and stayed quiet for a few minutes,
-or after 60 minutes (you can pick 15 minutes to 2 hours). You get a short summary with a
-verdict, plus the raw data if you want to dig in yourself or ask an AI assistant about it.
-It uses Windows' own event tracing (ETW), not Procmon, and it sends nothing anywhere.
-
-Read these limits before you rely on it:
-
-* **It is not a sandbox.** The program really installs and runs. If it is a stealer, it
-  steals while you record. SpyCut's tripwire keeps working in parallel, but to test a file
-  you don't trust, use Windows Sandbox or a virtual machine.
-* **Malware often waits.** Many loaders sleep for minutes or hours, or wait for the next
-  reboot. Nothing after the recording window is seen. The recording can still show the
-  autostart entry it created to run later.
-* **"Nothing suspicious seen" does not mean "clean".** Malware that suspects it is being
-  watched can stay quiet.
-* **A program running as administrator can notice the recording.** It can list the system's
-  event-tracing sessions. Programs without admin rights cannot. The recording does not attach
-  to or modify the watched program, so there is nothing to see from inside it.
-* **The raw data is a map of your PC:** your user name, folders, file names, programs. Share
-  only the anonymized copy, never the raw files, and never post them publicly.
-* **Only the chosen time window is recorded,** and large installers can make the PC slightly
-  slower while recording. A program that floods activity on purpose (for example, writing
-  endless files with random names) makes SpyCut stop the recording to protect your disk; the
-  summary reports that as suspicious.
-* **Blind spots:** kernel drivers the installer loads, and work done through a service that was
-  already running, may not be attributed to it.
-* **An AI reading the raw files is a second opinion.** It can miss things or make them up. The
-  built-in summary uses fixed rules and gives the same result every time.
+| v1.2 | [Recording](#recording-what-does-this-program-really-do): what one installer and everything it started did | **implemented** (unit tests; a made-up installer recorded in Windows Sandbox and in the CI end-to-end test; not yet tried with real installers) |
 
 Design decisions and their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md).
 

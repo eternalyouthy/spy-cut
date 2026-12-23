@@ -8,7 +8,7 @@ Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Discovery.psm1') -DisableNameChecking
 
-$script:Version = '1.1 beta'
+$script:Version = '1.2 beta'
 
 function Get-STVersion { $script:Version }
 

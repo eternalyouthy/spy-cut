@@ -19,7 +19,7 @@ function New-Data([hashtable]$With = @{}) {
 }
 $calls = New-Object Collections.Generic.List[string]
 $sheets = New-Object Collections.Generic.List[object]
-$ctx = @{ Data = $null; Args = $null; Answers = @(); Case = $null; Result = $null; Rows = @(); Link = $true }
+$ctx = @{ Data = $null; Args = $null; Answers = @(); Case = $null; Result = $null; Rows = @(); Link = $true; Session = $null; Record = $null }
 function New-Case([hashtable]$Policy) {
     $p = @{ Allowed = $true; NeedsConfirmation = $true; Method = 'pin'; Reason = $null; Warning = 'careful' }; foreach ($k in $Policy.Keys) { $p[$k] = $Policy[$k] }
     return [pscustomobject]@{ Alert = $null; Quarantine = $null; Others = @(); Policy = [pscustomobject]$p; Signer = 'Contoso'; Sha256 = 'AB'; Apps = @('chrome'); Scope = 'the data of Chrome' }
@@ -268,5 +268,50 @@ Describe 'Files of the window' {
             foreach ($m in [regex]::Matches($s, 'DynamicResource (\w+)')) { if ($keys -notcontains $m.Groups[1].Value) { throw "${f}: $($m.Groups[1].Value) is not in Theme.xaml" } }
             @([regex]::Matches($s, 'https?://[^"\s]+') | ForEach-Object { $_.Value } | Where-Object { $_ -notlike 'http://schemas.microsoft.com/winfx/2006/xaml*' }).Count | Should Be 0
         }
+    }
+}
+
+Describe 'Restore window: recording a program' {
+    function New-RecUi([string[]]$Answers = @()) {
+        $ui = New-Ui (New-Data @{ LockActive = $false; Recorded = $false; LockIds = @(); Alerts = @() })
+        $ctx.Answers = $Answers
+        $ctx.Session = New-Object SpyCut.Core.RecordSession('X:\get\setup.exe', 'none'); $ctx.Session.Recorder.CommandLineOf = [Func[int, string]] { param($p) '' }; $ctx.Session.ArmedUtc = [datetime]::UtcNow
+        $ctx.Record = [pscustomobject]@{ id = '20260101-100000-setup.exe'; name = 'setup.exe {Binding x}'; startUtc = $T0.ToString('o'); endUtc = $T0.AddMinutes(3).ToString('o'); reason = 'stopped'; reasonText = 'You stopped it.'; signature = 'NotSigned'; signer = ''
+            verdict = [pscustomobject]@{ Level = 'red'; Title = 'title'; Text = 'text' }; limits = @('limit'); findings = @([pscustomobject]@{ level = 'high'; id = 'a'; title = 'bad thing'; count = 9; details = @(1..9 | ForEach-Object { "detail $_" }) }) }
+        $ui.Backend.RecordPick = { 'X:\get\setup.exe' }; $ui.Backend.RecordList = { @($ctx.Record) }
+        $ui.Backend.RecordStart = { param($a) $calls.Add("Start $($a.Path) $($a.Minutes) $($a.NoLaunch)"); [pscustomobject]@{ Ok = $true; Error = $null; Session = $ctx.Session } }
+        $ui.Backend.RecordEnd = { param($a) $calls.Add('End'); $ctx.Record }; $ui.Backend.RecordDelete = { param($a) $calls.Add("Delete $($a.Id)") }; $ui.Backend.RecordShare = { param($a) $calls.Add("Share $($a.Id)"); 'X:\out\a.zip' }; $ui.Backend.RecordShow = { param($a) $calls.Add("Show $($a.Path)") }
+        (El $ui 'NavRecord').IsChecked = $true
+        return $ui
+    }
+    It 'starts only after a program was chosen and the warning was accepted, each time anew' {
+        $ui = New-RecUi
+        (El $ui 'RecSetup').Visibility | Should Be 'Collapsed'
+        Click $ui 'RecChoose'; (El $ui 'RecSetup').Visibility | Should Be 'Visible'; (El $ui 'RecStart').IsEnabled | Should Be $false
+        (El $ui 'RecOk').IsChecked = $true; (El $ui 'RecStart').IsEnabled | Should Be $true
+        Click $ui 'RecChoose'; (El $ui 'RecStart').IsEnabled | Should Be $false
+        (El $ui 'RecPitfalls').Children.Count | Should Be 6
+    }
+    It 'records, stops, shows the result' {
+        $ui = New-RecUi; Click $ui 'RecChoose'; (El $ui 'RecOk').IsChecked = $true; (El $ui 'Rec15').IsChecked = $true; Click $ui 'RecStart'
+        ($calls -contains 'Start X:\get\setup.exe 15 False') | Should Be $true
+        (El $ui 'RecRunning').Visibility | Should Be 'Visible'; (El $ui 'RecNote').Text | Should Match 'Waiting for the program'
+        Click $ui 'RecStop'
+        ($calls -contains 'End') | Should Be $true; $ui.Rec | Should BeNullOrEmpty; $ui.RecTimer | Should BeNullOrEmpty
+        (El $ui 'RecResult').Visibility | Should Be 'Visible'
+        $t = @(Texts (El $ui 'RecFindings')) -join '|'; $t | Should Match 'bad thing'; $t | Should Match 'and 4 more'
+        (El $ui 'RecFacts').Text | Should Match '\{Binding x\}'
+        Click $ui 'RecBack'; (El $ui 'RecIdle').Visibility | Should Be 'Visible'; (El $ui 'RecPast').Visibility | Should Be 'Visible'
+    }
+    It 'waits for the user''s own start if asked to' {
+        $ui = New-RecUi; Click $ui 'RecChoose'; (El $ui 'RecOk').IsChecked = $true; Click $ui 'RecWait'
+        ($calls -contains 'Start X:\get\setup.exe 60 True') | Should Be $true
+        Click $ui 'RecStop'
+    }
+    It 'shares, and deletes only after asking' {
+        $ui = New-RecUi 'yes', 'no', 'yes'; (El $ui 'RecList').SelectedIndex = 0
+        Click $ui 'RecShare'; ($calls -contains 'Share 20260101-100000-setup.exe') -and ($calls -contains 'Show X:\out') | Should Be $true
+        Click $ui 'RecDelete'; @($calls | Where-Object { $_ -like 'Delete*' }).Count | Should Be 0
+        Click $ui 'RecDelete'; @($calls | Where-Object { $_ -like 'Delete*' }).Count | Should Be 1
     }
 }

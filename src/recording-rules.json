@@ -1,0 +1,173 @@
+{
+  "_comment": "What counts as suspicious in a recording of a program (Recording.psm1). level: high = malware does this, installers hardly ever; look = both do. ops: see docs/RECORDING.md. match: regular expression, compared with the target (for \"start\": program and command line). except: not if this fits. notBy: not if this program did it.",
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "defender-off",
+      "level": "high",
+      "ops": [
+        "reg-set",
+        "reg-create"
+      ],
+      "match": "\\\\Windows Defender\\\\(Exclusions\\\\(Paths|Processes|Extensions|IpAddresses)\\\\|.*Disable(AntiSpyware|AntiVirus|RealtimeMonitoring|BehaviorMonitoring|IOAVProtection|ScriptScanning|OnAccessProtection|BlockAtFirstSeen))",
+      "title": "Weakened Microsoft Defender"
+    },
+    {
+      "id": "uac-off",
+      "level": "high",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Policies\\\\System\\\\(EnableLUA|ConsentPromptBehaviorAdmin|PromptOnSecureDesktop)$",
+      "title": "Changed when Windows asks for administrator rights"
+    },
+    {
+      "id": "smartscreen-off",
+      "level": "high",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\(SmartScreenEnabled|EnableSmartScreen|ShellSmartScreenLevel)$",
+      "title": "Changed the SmartScreen protection"
+    },
+    {
+      "id": "logon-hijack",
+      "level": "high",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Windows NT\\\\CurrentVersion\\\\(Winlogon\\\\(Shell|Userinit|Taskman)|Windows\\\\(AppInit_DLLs|LoadAppInit_DLLs|Load|Run))$|\\\\Control\\\\Lsa\\\\(Authentication Packages|Security Packages|Notification Packages)$|\\\\Session Manager\\\\(BootExecute|AppCertDlls\\\\.+)$",
+      "title": "Hooked itself into the start of Windows or of every program"
+    },
+    {
+      "id": "program-hijack",
+      "level": "high",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Image File Execution Options\\\\[^\\\\]+\\\\(Debugger|VerifierDlls)$|\\\\SilentProcessExit\\\\[^\\\\]+\\\\MonitorProcess$",
+      "title": "Made another program start in place of one that is installed"
+    },
+    {
+      "id": "hosts",
+      "level": "high",
+      "ops": [
+        "file-create",
+        "file-write",
+        "file-rename",
+        "file-delete"
+      ],
+      "match": "\\\\System32\\\\drivers\\\\etc\\\\hosts$",
+      "title": "Changed which addresses web names lead to (the hosts file)"
+    },
+    {
+      "id": "spycut",
+      "level": "high",
+      "ops": [
+        "file-create",
+        "file-write",
+        "file-rename",
+        "file-delete",
+        "reg-set",
+        "reg-delete"
+      ],
+      "match": "\\\\ProgramData\\\\SpyCut\\\\|\\\\TaskCache\\\\Tree\\\\SpyCut",
+      "title": "Touched SpyCut itself"
+    },
+    {
+      "id": "download-run",
+      "level": "high",
+      "ops": [
+        "start"
+      ],
+      "match": "powershell(\\.exe)?\\W.*(DownloadString|DownloadFile|DownloadData|Invoke-WebRequest|Invoke-RestMethod|\\biwr\\b|\\birm\\b|Net\\.WebClient|Start-BitsTransfer).*|mshta(\\.exe)?\"?\\s+\"?(https?:|javascript:|vbscript:)|regsvr32(\\.exe)?\\W.*/i:https?:|rundll32(\\.exe)?\\W.*(javascript:|https?:)|certutil(\\.exe)?\\W.*-(urlcache|decode)|bitsadmin(\\.exe)?\\W.*/transfer",
+      "title": "Used a Windows tool to download or unpack something"
+    },
+    {
+      "id": "defence-off",
+      "level": "high",
+      "ops": [
+        "start"
+      ],
+      "match": "(Add|Set)-MpPreference|\\bsc(\\.exe)?\"?\\s+(stop|delete|config)\\s+\"?(WinDefend|wscsvc|EventLog|SecurityHealthService|mpssvc|BFE)|vssadmin(\\.exe)?\\W.*delete\\s+shadows|wmic\\W.*shadowcopy\\s+delete|wevtutil(\\.exe)?\\W.*\\bcl\\b|auditpol(\\.exe)?\\W.*/(set|clear)|netsh(\\.exe)?\\W.*firewall\\W.*(state\\s+off|reset)|bcdedit(\\.exe)?\\W.*(recoveryenabled|safeboot|bootstatuspolicy|testsigning)",
+      "title": "Turned protection, logs or backups of Windows off"
+    },
+    {
+      "id": "hidden-command",
+      "level": "look",
+      "ops": [
+        "start"
+      ],
+      "match": "(powershell|pwsh)(\\.exe)?\\W.*\\s[-/](e|en|enc|enco|encod|encode[a-z]*)\\s+\"?[A-Za-z0-9+/=]{8,}",
+      "title": "Ran a PowerShell command in unreadable form"
+    },
+    {
+      "id": "kill-apps",
+      "level": "look",
+      "ops": [
+        "start"
+      ],
+      "match": "(taskkill(\\.exe)?\\W.*|Stop-Process\\W.*)(chrome|msedge|firefox|brave|opera|vivaldi|telegram|discord)",
+      "title": "Closed your browser or messenger"
+    },
+    {
+      "id": "drop-places",
+      "level": "look",
+      "ops": [
+        "dns"
+      ],
+      "match": "(^|\\.)(api\\.telegram\\.org|discord\\.com|discordapp\\.com|pastebin\\.com|paste\\.ee|rentry\\.(co|org)|transfer\\.sh|file\\.io|gofile\\.io|anonfiles\\.com|catbox\\.moe|temp\\.sh|0x0\\.st|webhook\\.site|requestbin\\.(com|net)|ngrok\\.(io|app)|ngrok-free\\.(app|dev)|trycloudflare\\.com|serveo\\.net|iplogger\\.(org|com|ru)|grabify\\.link)$",
+      "title": "Contacted a service that thieves like to send data to"
+    },
+    {
+      "id": "own-address",
+      "level": "look",
+      "ops": [
+        "dns"
+      ],
+      "match": "^(api\\.ipify\\.org|api64\\.ipify\\.org|ip-api\\.com|ipinfo\\.io|icanhazip\\.com|ifconfig\\.(me|co|io)|checkip\\.amazonaws\\.com|checkip\\.dyndns\\.org|api\\.myip\\.com|ipwho\\.is|freegeoip\\.app|geoplugin\\.net|wtfismyip\\.com|myexternalip\\.com|ident\\.me|ip\\.sb|api\\.ip\\.sb)$",
+      "title": "Looked up your public internet address"
+    },
+    {
+      "id": "proxy",
+      "level": "look",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Internet Settings\\\\(ProxyServer|AutoConfigURL)$",
+      "title": "Sent your internet traffic through another server (proxy)"
+    },
+    {
+      "id": "browser-policy",
+      "level": "look",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Policies\\\\(Google\\\\Chrome|Microsoft\\\\Edge|BraveSoftware\\\\Brave|Mozilla\\\\Firefox)\\\\.*(ExtensionInstallForcelist|ExtensionSettings|ProxySettings|HomepageLocation|DefaultSearchProvider)",
+      "title": "Set rules for your browser (extensions, start page, search)"
+    },
+    {
+      "id": "browser-files",
+      "level": "look",
+      "ops": [
+        "file-create",
+        "file-write",
+        "file-rename"
+      ],
+      "match": "\\\\User Data\\\\[^\\\\]+\\\\((Secure )?Preferences|Extensions\\\\.+)$|\\\\Firefox\\\\Profiles\\\\[^\\\\]+\\\\(prefs\\.js|user\\.js|extensions\\\\.+)$",
+      "notBy": "^[A-Z]:\\\\(Program Files( \\(x86\\))?|Users\\\\[^\\\\]+\\\\AppData\\\\Local)\\\\.*\\\\(chrome|msedge|brave|opera|vivaldi|firefox|browser)\\.exe$",
+      "title": "Changed files of your browser"
+    },
+    {
+      "id": "lnk-change",
+      "level": "look",
+      "ops": [
+        "file-write",
+        "file-create",
+        "file-rename"
+      ],
+      "match": "\\\\(Desktop|Quick Launch\\\\User Pinned\\\\TaskBar)\\\\(Google Chrome|Microsoft Edge|Firefox|Brave|Opera|Telegram|Discord)[^\\\\]*\\.lnk$",
+      "title": "Changed a shortcut to another program"
+    }
+  ]
+}

@@ -144,11 +144,11 @@ Describe 'Pump in learning mode' {
             $f.Cache.Set("$sys\PING.EXE", 1, 1, 'Valid', 'x', $false); Clear-Items; $pump.CandidateGroupSeconds = 0
             $n = $pump.Suspends
             $pump.Process((New-Ev $db "$sys\PING.EXE" $ping.Id))
-            $pump.Process((New-Ev "$TestDrive\t\Cookies" "$sys\PING.EXE" $ping.Id))       # arrives during the check: not lost
+            $pump.Process((New-Ev "$TestDrive\t\Cookies" "$sys\PING.EXE" $ping.Id))       # arrives during the check (or just after it: then it is checked, too): not lost
             $got = @(Next-Item) + @(Next-Item)
             @($got | ForEach-Object { $_.Type }) | Should Be @('candidate', 'candidate')
             @($got | ForEach-Object { $_.Decision.Target.Items } | Sort-Object) | Should Be @('Cookies', 'Login Data')
-            $pump.Suspends | Should Be ($n + 1); $ping.HasExited | Should Be $false
+            $s = $pump.Suspends - $n; ($s -ge 1 -and $s -le 2) | Should Be $true; $ping.HasExited | Should Be $false
             [SpyCut.Core.Proc]::Snapshot($ping.Id).ParentPid | Should Be $PID
         } finally { $pump.CandidateGroupSeconds = 60; if (-not $ping.HasExited) { $ping.Kill() } }
     }

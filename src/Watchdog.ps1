@@ -305,6 +305,15 @@ try {
     }
 } catch { Note "watcher check failed: $_" }
 
+# 6a. the window ended without closing its recording (killed): the trace would go on for nobody
+try {
+    $m = $null
+    if ([SpyCut.Core.RecordTrace]::Query([SpyCut.Core.RecordTrace]::DefaultSessionName) -eq 0) {
+        if ([Threading.Mutex]::TryOpenExisting('Global\SpyCut.RestoreUI', [ref]$m)) { $m.Dispose() }
+        else { [void][SpyCut.Core.RecordTrace]::StopSession([SpyCut.Core.RecordTrace]::DefaultSessionName); Note 'an abandoned recording was stopped' }
+    }
+} catch [UnauthorizedAccessException] { } catch { Note "recording check failed: $_" }
+
 # 7. do the signs of this run and the last half hour add up? (the alerts of the liveness check have asked already)
 try { if (-not $tampered) { [void](Send-STTamperLockdown -Config $cfg) } } catch { Note "tamper check failed: $_" }
 

@@ -734,6 +734,56 @@ public sealed class E2ESink
         Check (Test-Path -LiteralPath $signed) 'review: a signed image is never quarantined'
     }
 
+    Step 'Recording a program: a harmless installer that behaves like a dubious one'
+    Import-Module (Join-Path $repo 'src\Recording.psm1') -DisableNameChecking
+    $dir = New-SimDir
+    $inst = & (Join-Path $repo 'tests\sim\New-TestInstaller.ps1') -Directory $dir
+    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start()
+    try {
+        [IO.File]::WriteAllText((Join-Path $dir 'port.txt'), [string]$l.LocalEndpoint.Port)
+        $accept = $l.AcceptTcpClientAsync()
+        # A runner without a desktop has no explorer.exe to hand the file to.
+        $rs = Start-STRecording -Path $inst -Minutes 15 -Launch { param($p) try { Start-STByExplorer $p } catch { [void](Start-Process -FilePath $p -PassThru) } }
+        Check $rs.Ok "recording: started $($rs.Error)"
+        if ($rs.Ok) {
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $got = 0; $buf = New-Object byte[] 65536
+            while ($sw.Elapsed.TotalSeconds -lt 60 -and -not ($rs.Session.Started -and $rs.Session.Recorder.Alive -eq 0)) {
+                if ($accept.IsCompleted -and -not $got) { $st = $accept.Result.GetStream(); while ($got -lt 50000 -and ($n = $st.Read($buf, 0, 65536)) -gt 0) { $got += $n }; $st.Write($buf, 0, 10) }
+                Start-Sleep -Milliseconds 100
+            }
+            $rows = @($rs.Session.Recorder.Rows()); $rec = Complete-STRecording
+            $ids = @($rec.findings | ForEach-Object { $_.id })
+            Check ($rec.verdict.Level -eq 'yellow') "recording: verdict '$($rec.verdict.Title)' ($($ids -join ', '))"
+            foreach ($id in 'autostart', 'unsigned-started', 'hidden-command') { Check ($ids -contains $id) "recording: found $id" }
+            Check (@(($rec.findings | Where-Object { $_.id -eq 'autostart' }).details | Where-Object { $_ -match 'SpyCutTestApp' }).Count -eq 2) 'recording: names the Run key and the scheduled task'
+            $s = [long]0; $rows | Where-Object { $_.Op -eq 'net-send' } | ForEach-Object { $s += $_.Bytes }
+            Check ($got -eq 50000 -and $s -eq 50000) "recording: $s bytes sent, the listener received $got"
+            Check ($rec.counts.lost -eq 0 -and $rec.counts.unreadable -eq 0) "recording: no events lost ($($rec.counts.lost)) or unreadable ($($rec.counts.unreadable))"
+            Check (@($rec.processes | Where-Object { $_.image -like '*\schtasks.exe' -and $_.commandLine -match 'SpyCutTestApp' }).Count -eq 1) 'recording: command line of a program that ran for milliseconds (Security log)'
+            Check (@($rec.processes | Where-Object { $_.depth -eq 0 }).Count -eq 1) 'recording: no programs of others in it'
+            $zip = Export-STRecording -Id $rec.id
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $z = [IO.Compression.ZipFile]::OpenRead($zip)
+            try { $all = @($z.Entries | ForEach-Object { $r = New-Object IO.StreamReader $_.Open(); $r.ReadToEnd(); $r.Dispose() }) -join "`n" } finally { $z.Dispose() }
+            Check ($all -match 'SpyCutTestApp' -and $all -notmatch "(?i)\\\\Users\\\\$([regex]::Escape([IO.Path]::GetFileName($env:USERPROFILE)))\b" -and $all -notmatch 'S-1-5-21-') 'recording: the copy to share names no user'
+            Remove-STRecording $rec.id
+        }
+        & (Join-Path $repo 'tests\sim\New-TestInstaller.ps1') -Remove
+
+        Step 'Recording a program that reads passwords: stopped as always, and the recording says so'
+        [IO.File]::Delete((Join-Path $dir 'port.txt'))          # nobody answers there any more
+        [IO.File]::WriteAllText((Join-Path $dir 'read.txt'), $target)
+        $rs = Start-STRecording -Path $inst -Minutes 15 -Launch { param($p) [void](Start-Process -FilePath $p -PassThru) }
+        if ($rs.Ok) {
+            Check (Wait-For { $rs.Session.Started -and $rs.Session.Recorder.Alive -eq 0 } 60000) 'recording: the program was stopped'
+            Start-Sleep -Seconds 2
+            $rec = Complete-STRecording
+            Check ($rec.verdict.Level -eq 'red' -and @($rec.findings | Where-Object { $_.id -eq 'credentials' }).Count -eq 1) "recording: read of the passwords found ($(@($rec.findings | ForEach-Object { $_.id }) -join ', '))"
+            Restore-Network
+        } else { Check $false "recording: $($rs.Error)" }
+    } finally { $l.Stop(); Stop-STRecording; & (Join-Path $repo 'tests\sim\New-TestInstaller.ps1') -Remove }
+    Check ([SpyCut.Core.RecordTrace]::Query([SpyCut.Core.RecordTrace]::DefaultSessionName) -eq 4201) 'recording: trace session stopped'
+
     # The heartbeat is written every 60 s; this run is longer, so it shows whether the flush ran.
     try { $hbNow = Read-STJson $hbPath; if ($hbNow -and $hbNow.PSObject.Properties['securityLogFlush']) { $flushInfo = $hbNow.securityLogFlush } } catch { }
 } catch {

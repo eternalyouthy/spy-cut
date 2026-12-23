@@ -30,6 +30,7 @@
           <RadioButton x:Name="NavAlerts" Style="{DynamicResource Tab}" AutomationProperties.Name="Alerts"><StackPanel Orientation="Horizontal"><TextBlock Text="Alerts"/><TextBlock x:Name="AlertsCount" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="7,0,0,0"/></StackPanel></RadioButton>
           <RadioButton x:Name="NavQuarantine" Style="{DynamicResource Tab}" AutomationProperties.Name="Quarantine"><StackPanel Orientation="Horizontal"><TextBlock Text="Quarantine"/><TextBlock x:Name="QuarantineCount" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="7,0,0,0"/></StackPanel></RadioButton>
           <RadioButton x:Name="NavLearning" Style="{DynamicResource Tab}" Visibility="Collapsed" AutomationProperties.Name="Learning"><StackPanel Orientation="Horizontal"><TextBlock Text="Learning"/><TextBlock x:Name="LearningCount" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="7,0,0,0"/></StackPanel></RadioButton>
+          <RadioButton x:Name="NavRecord" Style="{DynamicResource Tab}" AutomationProperties.Name="Record a program"><TextBlock Text="Record"/></RadioButton>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -184,6 +185,79 @@
       </StackPanel></ScrollViewer>
       <!-- 5: review of the learned programs (Review.xaml) -->
       <Border x:Name="PageReview" Margin="32,24,24,18" Visibility="Collapsed"/>
+      <!-- 6: recording. What does this program really do? Choose, watch, result. -->
+      <Grid x:Name="PageRecord" Visibility="Collapsed">
+        <ScrollViewer x:Name="RecIdle" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel Width="680" Margin="24,30,24,24" HorizontalAlignment="Center">
+          <TextBlock Style="{DynamicResource H1}" FontSize="28" Text="What does this program really do?"/>
+          <TextBlock Style="{DynamicResource D}" FontSize="14.5" LineHeight="21" Margin="0,6,0,0" Text="SpyCut starts it and writes down what it and everything it starts do: files, registry, network, what starts with Windows, changed protection. Then you get a summary."/>
+          <Border Style="{DynamicResource Box}" Padding="18,14" Margin="0,22,0,0"><DockPanel>
+            <Button x:Name="RecChoose" DockPanel.Dock="Right" Style="{DynamicResource BtnMain}" VerticalAlignment="Center" Margin="16,0,0,0" Content="Choose program..."/>
+            <StackPanel VerticalAlignment="Center"><TextBlock x:Name="RecName" Style="{DynamicResource T}" FontSize="16" TextTrimming="CharacterEllipsis" Text="No program chosen"/><TextBlock x:Name="RecPath" Style="{DynamicResource D}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Text="An installer, a program, a script or an .msi file"/></StackPanel>
+          </DockPanel></Border>
+          <StackPanel x:Name="RecSetup" Visibility="Collapsed">
+            <DockPanel Margin="0,20,0,0">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="24,0,-8,0">
+                <RadioButton x:Name="Rec15" Style="{DynamicResource Chip}" GroupName="rec" Content="15 min"/><RadioButton x:Name="Rec30" Style="{DynamicResource Chip}" GroupName="rec" Content="30 min"/><RadioButton x:Name="Rec60" Style="{DynamicResource Chip}" GroupName="rec" Content="60 min" IsChecked="True"/>
+              </StackPanel>
+              <StackPanel><TextBlock Style="{DynamicResource T}" Text="Watch for at most"/><TextBlock Style="{DynamicResource D}" Text="It ends earlier if the program and all it started have been gone for 5 minutes."/></StackPanel>
+            </DockPanel>
+            <Border Background="{DynamicResource WarnSoft}" CornerRadius="10" Padding="18,14,18,15" Margin="0,20,0,0"><StackPanel>
+              <TextBlock Style="{DynamicResource T}" Foreground="{DynamicResource Warn}" Text="It really runs on this PC. This is no sandbox."/>
+              <TextBlock Style="{DynamicResource D}" Foreground="{DynamicResource Text}" Margin="0,4,0,0" Text="If it is malware, your PC gets infected. If you do not trust the file, try it in Windows Sandbox or a virtual machine instead. SpyCut's protection stays on meanwhile."/>
+            </StackPanel></Border>
+            <StackPanel x:Name="RecPitfalls" Margin="0,16,0,0"/>
+            <CheckBox x:Name="RecOk" Style="{DynamicResource Tick}" Margin="0,18,0,0" HorizontalAlignment="Left" AutomationProperties.Name="I understand, run it on this PC"><TextBlock Text="I understand, run it on this PC" TextWrapping="Wrap"/></CheckBox>
+            <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
+              <Button x:Name="RecStart" Style="{DynamicResource BtnMain}" Height="44" Content="Start and record" IsEnabled="False"/>
+              <Button x:Name="RecWait" Style="{DynamicResource BtnLink}" Height="44" Margin="6,0,0,0" Content="I will start it myself" IsEnabled="False"/>
+            </StackPanel>
+          </StackPanel>
+          <StackPanel x:Name="RecPast" Margin="0,30,0,0" Visibility="Collapsed">
+            <TextBlock Style="{DynamicResource H2}" Margin="0,0,0,6" Text="EARLIER RECORDINGS"/>
+            <ListBox x:Name="RecList" Style="{DynamicResource Rows}" ItemContainerStyle="{DynamicResource Row}" Margin="-19,0,0,0" AutomationProperties.Name="Earlier recordings, newest first">
+              <ListBox.ItemTemplate><DataTemplate><DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding When}" FontSize="12.5" Foreground="{DynamicResource Muted}" Margin="14,2,0,0"/>
+                <Ellipse x:Name="Mark" Width="9" Height="9" Fill="{DynamicResource Warn}" VerticalAlignment="Center" Margin="0,1,11,0"/>
+                <TextBlock TextTrimming="CharacterEllipsis"><Run Text="{Binding Name, Mode=OneWay}" FontWeight="SemiBold"/><Run Text="   "/><Run Text="{Binding Verdict, Mode=OneWay}" Foreground="{DynamicResource Muted}"/></TextBlock>
+              </DockPanel><DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding Level}" Value="red"><Setter TargetName="Mark" Property="Fill" Value="{DynamicResource Err}"/></DataTrigger>
+                <DataTrigger Binding="{Binding Level}" Value="green"><Setter TargetName="Mark" Property="Fill" Value="{DynamicResource Ok}"/></DataTrigger>
+              </DataTemplate.Triggers></DataTemplate></ListBox.ItemTemplate>
+            </ListBox>
+          </StackPanel>
+        </StackPanel></ScrollViewer>
+
+        <StackPanel x:Name="RecRunning" Width="640" Margin="24" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"><Ellipse x:Name="RecLamp" Width="11" Height="11" Fill="{DynamicResource Err}" VerticalAlignment="Center" Margin="0,2,10,0"/><TextBlock x:Name="RecRunName" Style="{DynamicResource T}" FontSize="16" MaxWidth="560" TextTrimming="CharacterEllipsis"/></StackPanel>
+          <TextBlock x:Name="RecTime" Style="{DynamicResource H1}" FontSize="64" TextAlignment="Center" Margin="0,6,0,0" Text="0:00"/>
+          <TextBlock x:Name="RecNote" Style="{DynamicResource D}" FontSize="14" TextAlignment="Center" MinHeight="40"/>
+          <UniformGrid Rows="1" Margin="0,22,0,26">
+            <StackPanel><TextBlock x:Name="RecN1" Style="{DynamicResource H1}" FontSize="24" TextAlignment="Center" Text="0"/><TextBlock Style="{DynamicResource D}" TextAlignment="Center" Text="programs"/></StackPanel>
+            <StackPanel><TextBlock x:Name="RecN2" Style="{DynamicResource H1}" FontSize="24" TextAlignment="Center" Text="0"/><TextBlock Style="{DynamicResource D}" TextAlignment="Center" Text="file changes"/></StackPanel>
+            <StackPanel><TextBlock x:Name="RecN3" Style="{DynamicResource H1}" FontSize="24" TextAlignment="Center" Text="0"/><TextBlock Style="{DynamicResource D}" TextAlignment="Center" Text="registry changes"/></StackPanel>
+            <StackPanel><TextBlock x:Name="RecN4" Style="{DynamicResource H1}" FontSize="24" TextAlignment="Center" Text="0"/><TextBlock Style="{DynamicResource D}" TextAlignment="Center" Text="network transfers"/></StackPanel>
+          </UniformGrid>
+          <Button x:Name="RecStop" Style="{DynamicResource BtnMain}" Height="44" MinWidth="190" HorizontalAlignment="Center" Content="Stop and show result"/>
+          <TextBlock Style="{DynamicResource D}" FontSize="12.5" TextAlignment="Center" Margin="0,14,0,0" Text="Install it, start it, use it for a while: the longer you watch, the more you see. You can minimize this window."/>
+        </StackPanel>
+
+        <DockPanel x:Name="RecResult" Visibility="Collapsed">
+          <Border DockPanel.Dock="Bottom" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="0,14,0,6"><WrapPanel Width="760" Margin="24,0">
+            <Button x:Name="RecBack" Style="{DynamicResource Btn}" Margin="0,0,8,8" Content="Back"/>
+            <Button x:Name="RecOpen" Style="{DynamicResource Btn}" Margin="0,0,8,8" Content="Open full summary"/>
+            <Button x:Name="RecShare" Style="{DynamicResource BtnMain}" Margin="0,0,8,8" Content="Save a copy to share"/>
+            <Button x:Name="RecDelete" Style="{DynamicResource BtnLink}" Margin="0,0,0,8" Content="Delete"/>
+          </WrapPanel></Border>
+          <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel Width="760" Margin="24,26,24,20" HorizontalAlignment="Center">
+            <StackPanel Orientation="Horizontal"><Ellipse x:Name="RecDot" Width="14" Height="14" VerticalAlignment="Center" Margin="0,3,12,0"/><TextBlock x:Name="RecTitle" Style="{DynamicResource H1}" FontSize="26" MaxWidth="730"/></StackPanel>
+            <TextBlock x:Name="RecText" Style="{DynamicResource D}" FontSize="14.5" LineHeight="21" Foreground="{DynamicResource Text}" Margin="0,8,0,0"/>
+            <TextBlock x:Name="RecFacts" Style="{DynamicResource D}" Margin="0,10,0,0"/>
+            <StackPanel x:Name="RecFindings" Margin="0,10,0,0"/>
+            <TextBlock Style="{DynamicResource H2}" Margin="0,26,0,6" Text="WHAT A RECORDING CANNOT SHOW"/>
+            <StackPanel x:Name="RecLimits"/>
+          </StackPanel></ScrollViewer>
+        </DockPanel>
+      </Grid>
     </Grid>
 
     <!-- questions, results and "please wait" -->

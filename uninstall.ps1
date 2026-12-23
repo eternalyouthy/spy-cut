@@ -58,6 +58,7 @@ try {
     Import-STCore
     $rc = [SpyCut.Core.NetTrace]::StopSession([SpyCut.Core.NetTrace]::DefaultSessionName)
     if ($rc -notin 0, 4201) { $problems.Add("trace session: error $rc") }
+    [void][SpyCut.Core.RecordTrace]::StopSession([SpyCut.Core.RecordTrace]::DefaultSessionName)
 } catch { $problems.Add("trace session: $_") }
 
 Step 'Lifting any network lockdown and removing the SpyCut WFP filters and firewall rules'
@@ -162,7 +163,7 @@ if (Test-Path -LiteralPath $paths.Root) {
     for ($try = 0; $try -lt 5; $try++) {
         try {
             foreach ($child in Get-ChildItem -LiteralPath $paths.Root -Force) {
-                if ($KeepReports -and $child.Name -in 'reports', 'user-reports') { continue }
+                if ($KeepReports -and $child.Name -in 'reports', 'user-reports', 'recordings') { continue }
                 # Directory.Delete does not follow junctions inside the tree (it removes the link itself).
                 if ($child.PSIsContainer) { [IO.Directory]::Delete($child.FullName, $true) } else { [IO.File]::Delete($child.FullName) }
             }

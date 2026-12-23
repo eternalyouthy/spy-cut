@@ -56,6 +56,7 @@ function Get-STPaths {
         Reports    = Join-Path $root 'reports'
         UserReports = Join-Path $root 'user-reports'            # <SID>\: that user's copies, read-only for them
         Quarantine = Join-Path $root 'quarantine'
+        Recordings = Join-Path $root 'recordings'               # what one recorded program did (Recording.psm1)
         Config     = Join-Path $root 'data\config.json'
         State      = Join-Path $root 'data\state.json'
         SigCache   = Join-Path $root 'data\sigcache.json'
@@ -90,7 +91,7 @@ function Assert-STRuntimePath {
         throw "Refusing to write runtime data under the code folder: $Path"
     }
     $ok = [string]::Equals((Get-STFullPath $Path), (Get-STFullPath $paths.TrayStatus), [StringComparison]::OrdinalIgnoreCase)      # this one file, not its folder
-    foreach ($allowed in @($paths.Data, $paths.Logs, $paths.Reports, $paths.UserReports, $paths.Quarantine)) {
+    foreach ($allowed in @($paths.Data, $paths.Logs, $paths.Reports, $paths.UserReports, $paths.Quarantine, $paths.Recordings)) {
         if (Test-STPathUnder $Path $allowed) { $ok = $true; break }
     }
     if (-not $ok) { throw "Refusing to write runtime data outside the install data folders: $Path" }
@@ -674,10 +675,10 @@ function Find-STReparseInside {
 #     root, app\, spycut.ico, user-reports\   Users read: code that is public anyway, the shortcut icon
 #     status.json                             Users read: the light for the icon next to the clock, no names
 #     data\ logs\ reports\ quarantine\        SYSTEM + Administrators only: config, every user's
-#                                             activity, malware
+#     recordings\                             activity, malware
 #     user-reports\<SID>\                     that user read only: their own report copies
 #   quarantine\ files keep their own protected ACL with Deny Everyone Execute.
-$script:ClosedInstallDirs = @('data', 'logs', 'reports', 'quarantine')
+$script:ClosedInstallDirs = @('data', 'logs', 'reports', 'quarantine', 'recordings')
 $script:UsersSid = 'S-1-5-32-545'
 $script:AclWriteMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
 
