@@ -8,7 +8,7 @@ param([Parameter(Mandatory)][string]$Exe)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-foreach ($m in 'Common', 'Setup', 'Tray') { Import-Module (Join-Path $repo "src\$m.psm1") -DisableNameChecking }
+foreach ($m in 'Common', 'Setup', 'Arming', 'Tray') { Import-Module (Join-Path $repo "src\$m.psm1") -DisableNameChecking }
 if ($env:SPYCUT_E2E -ne '1' -or -not (Test-STAdmin)) { throw 'Only on a throw-away PC: set SPYCUT_E2E=1 and run elevated.' }
 $root = (Get-STPaths).Root
 if (Test-Path -LiteralPath $root) { throw "$root exists already" }
