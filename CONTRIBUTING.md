@@ -56,6 +56,11 @@ git config user.email "<id>+<username>@users.noreply.github.com"
   `"verified": false` until you have checked it on a real current install.
 * Record non-obvious choices in `docs/DECISIONS.md`.
 
+## Releases
+
+Raise the version in `src/Setup.psm1` and in the status line of the README, and add a section to `CHANGELOG.md`. Once that is on `main` and all checks have passed, GitHub Actions
+builds `SpyCut-Setup.exe` and publishes the release. A version that is out is never changed.
+
 ## Tests
 
 ```powershell

@@ -109,6 +109,23 @@ Describe 'SpyCut-Setup.exe' {
     }
 }
 
+Describe 'Release' {
+    $notes = Join-Path $repo 'tools\installer\release-notes.ps1'
+    It 'has something to say about this version, in the changelog and in the README' {
+        Import-Module (Join-Path $repo 'src\Setup.psm1') -DisableNameChecking
+        $v = Get-STVersion; $v | Should Match '^\d+(\.\d+)+$'          # no "beta": it becomes the tag
+        $t = & $notes -Version $v -Sha256 ('ab' * 32)
+        $t | Should Match ('AB' * 32); $t | Should Match 'SpyCut-Setup\.exe'
+        [IO.File]::ReadAllText((Join-Path $repo 'README.md')) | Should Match "Status: version $([regex]::Escape($v))\."
+    }
+    It 'takes only the section of that version, and refuses one that has none' {
+        $f = Join-Path $TestDrive 'c.md'; [IO.File]::WriteAllText($f, "# C`n`n## 1.2.3`n`n* new: long`n  line`n* two`n`n## 1.2`n`nancient`n`nlast`n")
+        $t = & $notes -Version '1.2.3' -Changelog $f; $t | Should Match '\* new: long line\n\* two\n'; $t | Should Not Match 'ancient'
+        (& $notes -Version '1.2' -Changelog $f) | Should Match '^ancient\n\nlast\n'
+        { & $notes -Version '1.2.4' -Changelog $f } | Should Throw
+    }
+}
+
 Describe 'A new core DLL while an update runs' {
     foreach ($m in 'Common', 'Setup') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
     Set-STInstallRootOverride (Join-Path $TestDrive 'pd\SpyCut')

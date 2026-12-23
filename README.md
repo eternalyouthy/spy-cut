@@ -117,9 +117,10 @@ Recommended first: a **Microsoft Defender Offline scan** (Windows Security > Vir
 protection > Scan options). SpyCut notices a stealer when it reads your data; it does not search
 the disk for one that is already there.
 
-**With a window.** Build `SpyCut-Setup.exe` from the checkout (it needs nothing that Windows does not have) and
-start it. You choose the mode, 3, 7 or 14 days of learning, trusted programs and other options in the
-window. It also updates and uninstalls:
+**With a window.** Download **`SpyCut-Setup.exe`** from the [latest release](https://github.com/eternalyouthy/spy-cut/releases/latest) and start it. You choose the mode, 3, 7 or 14 days of learning, trusted programs and other options in the
+window. It also updates and uninstalls. Every version has a [release](https://github.com/eternalyouthy/spy-cut/releases) of its own, and older ones stay there. GitHub builds the file
+from the source code of that version, after all tests have passed; `gh attestation verify SpyCut-Setup.exe --repo eternalyouthy/spy-cut` checks that. To build it yourself (it needs nothing
+that Windows does not have):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\installer\build-installer.ps1
@@ -127,8 +128,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\installer\build-inst
 
 The file lands in the repository folder (git ignores it). It only unpacks the scripts of this repository into a folder that normal programs cannot
 change, runs `install.ps1` there and deletes the folder again; this repository contains no exe. It is not
-code-signed, so Windows SmartScreen or Smart App Control may warn about it or block it, for example after copying it to
-another PC. Then use the scripts. Without a window: `SpyCut-Setup.exe /quiet /mode:learn /learndays:7`, or
+code-signed, so Windows SmartScreen or Smart App Control may warn about it (**More info** > **Run anyway**) or block it.
+Then use the scripts. Without a window: `SpyCut-Setup.exe /quiet /mode:learn /learndays:7`, or
 `/uninstall /quiet` (more switches: start it with a wrong one, such as `/help`).
 
 **With the scripts.** Double-click **`install.cmd`** and confirm the Windows (UAC) prompt, or install from an elevated
@@ -649,7 +650,7 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; reboot during a lockdown and real traffic not yet tested on a VM) |
 | 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
-| 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
+| 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; CI installs and uninstalls with the finished file); [releases](https://github.com/eternalyouthy/spy-cut/releases) built by GitHub Actions |
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
 | 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | functions **done**; field test, measurements and demo GIF open |
 | v1.1 | Browser started on a copied profile or for debugging, browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon, status icon | **implemented** (unit tests; a real Chrome with a made-up profile; not yet tested on a VM) |

@@ -1831,6 +1831,18 @@ starts, so it counts from the next logon on.
 
 **The window's own icon.** It runs inside `powershell.exe`, and the taskbar showed PowerShell's icon. It now names itself to Windows (`SpyCut.Restore`), and the taskbar takes the icon of the window.
 
+## D75: A release for every version, built by GitHub
+
+*Since version 1.2.2.* The setup program had to be built by everybody themselves.
+
+* **The version number decides.** A push to `main` with a version that has no release yet publishes one, tag included, after all tests have passed. Nobody has to remember a
+  tag, so no version gets lost. A tag pushed by hand as the trigger was rejected for that reason.
+* **What is out there is never replaced.** A version that has a release is left alone; a fix needs a new number.
+* **The file that was tested is the file that is published.** One job builds it, installs it on a fresh runner and uninstalls it again. Another one, the only one with write
+  access, runs no code of the repository: it compares the hash, has GitHub sign where the file came from, and uploads it.
+* **The text comes from `CHANGELOG.md`.** Without a section for the version there is no release.
+* **Still no exe in the repository and no code signature.** SmartScreen warns; the release says so.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses
