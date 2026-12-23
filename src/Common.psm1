@@ -683,6 +683,16 @@ function Get-STRootDistrust {
     return $null
 }
 
+function Assert-STOwnRoot {
+    <#
+        For scripts that somebody starts with administrator rights from anywhere: nothing in the install folder may be read
+        (settings, state, the path of the DLL to load) if somebody else could have written it.
+    #>
+    param([string]$Path = (Get-STPaths).Root)
+    $why = Get-STRootDistrust $Path
+    if ($why) { throw "The folder $Path cannot be trusted: $why. Nothing in it was read. Run install.ps1: it moves such a folder aside and makes a new one." }
+}
+
 function Initialize-STClosedRoot {
     <#
         Makes sure $Path is a folder only SYSTEM and Administrators ever wrote to. One that is not is moved aside, whole
@@ -800,9 +810,9 @@ function Initialize-STInstallRoot {
 function Set-STInstallAcl {
     <#
         Applies the install folder layout above, from scratch, and is safe to repeat (the watchdog
-        repairs with it). Everything below the root goes back to inherited first, except quarantine\,
-        then the closed folders, every user-reports\<SID>\ and the quarantined files get their own
-        ACLs again. (The old repair reset the whole tree and stopped there, which wiped the icon's
+        repairs with it). Everything below the root goes back to inherited, except the closed folders themselves and quarantine\;
+        every user-reports\<SID>\ and the quarantined files get their own
+        ACLs again. A closed folder is closed first and never opened in between: only what is in it is reset. (The old repair reset the whole tree and stopped there, which wiped the icon's
         and the report folders' read access and the Deny Execute on quarantined files.)
         Refuses reparse points so a pre-created junction cannot redirect the recursive reset.
     #>
@@ -822,16 +832,21 @@ function Set-STInstallAcl {
     $acl.SetOwner([Security.Principal.SecurityIdentifier]$adm)
     Set-Acl -LiteralPath $Path -AclObject $acl
 
+    # The closed folders first, and only what is in them is reset: putting the folder itself back to inherited, even for a
+    # moment, would let every user open the settings and reports (an open handle outlives the repair).
     $quarantine = Join-Path $Path 'quarantine'
+    $closed = @($script:ClosedInstallDirs | ForEach-Object { Join-Path $Path $_ })
+    foreach ($d in $closed) {
+        $sec = New-STDirSecurity @(@($sys, 'FullControl'), @($adm, 'FullControl'))
+        if ([IO.Directory]::Exists($d)) { [IO.Directory]::SetAccessControl($d, $sec) } else { [void][IO.Directory]::CreateDirectory($d, $sec) }
+        if ([string]::Equals($d, $quarantine, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (@([IO.Directory]::GetFileSystemEntries($d)).Count) { $null = & icacls.exe (Join-Path $d '*') /reset /T /C /L /Q 2>&1 }
+        $null = & icacls.exe $d /setowner "*$adm" /T /C /L /Q 2>&1
+    }
     foreach ($c in @([IO.Directory]::GetFileSystemEntries($Path))) {
-        if ([string]::Equals($c, $quarantine, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($closed -contains $c) { continue }
         $null = & icacls.exe $c /reset /T /C /L /Q 2>&1
         $null = & icacls.exe $c /setowner "*$adm" /T /C /L /Q 2>&1
-    }
-    foreach ($n in $script:ClosedInstallDirs) {
-        $d = Join-Path $Path $n
-        if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
-        [IO.Directory]::SetAccessControl($d, (New-STDirSecurity @(@($sys, 'FullControl'), @($adm, 'FullControl'))))
     }
     foreach ($f in @([IO.Directory]::GetFiles($quarantine))) {
         if ([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint) { continue }

@@ -233,6 +233,8 @@ namespace SpyCut.Core
         public Func<string, int> LinkCounter = FileLinks.Count;
         /// <summary>What a file under a harmless name really is; null = nothing sensitive. Replaceable for tests.</summary>
         public Func<string, string> Probe = ContentProbe.Look;
+        /// <summary>When a file last changed, by the change journal; null = cannot be told. Replaceable for tests.</summary>
+        public Func<string, DateTime?> LastChange = FileStamp.ChangedUtc;
 
         public TargetFilter() : this(new SigCache()) { }
         public TargetFilter(SigCache cache) { Cache = cache ?? new SigCache(); }
@@ -441,6 +443,45 @@ namespace SpyCut.Core
             return res;
         }
 
+        /// <summary>
+        /// The event arrives a moment after the read. Long enough to give a protected file another name, read it, name it back
+        /// and leave something harmless under the other name for us to look at. Then both files have changed since the read:
+        /// the one that was read AND one with a protected name of the same app. One alone is everyday life in a profile folder.
+        /// </summary>
+        bool Swapped(string obj, TargetHit folder, DateTime readUtc)
+        {
+            if (LastChange == null || folder == null) return false;
+            DateTime since = readUtc.AddMilliseconds(-20);              // the clock of the event log and that of NTFS tick apart
+            var t = LastChange(obj);
+            if (!t.HasValue || t.Value < since) return false;
+            int looked = 0;
+            foreach (var f in ProtectedFilesOf(folder.Owner))
+            {
+                if (++looked > MaxSwapFiles) return false;
+                if (string.Equals(f, obj, StringComparison.OrdinalIgnoreCase)) continue;
+                t = LastChange(f);
+                if (t.HasValue && t.Value >= since) return true;
+            }
+            return false;
+        }
+
+        const int MaxSwapFiles = 1000;
+
+        /// <summary>Files of this app that are there now and carry a protected name (direct children of its armed folders).</summary>
+        IEnumerable<string> ProtectedFilesOf(int owner)
+        {
+            foreach (var kv in _files) if (kv.Value.Owner == owner) yield return kv.Key;
+            foreach (var dict in new[] { _filesDirs, _allDirs })
+                foreach (var kv in dict)
+                {
+                    bool mine = false; foreach (var r in kv.Value) if (r.Hit.Owner == owner) { mine = true; break; }
+                    if (!mine || AnyFile.IsElsewhere(kv.Key)) continue;
+                    string[] names; try { names = Directory.GetFiles(kv.Key); } catch { continue; }
+                    foreach (var n in names)
+                        foreach (var r in kv.Value) if (r.Hit.Owner == owner && RuleAccepts(r, Path.GetFileName(n))) { yield return n; break; }
+                }
+        }
+
         public Decision Evaluate(RawEvent e)
         {
             var d = new Decision();
@@ -464,9 +505,11 @@ namespace SpyCut.Core
                     { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 int links = LinkCounter != null ? LinkCounter(d.ObjectName) : 1;
                 string what = links == 1 && Probe != null ? Probe(d.ObjectName) : null;
-                if (links == 1 && what == null) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
+                bool swapped = links == 1 && what == null && e.Live && Swapped(d.ObjectName, folder, e.TimeUtc);
+                if (links == 1 && what == null && !swapped) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 d.Target = folder;
                 disguised = links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
+                          : swapped ? "read a file in an armed folder that was exchanged for a harmless one right after, together with a protected file (a renamed file, put back after use?)"
                           : links < 1 ? "read a file in an armed folder that was gone right after (a renamed file or a hard link, deleted after use?)"
                           : "read " + what + " under another name in an armed folder (renamed to hide the read?)";
             }

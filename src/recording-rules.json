@@ -108,8 +108,17 @@
       "ops": [
         "start"
       ],
-      "match": "powershell(\\.exe)?\\W.*(DownloadString|DownloadFile|DownloadData|Invoke-WebRequest|Invoke-RestMethod|\\biwr\\b|\\birm\\b|Net\\.WebClient|Start-BitsTransfer).*|mshta(\\.exe)?\"?\\s+\"?(https?:|javascript:|vbscript:)|regsvr32(\\.exe)?\\W.*/i:https?:|rundll32(\\.exe)?\\W.*(javascript:|https?:)|certutil(\\.exe)?\\W.*-(urlcache|decode)|bitsadmin(\\.exe)?\\W.*/transfer",
+      "match": "(powershell|pwsh)(\\.exe)?\\W.*(DownloadString|DownloadFile|DownloadData|Invoke-WebRequest|Invoke-RestMethod|\\biwr\\b|\\birm\\b|Net\\.WebClient|Start-BitsTransfer).*|mshta(\\.exe)?\"?\\s+\"?(https?:|javascript:|vbscript:)|regsvr32(\\.exe)?\\W.*/i:https?:|rundll32(\\.exe)?\\W.*(javascript:|https?:)|certutil(\\.exe)?\\W.*-(urlcache|decode)|bitsadmin(\\.exe)?\\W.*/transfer",
       "title": "Used a Windows tool to download or unpack something"
+    },
+    {
+      "id": "curl",
+      "level": "look",
+      "ops": [
+        "start"
+      ],
+      "match": "(^|[\\\\\\s\"])curl(\\.exe)?\"?\\s.*(https?|ftps?)://",
+      "title": "Downloaded or sent something with curl"
     },
     {
       "id": "defence-off",
@@ -126,7 +135,7 @@
       "ops": [
         "start"
       ],
-      "match": "(powershell|pwsh)(\\.exe)?\\W.*\\s[-/](e|en|enc|enco|encod|encode[a-z]*)\\s+\"?[A-Za-z0-9+/=]{8,}",
+      "match": "(powershell|pwsh)(\\.exe)?\\W.*\\s[-/\u2013\u2014\u2015](e|ec|en|enc|enco|encod|encode[a-z]*)[\\s:]+\"?[A-Za-z0-9+/=]{8,}",
       "title": "Ran a PowerShell command in unreadable form"
     },
     {

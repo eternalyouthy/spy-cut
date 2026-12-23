@@ -114,15 +114,24 @@ function Get-STSeverity {
 }
 
 function Get-STNewReportBase {
+    <#
+        A name for a new report that nobody else gets: watcher, watchdog and rediscovery may all raise an alert in the same
+        second, and the later one would replace the earlier. The name is taken with <name>.txt.tmp, the file that
+        Write-STAtomicText fills and renames anyway; whoever finds it there takes the next number.
+    #>
     param([datetime]$Utc)
     $dir = (Get-STPaths).Reports
+    Assert-STRuntimePath (Join-Path $dir 'x.txt')
+    if (-not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
     $stamp = $Utc.ToLocalTime().ToString('yyyyMMdd-HHmmss')
-    $base = Join-Path $dir "SpyCut_ALERT_$stamp"
-    $n = 1
-    while ((Test-Path -LiteralPath "$base.txt") -or ($script:Incidents.Values | Where-Object { $_.reportBase -eq $base })) {
-        $n++; $base = Join-Path $dir "SpyCut_ALERT_${stamp}_$n"
+    for ($n = 1; ; $n++) {
+        $base = Join-Path $dir "SpyCut_ALERT_$stamp$(if ($n -gt 1) { "_$n" })"
+        if ([IO.File]::Exists("$base.txt") -or ($script:Incidents.Values | Where-Object { $_.reportBase -eq $base })) { continue }
+        try { [IO.File]::Open("$base.txt.tmp", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite).Dispose() }
+        catch { if ([IO.File]::Exists("$base.txt.tmp") -or [IO.File]::Exists("$base.txt")) { continue }; return $base }       # the folder cannot be written to: the report itself will say so
+        if (-not [IO.File]::Exists("$base.txt")) { return $base }
+        try { [IO.File]::Delete("$base.txt.tmp") } catch { }           # its owner has just finished writing it
     }
-    return $base
 }
 
 # ------------------------------------------------------------------ C# result -> plain objects
@@ -433,6 +442,12 @@ function Get-STPlannedActions {
 }
 
 function Get-STVerdictLine {
+    <# The verdict in one line; it holds paths and command lines that a program chose for itself. #>
+    param($Incident)
+    return (Format-STOneLine (Get-VerdictText $Incident) 8000)
+}
+
+function Get-VerdictText {
     param($Incident)
     $p = $Incident.process
     $sig = if ($p.signature -and $p.signature -match '^Valid') { 'Signed' } elseif ($p.signature) { 'Unsigned/unverified' } else { 'Unknown' }
@@ -619,9 +634,12 @@ function Get-STAutostartEntries {
     try {
         $svc = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
         foreach ($n in $svc.GetSubKeyNames()) {
-            $k = $svc.OpenSubKey($n); if (-not $k) { continue }
-            $c = [string]$k.GetValue('ImagePath', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $k.Close()
-            Add 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c
+            # One service that keeps its key to itself must not hide all that come after it.
+            try {
+                $k = $svc.OpenSubKey($n); if (-not $k) { continue }
+                $c = [string]$k.GetValue('ImagePath', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $k.Close()
+                Add 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c
+            } catch { & $unread 'Service' }
         }
         $svc.Close()
     } catch { & $unread 'Service' }
@@ -817,7 +835,8 @@ function Format-STIncidentText {
     param([Parameter(Mandatory)]$Incident)
     $i = $Incident; $p = $i.process; $r = Get-Prop $i 'response'; $en = Get-Prop $i 'enrichment'
     $sb = New-Object Text.StringBuilder
-    $L = { param($s) [void]$sb.AppendLine($s) }
+    # Every line goes through here: a command line with a line break in it must not be able to add a section of its own.
+    $L = { param($s) [void]$sb.AppendLine((Format-STOneLine $s 40000)) }
     $loc = { param($u) if ($u) { ([datetime]::Parse($u, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss.fff') } else { '-' } }
     & $L "SpyCut ALERT  ($($i.severity) severity, mode: $($i.mode))"
     & $L ('=' * 78)
@@ -1112,8 +1131,8 @@ function Test-STNetworkBlocked {
 
 function Get-STAlertText {
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
-    $p = $Incident.process; $r = $Incident.response
-    $what = (@($Incident.targets) | Select-Object -First 3) -join "`n  "
+    $p = [pscustomobject]@{ image = Format-STOneLine $Incident.process.image 400 }; $r = $Incident.response
+    $what = (@($Incident.targets) | Select-Object -First 3 | ForEach-Object { Format-STOneLine $_ 400 }) -join "`n  "
     $b = if ([string](Get-Prop $Incident 'kind') -like 'browser-*') { Get-Prop $Incident 'browser' } else { $null }
     $lead = if ($b) { 'A program is getting at your cookies and passwords through your browser:' } elseif ((Get-Prop $Incident 'kind') -eq 'session-copy') { 'A program was started on a COPY of your Telegram session (whoever runs it is logged in as you):' } else { 'A program read your saved passwords or session data:' }
     $report = if (@($Incident.desktopCopies | Where-Object { $_.ok }).Count) { "the report in '$(Get-STReportFolderName)' (the shortcut on your Desktop):`n  $(Split-Path -Leaf $Incident.reportBase).txt" } else { "the report in %ProgramData%\SpyCut\reports ($(Split-Path -Leaf $Incident.reportBase).txt)" }
@@ -1464,6 +1483,8 @@ function Write-STSystemAlert {
         -BoxExtra, -BoxMinutes: for the alerts of SelfDefense.psm1, which remembers the sign itself.
     #>
     param([Parameter(Mandatory)][string]$Title, [string[]]$Details = @(), [switch]$Health, [switch]$NoBox, [string]$Signal, [string]$Kind, [string[]]$Advice, [string]$BoxExtra, [int]$BoxMinutes = 60)
+    # Names of files, tasks and programs are in there, chosen by whoever made them: one line each, no tricks with the text.
+    $Title = Format-STOneLine $Title 1000; $Details = @($Details | ForEach-Object { Format-STOneLine $_ 4000 })
     if ($Signal) { $Kind = "tamper-$Signal"; Add-STTamperSignal -Kind $Kind -Cause $Signal }
     $base = Get-STNewReportBase ([datetime]::UtcNow)
     $txt = "$base.txt"
@@ -1477,7 +1498,7 @@ function Write-STSystemAlert {
                        'Run a full Microsoft Defender Offline scan. Reinstall SpyCut afterwards.') }) +
             $(if ($Kind) { @('', "Kind: $Kind") } else { @() })
     $text = $body -join "`r`n"
-    [IO.File]::WriteAllText($txt, $text, (New-Object Text.UTF8Encoding($true)))
+    Write-STAtomicText -Path $txt -Text $text -Encoding (New-Object Text.UTF8Encoding($true))
     Write-STLog ALERT "$Title $(($Details -join '; '))"
     Write-STEventLogEntry -Id 3100 -Type Error -Message ("$Title`r`n" + ($Details -join "`r`n"))
     if ($script:DesktopEnabled) {

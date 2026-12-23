@@ -28,7 +28,7 @@ namespace SpyCut.Core
     {
         public const uint GENERIC_READ = 0x80000000, FILE_READ_ATTRIBUTES = 0x80;
         const uint SHARE_ALL = 7, OPEN_EXISTING = 3, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
-        public const int NotFound = 2, NoPath = 3, AccessDenied = 5, SharingViolation = 32;
+        public const int NotFound = 2, NoPath = 3, AccessDenied = 5, SharingViolation = 32, ElsewhereError = 53;      // 53: "the network path was not found"
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
@@ -42,18 +42,50 @@ namespace SpyCut.Core
             public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         }
 
+        static bool Sep(char c) { return c == '\\' || c == '/'; }
+
+        /// <summary>
+        /// Does this name lead off the drives of this PC: a server in any spelling (\\host\share, //host/share, \\?\UNC\host,
+        /// \\?\GLOBALROOT\...), a pipe or a device? Names out of events, command lines and logs are untrusted, and Windows
+        /// signs in to a server with the account of the PC as soon as SYSTEM asks for a file there. Only text is looked at.
+        /// </summary>
+        public static bool IsElsewhere(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (path.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)) return true;      // PathNorm turned every drive it knows into X:\
+            if (path.Length < 2 || !Sep(path[0]) || !Sep(path[1])) return false;
+            if (path.Length < 5 || (path[2] != '?' && path[2] != '.') || !Sep(path[3])) return true;
+            string rest = path.Substring(4);
+            foreach (var part in rest.Split('\\', '/')) if (part == "..") return true;               // \\.\C:\..\UNC\host is a server again
+            if (rest.Length > 2 && rest[1] == ':' && Sep(rest[2])) return false;
+            Guid g; int end = rest.IndexOf('}');
+            return !(rest.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase) && end > 0 && rest.Length > end + 1 && Sep(rest[end + 1]) && Guid.TryParse(rest.Substring(6, end - 5), out g));
+        }
+
+        /// <summary>This thread may open files on a server: only for a file the user picked (a recording), never for a name out of an event.</summary>
+        [ThreadStatic] public static bool AllowElsewhere;
+
         static readonly bool _backup = Privileges.Enable("SeBackupPrivilege");
         /// <summary>True if permissions do not matter to this process: it runs as SYSTEM or as an elevated administrator.</summary>
         public static bool ReadsEverything { get { return _backup; } }
 
         /// <summary>
         /// Opens a file or folder. The handle is invalid on failure, error = Win32 code. followLinks = false opens a link
-        /// itself, not what it points to.
+        /// itself, not what it points to. A name that leads off this PC is refused before Windows sees it.
         /// </summary>
         public static SafeFileHandle Open(string path, uint access, bool followLinks, out int error)
         {
             bool dummy = _backup;                          // the privilege is on before the first open
+            if (IsElsewhere(path) && !AllowElsewhere) { error = ElsewhereError; return new SafeFileHandle(new IntPtr(-1), true); }
             var h = CreateFileW(path, access, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (followLinks ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), IntPtr.Zero);
+            error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+            return h;
+        }
+
+        /// <summary>A handle for questions about a whole drive ("C:"): of the drive itself (administrators), or of its root folder.</summary>
+        internal static SafeFileHandle OpenDrive(string drive, bool itself, out int error)
+        {
+            var h = CreateFileW(itself ? @"\\.\" + drive : drive + "\\", itself ? GENERIC_READ : 0x20 | FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, itself ? 0 : FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);      // 0x20 = FILE_TRAVERSE
             error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
             return h;
         }

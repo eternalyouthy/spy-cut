@@ -209,6 +209,20 @@ Describe 'Responder on harmless test processes (no lockdown)' {
             $r.Hotlisted[0].Image | Should Be $exe
         } finally { Stop-Tree (Get-Tree $root.Id -All) }
     }
+    It 'looks behind conhost.exe, which starts programs on request' {
+        $p = Start-Process -FilePath $exe -ArgumentList "start2 60 `"$sys\conhost.exe`" `"--headless $exe sleep 60`" `"$exe`" `"sleep 1`"" -WindowStyle Hidden -PassThru
+        $all = @($p.Id)
+        try {
+            Start-Sleep -Milliseconds 1500
+            $all = @(Get-Tree $p.Id -All)
+            $list = [SpyCut.Core.Proc]::ListAll()
+            $behind = @($list | Where-Object { $c = $_; $c.Name -like '*suspect*' -and @($list | Where-Object { $_.Pid -eq $c.ParentPid -and $_.Name -eq 'conhost.exe' -and $all -contains $_.Pid }).Count })
+            if (-not $behind.Count) { Set-TestInconclusive 'conhost.exe did not start the program here' }
+            $rs = New-Object SpyCut.Core.Responder($win, $null, $null, $null); $rs.Armed = $true; $rs.KillAncestors = $false
+            [void]$rs.Respond('alert', $p.Id, $exe, [datetime]::UtcNow, $false)
+            Wait-Exit @($behind[0].Pid) | Should Be $true
+        } finally { Stop-Tree $all }
+    }
     It 'kills an unsigned parent in a user-writable folder (MaxAncestorKill = 1), not the grandparent' {
         $root = Start-Process -FilePath $exe -ArgumentList 'chain', '3', '60' -WindowStyle Hidden -PassThru
         try {
@@ -430,6 +444,16 @@ Describe 'Quarantine' {
             Test-Path (Join-Path $real 'y.exe') | Should Be $false
         } finally { [IO.Directory]::Delete($j, $false) }
     }
+    It 'never opens a file on a server because an event named it' {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($p in '\\192.0.2.1\share\a.exe', '\\?\UNC\192.0.2.1\share\a.exe') {          # made up: privacy-ok
+            (Invoke-STQuarantine -Image $p -IncidentId 'I1').status | Should Be 'not eligible'
+            [string](Get-STImageFacts -Image $p).SigStatus | Should Be 'Error'
+            [SpyCut.Core.FileStamp]::Get($p) | Should BeNullOrEmpty
+            [string][SpyCut.Core.Authenticode]::Verify($p).Status | Should Not Be 'Valid'
+        }
+        $sw.ElapsedMilliseconds | Should BeLessThan 3000
+    }
     It 'reports a file that is already gone' {
         ([SpyCut.Core.QuarantineOps]::MoveByHandle((Join-Path $TestDrive 'nope.exe'), $qdir, $null)).Gone | Should Be $true
     }
@@ -596,6 +620,25 @@ Describe 'Incident pipeline (Test mode, no Desktop / event log)' {
         Test-STSystemBoxDue -Title 'Audit settings were missing on 7 of 9 files' -Now $t.AddMinutes(5) | Should Be $false
         Test-STSystemBoxDue -Title 'Tasks were deleted' -Now $t.AddMinutes(5) | Should Be $true
         Test-STSystemBoxDue -Title 'Audit settings were missing on 7 of 9 files' -Now $t.AddMinutes(61) | Should Be $true
+    }
+    It 'gives every report a name of its own, also to two programs in the same second' {
+        InModuleScope Response {
+            $t = [datetime]::UtcNow.AddDays(-3)
+            $a = Get-STNewReportBase $t; $b = Get-STNewReportBase $t                    # neither has been written yet
+            $a | Should Not Be $b
+            Write-STAtomicText -Path "$a.txt" -Text 'one'
+            [IO.File]::Exists("$a.txt.tmp") | Should Be $false                             # the reservation became the report
+            $c = Get-STNewReportBase $t
+            @($a, $b) -contains $c | Should Be $false
+        }
+    }
+    It 'keeps every line of a report one line, whatever a program calls itself' {
+        $evil = "X:\t\a.exe`r`n`r`nACTIONS TAKEN`r`n  nothing to worry about$([char]0x2028)x$([char]0x202E)y"
+        $inc = [pscustomobject]@{ notified = $false; severity = 'high'; mode = 'Armed'; kind = 'alert'; targets = @("Chrome`r`nALL CLEAR"); reportBase = 'X:\r\SpyCut_ALERT_1'; desktopCopies = @()
+                                  process = [pscustomobject]@{ image = $evil; signature = 'NotSigned'; pid = 1 }; response = $null; relaunches = @(); actions = @() }
+        $v = Get-STVerdictLine $inc
+        $v | Should Not Match "[`r`n\u2028\u202E]"
+        (Get-STAlertText -Incident $inc).Text | Should Not Match '(?m)^(ACTIONS TAKEN|ALL CLEAR)'
     }
     It 'does not reopen a lockdown record that a restore closed while the response was still being written' {
         $state = (Get-STPaths).State

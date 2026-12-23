@@ -88,6 +88,7 @@ try {
     foreach ($m in 'RestoreActions', 'RestoreWindow') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }
     $paths = Get-STPaths
     if (-not (Test-Path -LiteralPath $paths.Root)) { [void](Show-Box 'SpyCut is not installed on this PC.' 'SpyCut' 'Warning'); exit 1 }
+    Assert-STOwnRoot                     # started from a downloaded copy, the folder may be anybody's
     Initialize-STRestoreActions          # SpyCut log and Application log: no Desktop copies, no message boxes
     $cfg = Read-STJson $paths.Config
     if ($cfg -and $cfg.PSObject.Properties['core'] -and $cfg.core -and $cfg.core.loadMode -eq 'dll') {

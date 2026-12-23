@@ -248,6 +248,41 @@ namespace SpyCut.Core
             try { return CommandLineOf(h); } finally { CloseHandle(h); }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr h, IntPtr address, byte[] buf, IntPtr size, out IntPtr read);
+
+        static byte[] ReadAt(IntPtr h, long address, int size)
+        {
+            var b = new byte[size]; IntPtr n;
+            return address != 0 && ReadProcessMemory(h, new IntPtr(address), b, new IntPtr(size), out n) && n.ToInt64() == size ? b : null;
+        }
+
+        /// <summary>
+        /// The current folder of a process (its 64-bit process parameters; a 32-bit program has them too), or null. Only if
+        /// it is still the program that was meant: the ID may belong to another one by now.
+        /// </summary>
+        public static string CurrentDirectoryOf(int pid, string image)
+        {
+            if (IntPtr.Size != 8) return null;
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0400 | 0x0010, false, pid);       // + PROCESS_QUERY_INFORMATION, PROCESS_VM_READ
+            if (h == IntPtr.Zero) return null;
+            int sz = Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), ret;
+            IntPtr buf = Marshal.AllocHGlobal(sz);
+            try
+            {
+                if (!string.Equals(PathNorm.Normalize(ImageOf(h)), PathNorm.Normalize(image), StringComparison.OrdinalIgnoreCase)) return null;
+                if (NtQueryInformationProcess(h, 0, buf, sz, out ret) != 0) return null;
+                var pbi = (PROCESS_BASIC_INFORMATION)Marshal.PtrToStructure(buf, typeof(PROCESS_BASIC_INFORMATION));
+                var b = ReadAt(h, pbi.PebBaseAddress.ToInt64() + 0x20, 8);                    // PEB.ProcessParameters
+                if (b != null) b = ReadAt(h, BitConverter.ToInt64(b, 0) + 0x38, 16);          // .CurrentDirectory.DosPath: length, maximum, text
+                if (b == null) return null;
+                int len = BitConverter.ToUInt16(b, 0);
+                b = len > 0 ? ReadAt(h, BitConverter.ToInt64(b, 8), len & ~1) : null;
+                return b != null ? Encoding.Unicode.GetString(b) : null;
+            }
+            catch { return null; }
+            finally { Marshal.FreeHGlobal(buf); CloseHandle(h); }
+        }
+
         /// <summary>Image, command line, creation time and up to 5 ancestors (PID reuse checked by creation time).</summary>
         public static ProcSnapshot Snapshot(int pid)
         {
@@ -497,6 +532,48 @@ namespace SpyCut.Core
         /// <summary>"volume:fileId:usn"; null if the file cannot be opened.</summary>
         public static string Get(string path) { return Read(path, true); }
 
+        const uint FSCTL_QUERY_USN_JOURNAL = 0x000900F4, FSCTL_READ_USN_JOURNAL = 0x000900BB, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL = 0x000903AB;
+
+        /// <summary>
+        /// When NTFS last noted a change of this file: created, renamed, given new content, closed after writing. From the
+        /// change journal, because a user can set every time in the file itself. A file that stays open gets one note per kind
+        /// of change, not one per write. null = no journal, no such file, or the note is gone from the journal.
+        /// </summary>
+        public static DateTime? ChangedUtc(string path)
+        {
+            if (!Policy.IsLocalPath(path)) return null;
+            try
+            {
+                string s = Read(path, true); if (s == null) return null;
+                string[] p = s.Split(':');
+                long usn = Convert.ToInt64(p[2], 16); if (usn == 0) return null;
+                // Reading the journal as such takes a handle of the drive, which only an administrator gets. The other request
+                // is for everyone and shows only files the caller may see.
+                int err, n; string drive = path.Substring(0, 2);
+                foreach (bool admin in new[] { true, false })
+                    using (var v = AnyFile.OpenDrive(drive, admin, out err))
+                    {
+                        if (v.IsInvalid) continue;
+                        var q = new byte[80];
+                        if (!DeviceIoControl(v, FSCTL_QUERY_USN_JOURNAL, IntPtr.Zero, 0, q, q.Length, out n, IntPtr.Zero) || n < 56) continue;
+                        IntPtr ask = Marshal.AllocHGlobal(40);                 // READ_USN_JOURNAL_DATA_V0
+                        try
+                        {
+                            Marshal.WriteInt64(ask, 0, usn); Marshal.WriteInt32(ask, 8, -1); Marshal.WriteInt32(ask, 12, 0);
+                            Marshal.WriteInt64(ask, 16, 0); Marshal.WriteInt64(ask, 24, 0); Marshal.WriteInt64(ask, 32, BitConverter.ToInt64(q, 0));
+                            var buf = new byte[4096];
+                            if (!DeviceIoControl(v, admin ? FSCTL_READ_USN_JOURNAL : FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, ask, 40, buf, buf.Length, out n, IntPtr.Zero) || n < 8 + 60) continue;
+                            // The next USN, then the records. Version 2: file 8, folder 16, USN 24, time 32.
+                            if (BitConverter.ToUInt16(buf, 8 + 4) != 2 || BitConverter.ToInt64(buf, 8 + 24) != usn || BitConverter.ToInt64(buf, 8 + 8).ToString("X16") != p[1]) continue;
+                            return DateTime.FromFileTimeUtc(BitConverter.ToInt64(buf, 8 + 32));
+                        }
+                        finally { Marshal.FreeHGlobal(ask); }
+                    }
+            }
+            catch { }
+            return null;
+        }
+
         /// <summary>True if both paths lead to the same file (hard link, or one of them through a junction).</summary>
         public static bool SameFile(string a, string b)
         {
@@ -609,6 +686,7 @@ namespace SpyCut.Core
         /// <summary>Same rule as Test-STUserWritable: file or its folder modifiable by a non-admin principal.</summary>
         public static bool IsUserWritable(string path)
         {
+            if (AnyFile.IsElsewhere(path)) return true;            // on a server: anybody may be able to change it, and nobody asks there
             try
             {
                 if (CheckOne(File.GetAccessControl(path), false)) return true;
@@ -681,21 +759,34 @@ namespace SpyCut.Core
         }
 
         /// <summary>
-        /// Canonical DOS form of a path from an event: maps NT device paths, strips \\?\ prefixes
+        /// \Device\Mup\host\share\x, also with the parts of a mapped drive (\;LanmanRedirector\;Z:0123\), as \\host\share\x: the
+        /// form QueryFullProcessImageName gives. Two spellings of one program would look like a reused process ID.
+        /// </summary>
+        static string FromServer(string p)
+        {
+            string rest = null;
+            foreach (var dev in new[] { @"\Device\Mup\", @"\Device\LanmanRedirector\" }) if (p.StartsWith(dev, StringComparison.OrdinalIgnoreCase)) rest = p.Substring(dev.Length);
+            if (rest == null) return null;
+            while (rest.StartsWith(";", StringComparison.Ordinal)) { int i = rest.IndexOf('\\'); if (i < 0) return null; rest = rest.Substring(i + 1); }
+            return rest.Length > 0 ? @"\\" + rest : null;
+        }
+
+        /// <summary>
+        /// Canonical DOS form of a path from an event: maps NT device paths, strips \\?\ and \\.\ prefixes
         /// and expands 8.3 short names (so an alias cannot dodge the target list).
         /// </summary>
         public static string Normalize(string p)
         {
             if (string.IsNullOrEmpty(p)) return p;
             if (p.StartsWith(@"\??\")) p = p.Substring(4);
-            else if (p.StartsWith(@"\\?\") && p.Length > 6 && p[5] == ':') p = p.Substring(4);
+            else if ((p.StartsWith(@"\\?\") || p.StartsWith(@"\\.\")) && p.Length > 6 && p[5] == ':' && (p[6] == '\\' || p[6] == '/')) p = p.Substring(4);
             if (p.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase))
             {
                 string dos = FromDevice(p);
                 if (dos == null && DateTime.UtcNow.Ticks - System.Threading.Interlocked.Read(ref _lastRefresh) > 5 * TimeSpan.TicksPerSecond) { Refresh(); dos = FromDevice(p); }
-                if (dos != null) p = dos;
+                p = dos ?? FromServer(p) ?? p;
             }
-            if (p.IndexOf('~') >= 0)
+            if (p.IndexOf('~') >= 0 && !AnyFile.IsElsewhere(p))      // asking for the long name opens the path
             {
                 var sb = new StringBuilder(1024);
                 int n = GetLongPathName(p, sb, sb.Capacity);

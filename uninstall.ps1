@@ -13,7 +13,8 @@
     (quarantined files included). Works on a partial install.
 
 .PARAMETER KeepReports
-    Keep %ProgramData%\SpyCut\reports (alert reports); everything else is removed.
+    Keep the alert reports (%ProgramData%\SpyCut\reports and user-reports) and the recordings of programs (recordings);
+    everything else is removed.
 #>
 [CmdletBinding()]
 param([switch]$KeepReports)
@@ -32,8 +33,16 @@ if ((Test-Path -LiteralPath $paths.Root) -and (Test-STPathUnder $here $paths.Roo
     throw "Run uninstall.ps1 from the repository checkout, not from $($paths.Root)."
 }
 
+# A folder somebody else could write to: what it says about adapters, files and audit settings must not be acted on.
+$distrust = Get-STRootDistrust $paths.Root
+$known = -not $distrust
+if (-not $known) {
+    Write-Host "The folder $($paths.Root) cannot be trusted: $distrust. Nothing in it is read, and it is not deleted." -ForegroundColor Yellow
+    $problems.Add("$($paths.Root) cannot be trusted ($distrust): it was left as it is. What SpyCut had changed according to its notes there (audit settings, network adapters turned off by a lockdown, blocked files) was NOT put back. If SpyCut was installed, run install.ps1 and then uninstall.ps1 again; delete the folder yourself if you do not need it.")
+}
+
 Step 'Stopping and removing scheduled tasks'
-Set-STStopReason uninstall
+if ($known) { Set-STStopReason uninstall }
 try { Unregister-STTasks } catch { $problems.Add("tasks: $_") }
 Start-Sleep -Seconds 1
 
@@ -41,15 +50,17 @@ Step 'Removing the status icon'
 try { [void](Stop-STTray); Remove-STTraySettings } catch { $problems.Add("status icon: $_") }
 
 $state = $null
-if (Test-Path -LiteralPath $paths.State) { try { $state = Read-STJson $paths.State } catch { $problems.Add("state.json unreadable: $_") } }
+if ($known -and (Test-Path -LiteralPath $paths.State)) { try { $state = Read-STJson $paths.State } catch { $problems.Add("state.json unreadable: $_") } }
 
 Step 'Resuming processes a watcher may have left suspended'
 try {
     Import-STCore
-    $ledger = Join-Path $paths.Data 'suspended.txt'
-    $p = New-Object SpyCut.Core.Pump($null, $ledger, (Get-STMachineFolders).SystemRoot)
-    $n = $p.ResumeFromLedger()
-    if ($n) { Write-Host "  resumed $n process(es)" }
+    if ($known) {
+        $ledger = Join-Path $paths.Data 'suspended.txt'
+        $p = New-Object SpyCut.Core.Pump($null, $ledger, (Get-STMachineFolders).SystemRoot)
+        $n = $p.ResumeFromLedger()
+        if ($n) { Write-Host "  resumed $n process(es)" }
+    }
 } catch { $problems.Add("ledger: $_") }
 
 Step 'Stopping the network accounting trace'
@@ -82,7 +93,7 @@ try {
         foreach ($l in @(Restore-STFirewallProfiles -Profiles ([int[]]@($state.lockdown.profilesTurnedOn)))) { Write-Host "  $l" }
     }
     # The list of adapters a lockdown turned off is lost with state.json: SpyCut must not leave with the PC offline.
-    if ($state -or (Test-Path -LiteralPath $paths.Root)) {
+    if ($state -or ($known -and (Test-Path -LiteralPath $paths.Root))) {
         foreach ($l in @(Restore-STAdapters -Records @(Get-STLostAdapters -State $state))) { Write-Host "  $l (the list of what a lockdown had turned off was lost, so every adapter that was off is on again)" }
     }
     $n = Remove-STFirewallRules
@@ -95,7 +106,7 @@ try {
 
 Step 'Removing the Restore shortcut from the Desktops'
 try {
-    $cfg = $null; try { $cfg = Read-STJson $paths.Config } catch { }
+    $cfg = $null; if ($known) { try { $cfg = Read-STJson $paths.Config } catch { } }
     $name = if ($cfg -and $cfg.PSObject.Properties['response'] -and $cfg.response -and $cfg.response.PSObject.Properties['restoreShortcut']) { [string]$cfg.response.restoreShortcut } else { $null }
     $recs = if ($state -and $state.PSObject.Properties['restoreShortcuts']) { @($state.restoreShortcuts) } else { @() }
     $out = @(Remove-STRestoreShortcuts -Records $recs -Name $(if (Test-STShortcutName $name) { $name } else { $null }))
@@ -126,7 +137,7 @@ if ($state -and $state.PSObject.Properties['quarantine'] -and @($state.quarantin
 
 # The list of armed files was lost (now or once before): everything discovery would arm counts as armed by us.
 $armed = @(if ($state -and $state.PSObject.Properties['armed']) { $state.armed })
-if (-not $state -or (Test-STStateRecovered $state)) {
+if ($known -and (-not $state -or (Test-STStateRecovered $state))) {
     try {
         $c = Read-STJson $paths.Config
         if ($c -and $c.discovery) { foreach ($t in (Get-STDesiredTargets $c)) { $t | Add-Member -NotePropertyName preexisting -NotePropertyValue $false; $armed += $t } }
@@ -161,7 +172,7 @@ if ($state) {
     }
 }
 
-if (Test-Path -LiteralPath $paths.Root) {
+if ($known -and (Test-Path -LiteralPath $paths.Root)) {
     Step "Deleting $($paths.Root)$(if ($KeepReports) { ' (keeping reports)' })"
     if (Test-STReparseChain $paths.Root) { throw "Refusing to delete: $($paths.Root) is a junction/symlink." }
     for ($try = 0; $try -lt 5; $try++) {

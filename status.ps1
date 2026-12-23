@@ -8,10 +8,13 @@
 param([int]$Reports = 5)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-foreach ($m in 'Common', 'Arming', 'Engine', 'Lockdown', 'Learning', 'SelfDefense') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
+foreach ($m in 'Common', 'Arming', 'Engine', 'Lockdown', 'Learning', 'SelfDefense', 'Restore') { Import-Module (Join-Path $PSScriptRoot "src\$m.psm1") -Force -DisableNameChecking }
 if (-not (Test-STAdmin)) { throw 'status.ps1 needs an elevated prompt.' }
 
 $paths = Get-STPaths
+Assert-STOwnRoot
+# Paths and names below were chosen by the programs they belong to.
+function Show([string]$Text, [int]$Max = 400) { return ((ConvertTo-STDisplayText $Text $Max) -replace '[\r\n\t]+', ' ') }
 $cfg = Read-STJson $paths.Config
 if (-not $cfg) { Write-Host 'SpyCut is not installed.'; return }
 $state = $null
@@ -37,7 +40,8 @@ if ($learn) {
     $lp = Get-STLearningProgress $learn
     if ([string]$cfg.mode -eq 'Learn') { Write-Host ("  learning: day {0:N1}, {1} program(s) waiting for your review{2}" -f $lp.Days, $lp.Open, $(if ($lp.Due) { ': REVIEW DUE (Restore window > Review learned programs)' } else { " ($($lp.Reason))" })) -ForegroundColor $(if ($lp.Due) { 'Yellow' } else { 'Gray' }) }
     elseif ($lp.Open) { Write-Host "  learning: ended; $($lp.Open) recorded program(s) were never reviewed (Restore window > Review learned programs)" -ForegroundColor Yellow }
-    foreach ($c in @($learn.candidates | Where-Object { -not $_.skippedUtc } | Select-Object -First 10)) { Write-Host "    $($c.image)  [$($c.signer)]  reads $(@($c.apps | ForEach-Object { $_.name }) -join ', ') ($($c.count)x)" }
+    if ($learn.PSObject.Properties['dropped'] -and $learn.dropped) { Write-Host '  learning: the list is full; further programs that read your data were not recorded. Review it to make room.' -ForegroundColor Yellow }
+    foreach ($c in @($learn.candidates | Where-Object { -not $_.skippedUtc } | Select-Object -First 10)) { Write-Host "    $(Show $c.image)  [$(Show $c.signer)]  reads $(@($c.apps | ForEach-Object { $_.name }) -join ', ') ($($c.count)x)" }
 }
 $au = Get-STAuditStatus
 Write-Host ("  auditing: File System {0}, Process Creation {1}, command lines {2}" -f $(if ($au.FileSystem) { 'on' } else { 'OFF' }), $(if ($au.ProcessCreation) { 'on' } else { 'OFF' }), $(if ($au.CommandLine) { 'on' } else { 'OFF' }))
@@ -58,11 +62,11 @@ if ($hb -and $hb.PSObject.Properties['lockdownGuard'] -and $hb.lockdownGuard) {
 }
 if (Test-STLockdownActive $state) {
     Write-Host ("  NETWORK LOCKDOWN ACTIVE since {0} (method {1}, incident {2})" -f $state.lockdown.startedUtc, $state.lockdown.method, $state.lockdown.incidentId) -ForegroundColor Red
-    if ($state.PSObject.Properties['hotlist']) { foreach ($h in @($state.hotlist)) { Write-Host "    hotlisted: $($h.image) (relaunches: $($h.relaunches))" } }
+    if ($state.PSObject.Properties['hotlist']) { foreach ($h in @($state.hotlist)) { Write-Host "    hotlisted: $(Show $h.image) (relaunches: $($h.relaunches))" } }
 }
 if ($state -and $state.PSObject.Properties['quarantine'] -and @($state.quarantine).Count) {
     Write-Host ("  quarantined files: {0}" -f @($state.quarantine).Count)
-    foreach ($q in @($state.quarantine) | Select-Object -Last 5) { Write-Host "    $($q.status): $($q.originalPath)" }
+    foreach ($q in @($state.quarantine) | Select-Object -Last 5) { Write-Host "    $($q.status): $(Show $q.originalPath)" }
 }
 Write-Host ("  Security log max size: {0} MB" -f [math]::Round((Get-STSecurityLogMaxBytes) / 1MB))
 if ($state) {
@@ -90,10 +94,9 @@ if ($hb) {
     if ($hb.lastError) { Write-Host "  last error: $($hb.lastError)" -ForegroundColor Yellow }
 } else { Write-Host 'No watcher heartbeat yet.' -ForegroundColor Yellow }
 
-$rep = @(Get-ChildItem -LiteralPath $paths.Reports -Filter 'SpyCut_ALERT_*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First $Reports)
+$rep = @(Get-STAlertHistory -Max $Reports)
 Write-Host "Recent reports ($($rep.Count)):" -ForegroundColor Cyan
 foreach ($r in $rep) {
-    $line = (Get-Content -LiteralPath $r.FullName -TotalCount 5 | Select-Object -Last 1).Trim()
-    Write-Host "  $($r.Name)"
-    Write-Host "    $line"
+    Write-Host "  $($r.id).txt"
+    Write-Host "    $(Show $(if ($r.error) { $r.error } else { $r.verdict }) 1000)"
 }

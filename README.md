@@ -15,7 +15,7 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.2. All planned functions are there, the long tests on real PCs are not finished.**
+> **Status: version 1.2.1. All planned functions are there, the long tests on real PCs are not finished.**
 > A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
 > choose so): **unknown unsigned programs and scripts are killed and the network is cut from the
 > first minute.** To only watch, install with `-Mode Test`.
@@ -80,6 +80,7 @@ not replace it.
     tools and the like, but it cannot know every program that can be misused.
   * **Files encrypted with Windows (EFS)** cannot be read by SpyCut. An encrypted copy of a browser profile or a Telegram session is therefore not recognised as
     a copy.
+  * **Programs on a network share** are never opened by SpyCut, so they cannot be checked, learned or whitelisted.
   * **Relaunch window:** Windows reports a new process slightly after it starts, so a
     restarted stealer can run for a fraction of a second before it is killed. The network
     is already off by then.

@@ -32,10 +32,10 @@ $script:Words = @(
 function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
 
 function ConvertTo-STDisplayText {
-    <# Untrusted text for the UI: control characters removed, length capped. #>
+    <# Untrusted text for the UI: control and text-direction characters (they can make "exe.txt" out of "txt.exe") removed, length capped. #>
     param([AllowNull()][string]$Text, [int]$Max = 2000)
     if ($null -eq $Text) { return '' }
-    $t = [regex]::Replace($Text, '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '?')
+    $t = [regex]::Replace($Text, '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\p{Cf}\p{Zl}\p{Zp}]', '?')
     if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) + ' [...]' }
     return $t
 }
@@ -354,8 +354,14 @@ function Get-STAlertHistory {
     $out = @()
     # The watcher may be rewriting a report right now: its .json is then missing from the listing for a moment.
     # So the listing only gives the names; whether there is a .json is decided by reading it.
-    $ids = @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*' -File -ErrorAction SilentlyContinue |
-             ForEach-Object { if ($_.Name -match '^(SpyCut_ALERT_.+?)\.(json|txt)(\.tmp)?$') { $Matches[1] } } | Sort-Object -Unique -Descending | Select-Object -First $Max)
+    # Newest first by when the report was made: the name holds the local time, which is an hour behind itself once a year.
+    $born = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $ReportsDir -Filter 'SpyCut_ALERT_*' -File -ErrorAction SilentlyContinue)) {
+        if ($f.Name -notmatch '^(SpyCut_ALERT_.+?)\.(json|txt)(\.tmp)?$') { continue }
+        $n = $Matches[1]; $at = $f.CreationTimeUtc
+        if (-not $born.ContainsKey($n) -or $at -lt $born[$n]) { $born[$n] = $at }
+    }
+    $ids = @($born.GetEnumerator() | Sort-Object @{ e = { $_.Value }; Descending = $true }, @{ e = { $_.Key }; Descending = $true } | Select-Object -First $Max | ForEach-Object { $_.Key })
     foreach ($id in $ids) {
         $jsonPath = Join-Path $ReportsDir "$id.json"
         $text = $null; $readError = $null
@@ -391,6 +397,18 @@ function Get-STAlertHistory {
         $out += [pscustomobject]$rec
     }
     return $out
+}
+
+function Get-STNewestReportFile {
+    <# Path of the report that was made last, or $null. Not by name: that holds the local time, and once a year an hour comes twice. #>
+    param([string]$Dir = (Get-STPaths).Reports)
+    if (-not [IO.Directory]::Exists($Dir)) { return $null }
+    $best = $null
+    foreach ($f in (New-Object IO.DirectoryInfo $Dir).GetFiles('SpyCut_ALERT_*.txt')) {
+        if (-not $best -or $f.CreationTimeUtc -gt $best.CreationTimeUtc -or ($f.CreationTimeUtc -eq $best.CreationTimeUtc -and $f.Name -gt $best.Name)) { $best = $f }
+    }
+    if ($best) { return $best.FullName }
+    return $null
 }
 
 function Get-STQuarantineList {
@@ -570,7 +588,7 @@ function Format-STRestoreDecisionText {
     param([Parameter(Mandatory)]$Decision)
     $lines = @('', ('-' * 78), "DECISION (Restore window), $([datetime]::Parse($Decision.utc, $null, 'RoundtripKind').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))",
                "  Action: $($Decision.action)", "  By:     $($Decision.by)")
-    foreach ($d in @($Decision.details)) { $lines += "  - $d" }
+    foreach ($d in @($Decision.details)) { $lines += "  - $((ConvertTo-STDisplayText ([string]$d)) -replace '[\r\n\t]+', ' ')" }
     return ($lines -join "`r`n") + "`r`n"
 }
 
@@ -861,6 +879,7 @@ function Add-STFalsePositiveWhitelist {
     param([Parameter(Mandatory)][string]$Image, [string]$IncidentId, [string]$Name, [switch]$Confirmed, [string[]]$Apps = @(),
           [string]$ExpectedSha256)       # the file the user was asked about; anything else now at that path is refused
     $paths = Get-STPaths
+    if (-not (Test-STLocalPath $Image)) { throw "not on a drive of this PC: $Image" }
     if (-not [IO.File]::Exists($Image)) { throw "file not found: $Image" }
     $fi = New-Object IO.FileInfo $Image
     $stamp = [SpyCut.Core.FileStamp]::Get($Image)
@@ -894,7 +913,7 @@ function Add-STFalsePositiveWhitelist {
 Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Set-STLinkRunAsFlag,
     Test-STLinkRunAsFlag, Test-STSameLink, Get-STDefaultShortcutName, New-STRestoreLinkBytes,
     Get-STReportsShortcutName, New-STFolderLinkBytes, Test-STOurReportsShortcut, Install-STReportShortcuts, Sync-STReportShortcutsForSessions, Remove-STReportShortcuts, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
-    Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
+    Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STNewestReportFile, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
     New-STUserWhitelistEntry, Add-STUserWhitelistEntry, Test-STSameWhitelistIdentity, Set-STStateRestored, Set-STQuarantineRecordRestored, Add-STRestoreDecision,
     New-STRestoreDecision, Format-STRestoreDecisionText, Add-STReportDecision, Invoke-STNetworkRestore, Remove-STPendingRenamePair, Get-STInheritedSddl,
     Remove-STPendingMove, Get-STQuarantineRestorePlan, Restore-STQuarantinedFile, Add-STFalsePositiveWhitelist

@@ -482,16 +482,7 @@ namespace SpyCut.Core
         {
             if (sig != null && sig.OriginalName == null)
             {
-                string o = null;
-                try
-                {
-                    // Windows looks the name up with an ordinary open: with changed permissions it would just come back empty.
-                    using (new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { }
-                    o = System.Diagnostics.FileVersionInfo.GetVersionInfo(image).OriginalFilename;
-                }
-                catch (UnauthorizedAccessException) { o = Policy.NameHidden; }
-                catch { }
-                sig.OriginalName = o ?? "";
+                sig.OriginalName = Policy.OriginalNameOf(image) ?? "";
             }
             return Policy.LearnVeto(image, sig, sig != null ? sig.OriginalName : null);
         }
@@ -547,7 +538,7 @@ namespace SpyCut.Core
                 EnsureSessionThread();
                 if (!_sessionJobs.TryAdd(e)) { Interlocked.Increment(ref Overflow); LastError = "session-copy queue full"; }
             }
-            if (e.Live && Browsers.IsBrowserName(img)) QueueBrowser(e);
+            if (e.Live && (Browsers.IsBrowserName(img) || Browsers.MayBeRenamed(e.ProcessId, e.CommandLine))) QueueBrowser(e);
             if (!e.Live || Hot.Count == 0) return;
             var hit = Hot.MatchExact(img, e.CommandLine);
             if (hit != null) { QueueRelaunch(e, hit, false); return; }
@@ -577,7 +568,7 @@ namespace SpyCut.Core
             {
                 try
                 {
-                    var hit = Sessions.Check(e.NewProcessName, e.CommandLine);
+                    var hit = Sessions.Check(e.NewProcessName, e.CommandLine, e.NewProcessId);
                     if (hit == null) continue;
                     Interlocked.Increment(ref SessionCopies);
                     var d = new Decision
@@ -685,7 +676,10 @@ namespace SpyCut.Core
                     if (c != null) { c.Key = r.Key; c.Utc = DateTime.UtcNow; if (c.CreatedTicks == 0 && r.Offender != null && r.Offender.CreatedUtc != default(DateTime)) c.CreatedTicks = r.Offender.CreatedUtc.Ticks; }
                     if (job.Suspended)
                     {
-                        if (r.Killed || !Responder.Armed || r.OffenderGone) LedgerRemove(e.ProcessId);   // else stays suspended, ledger resumes it on restart
+                        // Not armed (any more: the mode can change while the signature is being checked) means that nothing was
+                        // stopped, so it must run again. Armed and not killed: it stays suspended, the ledger resumes it on restart.
+                        if (r.Killed || r.OffenderGone) LedgerRemove(e.ProcessId);
+                        else if (!r.Armed) ResumeTracked(e.ProcessId);
                     }
                     TryEnqueue(new PumpItem { Type = job.Type, Event = e, Decision = job.Decision, Snapshot = r.Offender, Response = r, IncidentKey = r.Key,
                                               Message = job.Message ?? (job.Decision != null ? job.Decision.Reason : null) });
@@ -897,12 +891,20 @@ namespace SpyCut.Core
         {
             int pid = e.ProcessId;
             ProcSnapshot s;
-            if (_snaps.TryGetValue(pid, out s) && (DateTime.UtcNow - s.TakenUtc).TotalSeconds < 60) return s;
+            if (_snaps.TryGetValue(pid, out s) && (DateTime.UtcNow - s.TakenUtc).TotalSeconds < 60 && IsOf(s, e)) return s;
             s = Proc.Snapshot(pid);
             Map.FillSnapshot(s, e.ProcessName, e.TimeUtc);      // already exited: what its 4688 recorded
             if (_snaps.Count > 500) _snaps.Clear();
             _snaps[pid] = s;
             return s;
+        }
+
+        /// <summary>Is this a picture of the process the event is about, or of an earlier one with the same ID?</summary>
+        static bool IsOf(ProcSnapshot s, RawEvent e)
+        {
+            if (!string.Equals(PathNorm.Normalize(s.Image), PathNorm.Normalize(e.ProcessName), StringComparison.OrdinalIgnoreCase)) return false;
+            var now = Proc.GetCreationUtc(e.ProcessId);
+            return !now.HasValue || s.CreatedUtc == default(DateTime) || now.Value == s.CreatedUtc;
         }
 
         void Raise(string type, RawEvent e, Decision d, ProcSnapshot snap, bool held, string msg)

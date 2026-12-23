@@ -381,6 +381,7 @@ namespace SpyCut.Core
         public static RecProgram Look(string path)
         {
             var x = new RecProgram { Path = path };
+            if (AnyFile.IsElsewhere(path)) { x.UserWritable = true; x.Signature = "Error"; return x; }        // the program wrote it to a server: nobody asks there
             if (!File.Exists(path))
             {
                 x.Gone = true;
@@ -723,7 +724,7 @@ namespace SpyCut.Core
                 if (!seen.Add(r.Target)) continue;
                 try
                 {
-                    if (!File.Exists(r.Target)) continue;
+                    if (AnyFile.IsElsewhere(r.Target) || !File.Exists(r.Target)) continue;
                     using (var f = new FileStream(r.Target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) if (f.ReadByte() != 'M' || f.ReadByte() != 'Z') continue;
                     l.Add(r);
                 }

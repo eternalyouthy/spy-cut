@@ -266,6 +266,26 @@ Describe 'A folder that was waiting before the first install (D71)' {
         $j = Join-Path $TestDrive 'waiting-link'; $null = & cmd.exe /c mklink /J "$j" "$d"
         try { Get-STRootDistrust $j | Should Match 'junction'; Get-STRootDistrust "$j\x" | Should Match 'junction' } finally { [IO.Directory]::Delete($j, $false) }
     }
+    It 'stops a script before it reads anything' {
+        $d = Join-Path $TestDrive 'waiting2'; [void][IO.Directory]::CreateDirectory($d)
+        { Assert-STOwnRoot $d } | Should Throw 'cannot be trusted'
+        { Assert-STOwnRoot (Join-Path $TestDrive 'not there') } | Should Not Throw
+        # every script that somebody starts with administrator rights asks before its first look
+        foreach ($s in @('status.ps1', 'Read-STJson'), @('rediscover.ps1', 'Read-STJson'), @('src\Restore.ps1', 'Read-STJson'), @('uninstall.ps1', '\$paths\.State\b')) {
+            $t = [IO.File]::ReadAllText((Join-Path $repo $s[0])); $gate = [regex]::Match($t, '(?m)^\s*(\$distrust = Get-STRootDistrust|Assert-STOwnRoot)')
+            $gate.Success | Should Be $true
+            $gate.Index | Should BeLessThan ([regex]::Match($t, $s[1])).Index
+        }
+    }
+    It 'keeps the closed folders closed while the permissions are set again' -Skip:(-not $e2e) {
+        $root = Join-Path $TestDrive 'acl\SpyCut'; [void](Initialize-STInstallRoot -Path $root 3>$null); Set-STInstallAcl $root
+        [IO.File]::WriteAllText("$root\data\config.json", '{}')
+        $ps = [PowerShell]::Create(); $stop = [hashtable]::Synchronized(@{ On = $true; Open = 0; Looks = 0 })
+        [void]$ps.AddScript({ param($d, $s) while ($s.On) { $s.Looks++; if ([IO.Directory]::GetAccessControl($d).GetSecurityDescriptorSddlForm('Access') -match ';BU\)') { $s.Open++ } } }).AddArgument("$root\data").AddArgument($stop)
+        $a = $ps.BeginInvoke(); 1..3 | ForEach-Object { Set-STInstallAcl $root }; $stop.On = $false; [void]$ps.EndInvoke($a); $ps.Dispose()
+        $stop.Looks | Should BeGreaterThan 10; $stop.Open | Should Be 0
+        [IO.File]::ReadAllText("$root\data\config.json") | Should Be '{}'
+    }
     It 'is moved aside unread; a new one is closed from the start' -Skip:(-not $e2e) {
         $root = Join-Path $TestDrive 'pre\SpyCut'; [void][IO.Directory]::CreateDirectory("$root\data"); [IO.File]::WriteAllText("$root\data\config.json", '{"mode":"Test"}')
         $null = & icacls.exe $root /grant '*S-1-5-32-545:(OI)(CI)M' 2>&1

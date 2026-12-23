@@ -440,6 +440,24 @@ function Format-FTReport {
     return $o.ToArray()
 }
 
+function Get-FTRootDistrust {
+    <#
+        Why the install folder may be somebody else's, or $null. %ProgramData% lets every user create a folder "SpyCut"; its
+        modules would run here with full rights. Same rule as Get-STRootDistrust, which lives in those very modules.
+    #>
+    param([string]$Path = $SC)
+    if (-not [IO.Directory]::Exists($Path)) { return $null }
+    for ($p = $Path; $p; $p = [IO.Path]::GetDirectoryName($p)) { if ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) { return 'it is a junction or symbolic link, or lies behind one' } }
+    $admins = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-19', 'S-1-5-20', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    try { $acl = [IO.Directory]::GetAccessControl($Path) } catch { return 'its permissions cannot be read' }
+    if ($admins -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return 'it belongs to somebody else' }
+    foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($ace.AccessControlType -ne 'Allow' -or ($admins + 'S-1-3-0') -contains $ace.IdentityReference.Value) { continue }
+        if (([int]$ace.FileSystemRights) -band 0x500D0046) { return 'somebody else can write to it' }
+    }
+    return $null
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }        # dot-sourced by tests: functions only
 if ($PSCmdlet.ParameterSetName -eq 'None') { Get-Help $MyInvocation.MyCommand.Path -Detailed; return }
 
@@ -465,6 +483,7 @@ function Test-FTAdmin {
 
 function Import-FTSpyCut {
     <# The installed SpyCut modules (protected folder), never the repository copy: Sample runs as SYSTEM. #>
+    if (Get-FTRootDistrust) { return $false }
     foreach ($m in 'Common', 'Arming', 'Engine') {
         $f = Join-Path $scApp "$m.psm1"
         if (-not (Test-Path -LiteralPath $f)) { return $false }
@@ -578,7 +597,9 @@ function Invoke-FTSample {
     try { $s.bootUtc = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } catch { $prob.Add("boot: $_") }
 
     $cfgPath = Join-Path $SC 'data\config.json'
-    if ((Test-Path -LiteralPath $cfgPath) -and (Import-FTSpyCut)) {
+    $foreign = Get-FTRootDistrust
+    if ($foreign) { $prob.Add("the folder $SC cannot be trusted: $foreign") }
+    elseif ((Test-Path -LiteralPath $cfgPath) -and (Import-FTSpyCut)) {
         $s.installed = $true
         $cfg = $null; try { $cfg = Read-STJson $cfgPath; $s.mode = [string]$cfg.mode } catch { $prob.Add("config: $_") }
         try { if ($cfg -and $cfg.core -and $cfg.core.loadMode -eq 'dll') { Import-STCore -DllPath $cfg.core.dll -ExpectedSha256 $cfg.core.sha256 } else { Import-STCore } } catch { $prob.Add("core: $_") }
@@ -747,6 +768,8 @@ switch ($PSCmdlet.ParameterSetName) {
 
     'Start' {
         if (-not (Test-FTAdmin)) { throw 'Run elevated.' }
+        $foreign = Get-FTRootDistrust
+        if ($foreign) { throw "The folder $SC cannot be trusted: $foreign. Run install.ps1 again." }
         if (-not (Test-Path -LiteralPath (Join-Path $SC 'data\config.json'))) { throw 'SpyCut is not installed. Run: install.ps1 -Mode Test' }
         if (-not (Import-FTSpyCut)) { throw "SpyCut's installed modules are missing in $scApp. Reinstall." }
         $cfg = Read-STJson (Join-Path $SC 'data\config.json')

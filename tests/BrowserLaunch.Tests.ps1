@@ -112,6 +112,9 @@ Describe 'Whose profile a browser opens (synthetic profiles)' {
         Place "--user-data-dir=$(Join-Path $TestDrive 'nothing here')".Replace(' here', '') | Should Match '^Throwaway'
         Place '--user-data-dir=sub\folder' | Should Match '^Unknown'
         Place '--user-data-dir=\\server\share\p' | Should Match '^Unknown'                        # never opened
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($p in '\\?\UNC\192.0.2.1\share\p', '\\.\UNC\192.0.2.1\share\p', '\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\p', '//192.0.2.1/share/p') { Place "--user-data-dir=$p" | Should Match '^Unknown' }          # made up: privacy-ok
+        $sw.ElapsedMilliseconds | Should BeLessThan 2000
     }
     It 'does not take a profile it cannot read for a throwaway' {
         $locked = New-Profile (Join-Path $TestDrive 'Temp\locked') (New-Key 1)
@@ -187,6 +190,28 @@ Describe 'A browser start through the pump, the responder and the report (Test m
             (Get-STAlertText -Incident $inc).Text | Should Match 'through your browser'
             Test-STBrowserBoxDue $inc | Should Be $true
         } finally { try { $p.Kill() } catch { } }
+    }
+    It 'sees Chrome under another name, and nothing in a program that only takes the same options' {
+        # A version resource says what a program is; compiled here, nothing of Google in it.
+        $src = Join-Path $TestDrive 'named.cs'
+        $mk = { param($Name, $Out) [IO.File]::WriteAllText($src, 'class P { static void Main() { System.Threading.Thread.Sleep(60000); } }')
+            $cp = New-Object CodeDom.Compiler.CompilerParameters; $cp.GenerateExecutable = $true; $cp.OutputAssembly = Join-Path $TestDrive $Name
+            $r = (New-Object Microsoft.CSharp.CSharpCodeProvider).CompileAssemblyFromFile($cp, $src); if ($r.Errors.Count) { throw $r.Errors[0] }
+            [IO.File]::Move((Join-Path $TestDrive $Name), $Out) }
+        $hidden = Join-Path $TestDrive 'bin\update-helper.exe'; $app = Join-Path $TestDrive 'bin\editor.exe'
+        & $mk 'chrome.exe' $hidden; & $mk 'editor-orig.exe' $app                 # the compiler notes the first name as OriginalFilename
+        foreach ($case in @($hidden, $true), @($app, $false)) {
+            $p = Start-Process -FilePath $case[0] -WindowStyle Hidden -PassThru
+            try {
+                Start-Sleep -Milliseconds 300
+                $e = New-Object SpyCut.Core.RawEvent
+                $e.EventId = 4688; $e.RecordId = 9; $e.TimeUtc = [datetime]::UtcNow; $e.NewProcessId = $p.Id; $e.NewProcessName = $case[0]
+                $e.ProcessId = 4; $e.ParentProcessName = "$win\explorer.exe"; $e.CommandLine = "`"$($case[0])`" --user-data-dir=`"$copy`" --remote-debugging-port=9222 --headless"; $e.SubjectSid = $sid
+                $pump.Process($e)
+                $it = Wait-Item $(if ($case[1]) { 8000 } else { 1500 })
+                if ($case[1]) { $it.Type | Should Be 'browser-launch'; $it.Response.Offender.Pid | Should Be $p.Id } else { $it | Should Be $null }
+            } finally { try { $p.Kill() } catch { } }
+        }
     }
     It 'answers the script host that started it, not the browser' {
         $ps = Start-Process -FilePath (Join-Path $win 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru
@@ -279,6 +304,13 @@ Describe 'A browser start through the pump, the responder and the report (Test m
         $w.ClosedBefore('brave', [datetime]::UtcNow, 60, $null) | Should Be $null                                # still running
         $b.Kill(); $b.WaitForExit()
         $w.ClosedBefore('brave', [datetime]::UtcNow, 60, $null) | Should Match 'chrome\.exe was closed about \d s before'
+        $b = Start-Process -FilePath $chrome -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+        try {                                                                                                    # a script's browser on a folder of its own is not the user's
+            Start-Sleep -Milliseconds 300
+            $e.NewProcessId = $b.Id; $e.CommandLine = "chrome.exe --headless --user-data-dir=`"$own`""; $e.TimeUtc = [datetime]::UtcNow
+            [void]$w.CheckLaunch($e, $null, $filter)
+            $w.ClosedBefore('brave', [datetime]::UtcNow, 60, $null) | Should Match 'was closed about'
+        } finally { $b.Kill() }
     }
     $pump.Dispose()
 }

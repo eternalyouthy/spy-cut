@@ -200,6 +200,9 @@ Describe 'learning log' {
         $l = New-STLearning -Now $T0
         1..305 | ForEach-Object { [void](Cand $l "C:\P\$_.exe") }
         @($l.candidates).Count | Should Be 300
+        $l.dropped | Should Be 5                                                        # and says so
+        Cand $l 'C:\P\1.exe' 'telegram' | Should Be 'app'                               # those on the list go on
+        $l = New-STLearning -Now $T0; $said = @(1..305 | ForEach-Object { Cand $l "C:\P\$_.exe" } | Where-Object { $_ -eq 'full' }); $said.Count | Should Be 1
     }
     It 'proposes the review after 7 days with 3 quiet ones, at the latest after 14' {
         function Due([double]$Day, $LastNew, $Reviewed) {

@@ -151,7 +151,7 @@ function Get-STFalsePositiveCase {
     $q = Get-STQuarantineFor -Alert $Alert -Quarantine $Quarantine
     $probe = $Alert.image
     if ($q -and $q.inQuarantine) { $probe = $q.quarantinePath }
-    $missing = -not [IO.File]::Exists($probe)
+    $missing = -not (Test-STLocalPath ([string]$probe)) -or -not [IO.File]::Exists($probe)       # a program on a server is never opened, so it cannot be trusted either
     $status = 'Error'; $signer = $null; $uw = $true; $sha = ''; $tool = $false
     if (-not $missing) {
         try { $sha = (Get-FileHash -LiteralPath $probe -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }

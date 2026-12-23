@@ -343,7 +343,8 @@ function Complete-STRecording {
         $gaps = @(Get-STRecordingGaps -Reason $reason -Missing $s.Trace.Missing -Lost $s.Lost -Unreadable $s.Trace.ParseErrors -Settled $s.Settled -LogProblem $rec.LogProblem -NoTargets (-not $set.Filter) -AuditOff ("$($script:Before.Audit) $($after.Audit)" -like '*False*') -Unknown $settings.Unknown -ProgramsCut $wrote.Cut -RulesCut $cut)
         $findings = @(Get-STRecordingFindings -Rules $rules -Hits $hits -Settings $settings -Files $files -Reads $reads -Net @([SpyCut.Core.Recorder]::Internet($rows, 200)) -SelfDeleted:([SpyCut.Core.Recorder]::Has($rows, 'file-delete', $rec.Target)) -Processes $procs -Target $rec.Target -Reason $reason)
         $sig = $null; $sha = $null; $origin = $null
-        try { if ([IO.File]::Exists($rec.Target)) { $sig = [SpyCut.Core.Authenticode]::Verify($rec.Target); $sha = [SpyCut.Core.Hotlist]::Sha256Of($rec.Target, 4GB) } } catch { }
+        # The user picked this very file, so it may be opened even if it is on a share (nothing else is).
+        try { [SpyCut.Core.AnyFile]::AllowElsewhere = $true; if ([IO.File]::Exists($rec.Target)) { $sig = [SpyCut.Core.Authenticode]::Verify($rec.Target); $sha = [SpyCut.Core.Hotlist]::Sha256Of($rec.Target, 4GB) } } catch { } finally { [SpyCut.Core.AnyFile]::AllowElsewhere = $false }
         try { $z = Get-Content -LiteralPath $rec.Target -Stream Zone.Identifier -ErrorAction Stop; $origin = [string](@($z | Where-Object { $_ -match '^HostUrl=(.+)$' } | ForEach-Object { $Matches[1] })[0]) } catch { }
         $depth = @{}
         $list = @($procs | Select-Object -First 300 | ForEach-Object { $d = if ($_.Parent -ge 0 -and $depth.ContainsKey($_.Parent)) { $depth[$_.Parent] + 1 } else { 0 }; $depth[$_.Index] = $d

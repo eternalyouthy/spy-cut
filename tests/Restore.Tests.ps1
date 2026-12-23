@@ -251,7 +251,17 @@ Describe 'Alert history and quarantine list' {
         } finally { $ps.Dispose() }
         $h.Count | Should Be 1; $h[0].kind | Should Not Be 'tamper'; $h[0].image | Should Be 'X:\a.exe'
     }
+    It 'goes by when a report was made, not by the local time in its name' {
+        $r4 = Join-Path $TestDrive 'reports4'
+        foreach ($x in @('SpyCut_ALERT_20261025-025900', '2026-10-25T00:59:00Z'), @('SpyCut_ALERT_20261025-020100', '2026-10-25T01:01:00Z')) {          # the clock was set back in between
+            foreach ($t in 'txt', 'json') { New-File "$r4\$($x[0]).$t" '{ "severity": "high" }'; [IO.File]::SetCreationTimeUtc("$r4\$($x[0]).$t", [datetime]::Parse($x[1]).ToUniversalTime()) }
+        }
+        @(Get-STAlertHistory -ReportsDir $r4)[0].id | Should Be 'SpyCut_ALERT_20261025-020100'
+        Get-STNewestReportFile $r4 | Should Be "$r4\SpyCut_ALERT_20261025-020100.txt"
+        Get-STNewestReportFile "$r4\none" | Should BeNullOrEmpty
+    }
     It 'cleans untrusted text for display' {
+        ConvertTo-STDisplayText "a$([char]0x202E)b$([char]0x200B)c$([char]0x2028)d$([char]0x85)e" | Should Be 'a?b?c?d?e'
         ConvertTo-STDisplayText "a`0b$([char]27)[31mc`r`nd" | Should Be "a?b?[31mc`r`nd"
         (ConvertTo-STDisplayText ('x' * 50) -Max 10).Length | Should Be 16
     }

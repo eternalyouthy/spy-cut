@@ -23,15 +23,26 @@ Describe 'Telegram data folder of a new process (pure)' {
         [SpyCut.Core.SessionCopyWatch]::WorkdirArg('') | Should Be $null
     }
     It 'checks the -workdir folder and the program''s own folder, never a folder under Windows' {
-        $c = @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', 'X:\t\Telegram.exe -workdir X:\copy\', $win))
+        $c = @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', 'X:\t\Telegram.exe -workdir X:\copy\', $win, $null))
         $c.Count | Should Be 2
         $c[0].Key | Should Be 'X:\copy'
         $c[0].Value | Should Be '-workdir'
         $c[1].Key | Should Be 'X:\t'
         $c[1].Value | Should Match 'portable'
-        @([SpyCut.Core.SessionCopyWatch]::CandidateRoots("$win\System32\cmd.exe", 'cmd.exe /c x', $win)).Count | Should Be 0
-        $r = @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', 'Telegram.exe -workdir sub', $win))
+        @([SpyCut.Core.SessionCopyWatch]::CandidateRoots("$win\System32\cmd.exe", 'cmd.exe /c x', $win, $null)).Count | Should Be 0
+        $r = @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', 'Telegram.exe -workdir sub', $win, $null))
         $r[0].Key | Should Be 'X:\t\sub'                                                                   # relative: against the program's folder
+        $r = @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', 'Telegram.exe -workdir sub', $win, 'X:\where it was started\'))
+        $r[0].Key | Should Be 'X:\where it was started\sub'                                                # and first against its current folder, if known
+        $r[1].Key | Should Be 'X:\t\sub'
+    }
+    It 'never looks at a folder on a server, however it is spelled' {
+        foreach ($p in '\\192.0.2.1\share\c', '//192.0.2.1/share/c', '\\?\UNC\192.0.2.1\share\c', '\\.\UNC\192.0.2.1\share\c', '\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\c') {          # made up: privacy-ok
+            $c = @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', "Telegram.exe -workdir $p", $win, $null))
+            $c.Count | Should Be 1; $c[0].Key | Should Be 'X:\t'
+            @([SpyCut.Core.SessionCopyWatch]::CandidateRoots("$p\Telegram.exe", 'Telegram.exe', $win, $null)).Count | Should Be 0
+            @([SpyCut.Core.SessionCopyWatch]::CandidateRoots('X:\t\Telegram.exe', 'Telegram.exe -workdir sub', $win, $p)).Count | Should Be 2
+        }
     }
 }
 
@@ -54,6 +65,17 @@ Describe 'Session copy check (synthetic tdata folders)' {
         $h.How | Should Be '-workdir'
         $p = $w.Check((Join-Path $copy 'tg.exe'), 'tg.exe')
         $p.How | Should Match 'portable'
+    }
+    It 'finds a copy named relative to the folder the program was started in' {
+        $ps = Start-Process -FilePath (Join-Path $win 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WorkingDirectory (Split-Path $copy) -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 1500
+            $cmd = 'x.exe -workdir ' + (Split-Path $copy -Leaf)
+            $h = $w.Check($ps.Path, $cmd, $ps.Id)
+            $h | Should Not Be $null
+            $h.CopyRoot | Should Be $copy
+            $w.Check($ps.Path, $cmd) | Should Be $null                                                        # nobody to ask
+        } finally { $ps.Kill() }
     }
     It 'leaves the real folder and someone''s own separate Telegram alone' {
         $w.Check((Join-Path $real 'Telegram.exe'), 'Telegram.exe -autostart') | Should Be $null

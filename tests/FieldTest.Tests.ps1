@@ -206,6 +206,18 @@ Describe 'Field test probe log' {
     }
 }
 
+Describe 'Field test and the install folder' {
+    It 'does not load modules from a folder somebody else could have made, by the same rule as SpyCut' {
+        Import-Module (Join-Path $repo 'src\Common.psm1') -Force -DisableNameChecking
+        $d = Join-Path $TestDrive 'pre'; [void][IO.Directory]::CreateDirectory($d)
+        Get-FTRootDistrust $d | Should Match 'belongs to|can write to it'
+        Get-FTRootDistrust (Join-Path $TestDrive 'none') | Should BeNullOrEmpty
+        foreach ($x in $d, $env:ProgramData, $env:ProgramFiles, "$env:SystemRoot\System32", $env:USERPROFILE) { [bool](Get-FTRootDistrust $x) | Should Be ([bool](Get-STRootDistrust $x)) }
+        $j = Join-Path $TestDrive 'pre-link'; $null = & cmd.exe /c mklink /J "$j" "$d"
+        try { Get-FTRootDistrust $j | Should Match 'junction' } finally { [IO.Directory]::Delete($j, $false) }
+    }
+}
+
 Describe 'Field test report parsing' {
     It 'turns a SpyCut report into an incident and recognises the probe by its path' {
         $j = [pscustomobject]@{ id = 'SpyCut_ALERT_20261201-100000'; firstUtc = $T0.ToString('o'); severity = 'high'; kind = 'alert'; mode = 'Test'; verdict = 'x'

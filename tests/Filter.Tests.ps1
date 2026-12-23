@@ -217,6 +217,28 @@ Describe 'TargetFilter.Evaluate' {
         $d = $f.Evaluate((New-Ev $x "$TestDrive\other\stealer.exe"))
         [string]$d.Verdict | Should Be 'Alert'; $d.Reason | Should Match 'gone right after'
     }
+    It 'alerts on a file that was exchanged for a harmless one before anyone could look' {
+        $x = "$ud\x.tmp"; New-File $x 'harmless'
+        $old = $f.LastChange; $e = New-Ev $x "$TestDrive\other\stealer.exe"; $e.Live = $true
+        $say = { param([string[]]$Changed) $at = $e.TimeUtc; $f.LastChange = [Func[string, Nullable[datetime]]]({ param($p) if ($Changed -contains $p) { $at.AddMilliseconds(50) } else { $at.AddMinutes(-1) } }.GetNewClosure()); $f.Evaluate($e) }
+        try {
+            $d = & $say $x, "$ud\Local State"
+            [string]$d.Verdict | Should Be 'Alert'; $d.Reason | Should Match 'exchanged'
+            [string](& $say $x).Verdict | Should Be 'Drop'                                      # one file alone changes all the time
+            [string](& $say "$ud\Local State").Verdict | Should Be 'Drop'
+            $e.Live = $false; [string](& $say $x, "$ud\Local State").Verdict | Should Be 'Drop'     # read later from the log: everything has changed since
+            $e.Live = $true; $f.LastChange = [Func[string, Nullable[datetime]]] { param($p) $null }
+            [string]$f.Evaluate($e).Verdict | Should Be 'Drop'                                    # no change journal
+            # the real thing, by the change journal of this drive
+            $f.LastChange = $old
+            if ([SpyCut.Core.FileStamp]::ChangedUtc($x)) {
+                Start-Sleep -Milliseconds 60; $e.TimeUtc = [datetime]::UtcNow
+                [string]$f.Evaluate($e).Verdict | Should Be 'Drop'
+                [IO.File]::Delete($x); [IO.File]::Move("$ud\Local State", $x); $null = [IO.File]::ReadAllText($x); [IO.File]::Move($x, "$ud\Local State"); New-File $x 'harmless'
+                [string]$f.Evaluate($e).Verdict | Should Be 'Alert'
+            }
+        } finally { $f.LastChange = $old; [IO.File]::Delete($x) }
+    }
     It 'limits a reader with folders to those folders' {
         $g = New-Object SpyCut.Core.TargetFilter
         $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Google LLC'))

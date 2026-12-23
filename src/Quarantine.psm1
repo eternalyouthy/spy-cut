@@ -17,7 +17,7 @@ function Get-STImageFacts {
     param([Parameter(Mandatory)][string]$Image, $Filter)
     $f = New-Object SpyCut.Core.ImageFacts
     $f.Image = $Image
-    if (-not [IO.File]::Exists($Image)) { $f.SigStatus = 'Error'; return $f }
+    if (-not (Test-STLocalPath $Image) -or -not [IO.File]::Exists($Image)) { $f.SigStatus = 'Error'; $f.UserWritable = $true; return $f }
     $r = [SpyCut.Core.Authenticode]::Verify($Image)
     $f.SigStatus = [string]$r.Status; $f.Signer = $r.SignerName
     $f.UserWritable = [SpyCut.Core.Acl]::IsUserWritable($Image)
@@ -63,6 +63,7 @@ function Invoke-STQuarantine {
         utc = [datetime]::UtcNow.ToString('o'); incidentId = $IncidentId; steps = @()
     }
     if (-not $ProtectedRoots) { $m = Get-STMachineFolders; $ProtectedRoots = @($m.SystemRoot, $m.ProgramFiles, $m.ProgramFilesX86) | Where-Object { $_ } }
+    if (-not (Test-STLocalPath $Image)) { $rec.status = 'not eligible'; $rec.reason = 'not on a drive of this PC'; return [pscustomobject]$rec }      # never reach for a server
     if (-not [IO.File]::Exists($Image)) { $rec.status = 'gone'; $rec.reason = 'the file no longer exists (removed by another tool?)'; return [pscustomobject]$rec }
     if (Test-STReparseChain $Image) { $rec.status = 'not eligible'; $rec.reason = 'path goes through a junction or symbolic link'; return [pscustomobject]$rec }
 
@@ -129,7 +130,7 @@ function Invoke-STQuarantineRetry {
     foreach ($q in @($State.quarantine)) {
         if (-not $q -or [string]$q.status -ne 'locked') { continue }
         $img = [string]$q.originalPath
-        if (-not $img -or -not [IO.File]::Exists($img) -or (Test-STReparseChain $img)) { continue }
+        if (-not $img -or -not (Test-STLocalPath $img) -or -not [IO.File]::Exists($img) -or (Test-STReparseChain $img)) { continue }
         $verify = [Func[string, string]] { param($p) $s = [SpyCut.Core.Authenticode]::Verify($p); switch ([string]$s.Status) { 'NotSigned' { $null } 'Invalid' { $null } default { "signature status $($s.Status) at move time; not quarantined" } } }
         $r = [SpyCut.Core.QuarantineOps]::MoveByHandle($img, $dir, $verify)
         if (-not $r.Moved) { continue }

@@ -1758,6 +1758,57 @@ An outside audit listed 20 findings. Each was checked against the code; most wer
 **Not changed:** certificate revocation is not checked, not even from the cache. The check would need the network at the moment it is cut, and a cache that may or may not know a certificate would give the same program two
 answers on two days. Known stolen certificates are the job of Microsoft Defender.
 
+## D72: What an audit of 1.2 changed
+
+*Version 1.2.1.* An audit of version 1.2 listed 20 findings and six notes. Each was checked against the code. Most were right, some only in part, two were rejected, and two proposed fixes would have done harm. What came out of it:
+
+**Nothing outside this PC**
+
+* **One rule for every spelling.** A path in an event or a command line could still make SYSTEM reach for a server (and log on there with the account of the PC): as `-workdir` of a copied Telegram, and as `\\?\UNC\...`, which passed
+  a check that only knew `\\server`. Now one function (`AnyFile.IsElsewhere`) knows them all, and the function that opens files refuses such paths by itself, so that a caller that forgets to ask does no harm. Exception:
+  the program the user picks for a recording. Price: a program on a network share cannot be whitelisted or learned.
+* **The same file under its device name** (`\Device\Mup\...`, `\\.\C:\...`) is recognised as the same file.
+
+**Who is it**
+
+* **Chrome under another name is still Chrome.** A start with a profile or debugging switch is looked up in the version resource of the program. Electron programs take the same switches; their own name there keeps them out.
+  WebView2 and the headless shell are known by name. Their throwaway profiles no longer count as "the browser is still open".
+* **A relative `-workdir`** is meant from the current folder of the process, so that is asked for first.
+* **`conhost.exe program.exe`** starts the program as a child of conhost, where the kill stopped. It now looks behind conhost, and only there: the children of any other protected process (Explorer, for one) are the user's
+  programs, and killing those was the proposed fix.
+
+**A file swapped before SpyCut looks**
+
+* The event comes a moment after the read. A thief can rename a protected file, read it, name it back and leave a harmless one under the other name. NTFS notes when a file last changed (change journal), whatever its
+  time stamps say: if the file that was read and a protected one of the same app both changed since the read, it is an alert. One alone is everyday life in a profile folder. Accepted risk: an unknown program that reads a file
+  in the very milliseconds in which the browser writes that file and its cookies. Only for events that arrive at once, and not on a drive without a change journal.
+
+**Scripts started by an administrator**
+
+* `status.ps1`, `rediscover.ps1`, `uninstall.ps1`, the Restore window started from a download, and the field test ask first whose folder `%ProgramData%\SpyCut` is (D71 did this for the installer and the emergency restore).
+  Uninstalling then removes everything outside the folder, believes nothing inside, leaves it there and says so.
+* **Closed folders stay closed while their permissions are set again.** For a moment they inherited read access for every user, and a file opened in that moment stays open.
+
+**Reports**
+
+* **Every line of a report is one line.** A command line with a line break could add a section of its own. Characters that turn the direction of text around (`exe.txt` for `txt.exe`) are replaced as well, in the window, too.
+* **Two reports in the same second** from watcher and watchdog no longer replace each other: the name is taken by creating the file.
+* **The newest report is the one made last,** not the one with the highest local time in its name.
+* A full list of learned programs is said, not only cut off. One service whose settings cannot be read no longer hides the autostart entries after it.
+
+**Freeze and resume**
+
+* If the mode changes to Test while a program is held for the check of its signature, it runs again. It stayed frozen until the next restart of the watcher.
+* A process number used again no longer brings the picture of the process that had it before.
+
+**Recording rules:** `-ec`, long dashes and `pwsh` are recognised; `curl` is a point to look at, not a sign of malware.
+
+**Not changed**
+
+* **A launcher that cannot be checked gives a report, not a lockdown** (D64, D70). A copied profile with a debugging switch is the full response anyway.
+* **A candidate whose check fails is not learnable** (D56). That is on purpose.
+* **Known gaps:** a symbolic link on this PC may still point to a server; making one needs administrator rights or Developer Mode. The swap check does not see a protected file that was not put back.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

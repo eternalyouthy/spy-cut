@@ -89,7 +89,7 @@ function Get-STTrayStatus {
 function Get-STNewestAlertUtc {
     <# The newest report that is not of low severity, or $null. Read again only if there is a new report. #>
     $dir = (Get-STPaths).Reports
-    $top = if ([IO.Directory]::Exists($dir)) { @([IO.Directory]::GetFiles($dir, 'SpyCut_ALERT_*.txt') | Sort-Object -Descending | Select-Object -First 1)[0] } else { $null }
+    $top = if ([IO.Directory]::Exists($dir)) { Get-STNewestReportFile $dir } else { $null }
     if ($top -ne $script:TopReport) {
         # Notes of low severity must not push a serious alert out of sight: look further back only if there are that many.
         foreach ($max in 20, 500) { $h = @(Get-STAlertHistory -Max $max); $a = @($h | Where-Object { $_.severity -in 'high', 'tamper' } | Select-Object -First 1); if ($a.Count -or $h.Count -lt $max) { break } }

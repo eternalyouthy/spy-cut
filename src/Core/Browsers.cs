@@ -69,7 +69,7 @@ namespace SpyCut.Core
 
     public sealed class BrowserWatch
     {
-        static readonly string[] ChromiumNames = { "chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "browser.exe", "chromium.exe" };
+        static readonly string[] ChromiumNames = { "chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "browser.exe", "chromium.exe", "msedgewebview2.exe", "chrome-headless-shell.exe" };
         static readonly string[] GeckoNames = { "firefox.exe", "librewolf.exe", "waterfox.exe" };
         const int MaxStateBytes = 32 << 20;
 
@@ -111,6 +111,39 @@ namespace SpyCut.Core
         public static bool IsGeckoName(string image) { return Array.IndexOf(GeckoNames, Leaf(image).ToLowerInvariant()) >= 0; }
         public static bool IsKnownName(string image) { return Array.IndexOf(ChromiumNames, Leaf(image).ToLowerInvariant()) >= 0 || IsGeckoName(image); }
         public bool IsBrowserName(string image) { string n = Leaf(image); lock (_lock) return _chromium.Contains(n) || _gecko.Contains(n); }
+
+        // A copy of chrome.exe under another name is still Chrome. Electron programs start their helpers with --user-data-dir too, but
+        // those have a --type; the few starts that are left are looked up in the version resource, once per file version.
+        static readonly string[] Telling = { "user-data-dir", "remote-debugging-", "remote-allow-origins", "load-extension", "disable-extensions-except" };
+        sealed class Named { public long Length, Ticks; public bool Chromium; }
+        readonly Dictionary<string, Named> _named = new Dictionary<string, Named>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Is this start worth a look although the program is not called like a browser? Text only: it runs for every new process.</summary>
+        public bool MayBeRenamed(int creatorPid, string commandLine)
+        {
+            if (string.IsNullOrEmpty(commandLine)) return false;
+            bool telling = false;
+            foreach (var t in Telling) if (commandLine.IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0) { telling = true; break; }
+            if (!telling) return false;
+            if (commandLine.IndexOf("-type=", StringComparison.OrdinalIgnoreCase) < 0) return true;
+            lock (_lock) return _pending.ContainsKey(creatorPid);          // a helper of a start that waits for its folder
+        }
+
+        /// <summary>Reads the original file name of a program. A file that keeps SpyCut out counts as renamed: its profile folder decides.</summary>
+        bool IsRenamed(string image)
+        {
+            if (!Policy.IsLocalPath(image)) return false;
+            var fi = AnyFile.Facts(image);
+            if (!fi.Exists || fi.IsDirectory) return false;
+            Named n;
+            lock (_lock) if (_named.TryGetValue(image, out n) && n.Length == fi.Length && n.Ticks == fi.WriteTicks) return n.Chromium;
+            n = new Named { Length = fi.Length, Ticks = fi.WriteTicks };
+            string o = Policy.OriginalNameOf(image);
+            n.Chromium = o == Policy.NameHidden || (o != null && Array.IndexOf(ChromiumNames, o.ToLowerInvariant()) >= 0);
+            lock (_lock) { if (_named.Count > 500) _named.Clear(); _named[image] = n; }
+            return n.Chromium;
+        }
+
         bool IsGecko(string image) { string n = Leaf(image); lock (_lock) return _gecko.Contains(n); }
 
         // ---------------------------------------------------------------- command line
@@ -205,6 +238,7 @@ namespace SpyCut.Core
         /// <summary>Is it certain that there is no such file? FileInfo.Exists says "no" to a refusal, too.</summary>
         static bool Missing(string file)
         {
+            if (AnyFile.IsElsewhere(file)) return false;
             try { if (!Directory.Exists(Path.GetPathRoot(file))) return false; File.GetAttributes(file); return false; }
             catch (FileNotFoundException) { return true; }
             catch (DirectoryNotFoundException) { return true; }
@@ -225,9 +259,10 @@ namespace SpyCut.Core
                 return ProfilePlace.Real;
             }
             string raw = f.DataDir.Trim().Trim('"');
-            if (raw.StartsWith(@"\\", StringComparison.Ordinal) && !raw.StartsWith(@"\\?\", StringComparison.Ordinal) || raw.StartsWith("//", StringComparison.Ordinal)) { dir = raw; return ProfilePlace.Unknown; }   // never touch the network
+            if (AnyFile.IsElsewhere(raw)) { dir = raw; return ProfilePlace.Unknown; }           // never touch the network
             dir = SessionCopyWatch.Norm(raw);
             if (dir == null) { dir = raw; return ProfilePlace.Unknown; }                        // relative: a child process will name it in full
+            if (AnyFile.IsElsewhere(dir)) return ProfilePlace.Unknown;
             var apps = Apps();
             foreach (var a in apps)
                 foreach (var r in a.Roots)
@@ -366,7 +401,7 @@ namespace SpyCut.Core
         public BrowserFinding CheckLaunch(RawEvent e, ProcMap map, TargetFilter filter)
         {
             string img = PathNorm.Normalize(e.NewProcessName);
-            if (!IsBrowserName(img)) return null;
+            if (!IsBrowserName(img) && !IsRenamed(img)) return null;
             Interlocked.Increment(ref Checks);
             bool gecko = IsGecko(img);
             string cmd = string.IsNullOrEmpty(e.CommandLine) ? Proc.GetCommandLine(e.NewProcessId) : e.CommandLine;
@@ -389,7 +424,7 @@ namespace SpyCut.Core
             var place = Locate(self, f, gecko, out dir, out owner, out plain);
             var run = Track(e.NewProcessId, img, self ?? owner, place, dir, !gecko, e.TimeUtc, e.SubjectSid);
             // Relative to a folder nobody told us: wait for a helper process. A full path that cannot be read is judged as it is.
-            if (place == ProfilePlace.Unknown && f.Any && !dir.StartsWith(@"\\", StringComparison.Ordinal) && !dir.StartsWith("//", StringComparison.Ordinal) && SessionCopyWatch.Norm(dir) == null)
+            if (place == ProfilePlace.Unknown && f.Any && !AnyFile.IsElsewhere(dir) && SessionCopyWatch.Norm(dir) == null)
             {
                 lock (_lock)
                 {
@@ -525,8 +560,9 @@ namespace SpyCut.Core
             RunningBrowser hit = null;
             lock (_lock)
             {
-                foreach (var r in _running.Values) if (r.AppId == appId) return null;
-                foreach (var r in _closed) if (r.AppId == appId && r.ClosedUtc.Value <= readUtc.AddSeconds(2) && (readUtc - r.ClosedUtc.Value).TotalSeconds <= withinSeconds && (hit == null || r.ClosedUtc > hit.ClosedUtc)) hit = r;
+                // A browser on a profile of its own (a script's, a program that shows web pages) says nothing about the user's.
+                foreach (var r in _running.Values) if (r.AppId == appId && r.Place != ProfilePlace.Throwaway) return null;
+                foreach (var r in _closed) if (r.AppId == appId && r.Place != ProfilePlace.Throwaway && r.ClosedUtc.Value <= readUtc.AddSeconds(2) && (readUtc - r.ClosedUtc.Value).TotalSeconds <= withinSeconds && (hit == null || r.ClosedUtc > hit.ClosedUtc)) hit = r;
             }
             if (hit == null) return null;
             string by = null, name = Leaf(hit.Image);

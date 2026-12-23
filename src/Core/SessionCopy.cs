@@ -118,10 +118,11 @@ namespace SpyCut.Core
 
         /// <summary>
         /// The data folders a process started with this image and command line would use if it were Telegram:
-        /// the -workdir value (relative values resolved against the program's folder) and the program's own
-        /// folder (portable mode). The program's folder is skipped under %SystemRoot%. Pure; for tests.
+        /// the -workdir value (a relative one is meant from the current folder of the process; if that is not known, or
+        /// besides, from the program's folder) and the program's own folder (portable mode). The program's folder is
+        /// skipped under %SystemRoot%, and a folder on a server is never looked at. Pure; for tests.
         /// </summary>
-        public static List<KeyValuePair<string, string>> CandidateRoots(string image, string commandLine, string systemRoot)
+        public static List<KeyValuePair<string, string>> CandidateRoots(string image, string commandLine, string systemRoot, string currentDir)
         {
             var l = new List<KeyValuePair<string, string>>();
             string imgDir = null;
@@ -130,18 +131,22 @@ namespace SpyCut.Core
             if (!string.IsNullOrWhiteSpace(w))
             {
                 w = w.Trim().Trim('"');
-                try { if (!Path.IsPathRooted(w) && imgDir != null) w = Path.Combine(imgDir, w); } catch { w = null; }
-                var n = Norm(w);
-                if (n != null) l.Add(new KeyValuePair<string, string>(n, "-workdir"));
+                if (IsRelative(w)) foreach (var from in new[] { currentDir, imgDir }) { if (!string.IsNullOrEmpty(from)) try { Add(l, Path.Combine(from, w), "-workdir"); } catch { } }
+                else Add(l, w, "-workdir");
             }
-            var d = Norm(imgDir);
-            if (d != null && !(systemRoot != null && Policy.IsUnder(d + "\\", systemRoot)))
-            {
-                bool dup = false;
-                foreach (var kv in l) if (string.Equals(kv.Key, d, StringComparison.OrdinalIgnoreCase)) dup = true;
-                if (!dup) l.Add(new KeyValuePair<string, string>(d, "portable (tdata next to the program)"));
-            }
+            if (!(systemRoot != null && Policy.IsUnder(Norm(imgDir) + "\\", systemRoot))) Add(l, imgDir, "portable (tdata next to the program)");
             return l;
+        }
+
+        static bool IsRelative(string path) { try { return !Path.IsPathRooted(path); } catch { return false; } }
+
+        static void Add(List<KeyValuePair<string, string>> l, string dir, string how)
+        {
+            if (AnyFile.IsElsewhere(dir)) return;
+            var n = Norm(dir);
+            if (n == null || AnyFile.IsElsewhere(n)) return;
+            foreach (var kv in l) if (string.Equals(kv.Key, n, StringComparison.OrdinalIgnoreCase)) return;
+            l.Add(new KeyValuePair<string, string>(n, how));
         }
 
         string Sha(string path)
@@ -166,13 +171,17 @@ namespace SpyCut.Core
         /// real key_datas outside the real folders. Reading the real key_datas causes an audit event of this
         /// process, which the pump drops (its own reads).
         /// </summary>
-        public SessionCopyHit Check(string image, string commandLine)
+        public SessionCopyHit Check(string image, string commandLine) { return Check(image, commandLine, 0); }
+
+        /// <param name="pid">the new process, asked for its current folder if -workdir is relative; 0 = unknown</param>
+        public SessionCopyHit Check(string image, string commandLine, int pid)
         {
             System.Threading.Interlocked.Increment(ref Checks);
             Ref[] refs;
             lock (_lock) refs = _refs.ToArray();
             if (refs.Length == 0) return null;
-            foreach (var kv in CandidateRoots(image, commandLine, SystemRoot))
+            string w = pid > 4 ? WorkdirArg(commandLine) : null;
+            foreach (var kv in CandidateRoots(image, commandLine, SystemRoot, !string.IsNullOrWhiteSpace(w) && IsRelative(w.Trim().Trim('"')) ? Proc.CurrentDirectoryOf(pid, image) : null))
             {
                 Ref self = null;
                 foreach (var r in refs) if (string.Equals(r.Root, kv.Key, StringComparison.OrdinalIgnoreCase)) { self = r; break; }

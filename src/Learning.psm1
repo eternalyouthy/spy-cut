@@ -110,7 +110,7 @@ function Stop-STLearning {
 function Add-STLearningCandidate {
     <#
         Merges one candidate read into $Learning (in memory). Returns 'program' (never seen before), 'app' (known
-        program, another app's data) or '' (seen before). "New" restarts the quiet time, and also reopens a
+        program, another app's data), 'full' (the first program that no longer fits on the list) or '' (seen before). "New" restarts the quiet time, and also reopens a
         candidate the user left unchecked in an earlier review if it now reads something else.
     #>
     param([Parameter(Mandatory)]$Learning, [Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Signer, [string]$Name, [bool]$UserWritable,
@@ -123,7 +123,11 @@ function Add-STLearningCandidate {
         $Learning.candidates = @($Learning.candidates | Where-Object { $_ -ne $c }); $c = $null
     }
     if (-not $c) {
-        if (@($Learning.candidates).Count -ge $script:MaxCandidates) { return '' }
+        if (@($Learning.candidates).Count -ge $script:MaxCandidates) {
+            $n = [int](Get-Prop $Learning 'dropped' 0)
+            $Learning | Add-Member -NotePropertyName dropped -NotePropertyValue ($n + $Count) -Force
+            return $(if ($n) { '' } else { 'full' })
+        }
         $c = [pscustomobject][ordered]@{ image = $Image; name = $Name; signer = $Signer; userWritable = $UserWritable; parent = $Parent; count = 0; firstUtc = $now; lastUtc = $now; skippedUtc = $null; apps = @() }
         $Learning.candidates = @($Learning.candidates) + $c
         $new = 'program'
@@ -148,7 +152,7 @@ function Add-STLearningItem {
     $d = $Item.Decision; $s = $Item.Signature
     if (-not $d -or -not $d.Target -or -not $d.Target.AppId -or -not $s -or [string]$s.Status -ne 'Valid' -or -not $s.Signer) { return $null }
     $name = $null
-    try { $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($d.Image); $name = if ($v.FileDescription) { $v.FileDescription } else { $v.ProductName } } catch { }
+    try { $v = if (Test-STLocalPath ([string]$d.Image)) { [Diagnostics.FileVersionInfo]::GetVersionInfo($d.Image) }; $name = if ($v.FileDescription) { $v.FileDescription } else { $v.ProductName } } catch { }
     if ($name) { $name = ConvertTo-STDisplayText ([string]$name).Trim() 120 }
     $parent = if ($Item.Snapshot) { [string]$Item.Snapshot.ParentImage } else { '' }
     $new = Invoke-STLocked {
@@ -160,6 +164,7 @@ function Add-STLearningItem {
         $r
     }
     if (-not $new) { return $null }
+    if ($new -eq 'full') { return "the list of learned programs is full ($($script:MaxCandidates)): $($d.Image) (signed by $($s.Signer)) and any further program are not stopped, but not recorded either. Review the list (Restore window) to make room" }
     return "$(if ($new -eq 'program') { 'new candidate' } else { 'known candidate reads another app' }): $($d.Image) (signed by $($s.Signer)) read $($d.Target.AppName): $($d.Target.Items); recorded, not stopped"
 }
 
@@ -227,10 +232,11 @@ function Get-STLearningReview {
     $out = @()
     foreach ($c in @($Learning.candidates)) {
         $img = [string]$c.image
-        $exists = [IO.File]::Exists($img)
+        $local = Test-STLocalPath $img; $exists = $local -and [IO.File]::Exists($img)
         $uw = if ($exists) { [SpyCut.Core.Acl]::IsUserWritable($img) } else { [bool](Get-Prop $c 'userWritable' $true) }
         $win = [SpyCut.Core.Policy]::IsUnder($img, $SystemRoot)
-        $note = if (-not $exists) { 'The file is gone (updated or uninstalled): nothing to trust.' }
+        $note = if (-not $local) { 'Not on a drive of this PC: SpyCut does not open files on a server, so it cannot trust this program.' }
+                elseif (-not $exists) { 'The file is gone (updated or uninstalled): nothing to trust.' }
                 elseif ($win) { 'Part of Windows: it reads files for whoever uses it. If you opened or copied these files yourself, leave it unchecked.' }
                 elseif ($uw) { 'In a folder any program can write to: only its signature speaks for it. Check it only if you know the program.' }
                 else { 'Signed, in a folder only administrators can change.' }
@@ -258,6 +264,7 @@ function Complete-STLearningReview {
     foreach ($img in @($Trust | Where-Object { $_ })) {
         $c = @(if ($l) { $l.candidates | Where-Object { [string]::Equals([string]$_.image, $img, [StringComparison]::OrdinalIgnoreCase) } }) | Select-Object -First 1
         if (-not $c) { $problems += "${img}: not a learned program"; continue }
+        if (-not (Test-STLocalPath $img)) { $problems += "${img}: not on a drive of this PC"; continue }
         if (-not [IO.File]::Exists($img)) { $problems += "${img}: the file no longer exists"; continue }
         if (Test-STRunsAnything -Image $img) { $problems += "${img}: a script host or generic tool is never trusted"; continue }
         $stamp = [SpyCut.Core.FileStamp]::Get($img)

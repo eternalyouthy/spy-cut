@@ -684,6 +684,7 @@ function Open-Review {
     $learning = $script:W.Data.Mode -eq 'Learn'; $lp = $script:W.Data.Progress; $day = [math]::Floor($lp.Days)
     $prog = if (-not $learning) { '' } elseif ($lp.Due) { "SpyCut has been learning for $day days: time to decide." }
             else { "SpyCut has been learning for $day day(s). A program that runs only once a week or month may still be missing: finishing now is possible, but may cause more false alarms later." }
+    if ([int](Get-Prop $l 'dropped' 0)) { $prog = "$prog The list is full: other programs read your data, too, but were not recorded. In Armed mode they would be stopped.".Trim() }
     $rows = @(Invoke-Work 'Rows' @{ Learning = $l } -Text 'Checking the learned programs...')
     $script:W.Review = New-STReviewDialog -Rows $rows -Learning:$learning -Progress $prog -Done { param($u) Close-Review $u } -Confirm {
         param($Text, $Risky)
@@ -791,7 +792,7 @@ function Start-Record([switch]$Wait) {
     $t.add_Tick({ param($s, $e) $s.Tag = $s.Tag + 1; Step-Record ([int]$s.Tag) }); $t.Start(); $script:W.RecTimer = $t
 }
 
-function Get-NewestAlert { try { return [string](@([IO.Directory]::GetFiles((Get-STPaths).Reports, 'SpyCut_ALERT_*.txt') | Sort-Object -Descending)[0]) } catch { return '' } }
+function Get-NewestAlert { try { return [string](Get-STNewestReportFile) } catch { return '' } }
 
 function Step-Record([int]$N) {
     <# Twice a second while recording. #>
