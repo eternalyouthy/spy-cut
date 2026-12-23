@@ -124,7 +124,10 @@ Describe 'Whose profile a browser opens (synthetic profiles)' {
         Place "--user-data-dir=${free}:\p" | Should Match '^Unknown'                                     # a drive only that user sees
         $h = [IO.File]::Open((Join-Path $real 'Local State'), 'Open', 'Read', 'None'); (Get-Item -LiteralPath (Join-Path $real 'Local State')).LastWriteTimeUtc | Out-Null
         try { $w2 = New-Object SpyCut.Core.BrowserWatch; $w2.AddApp('chrome', $sid, 'Google Chrome', 'chromium', @($real), @('chrome.exe')); $d = $null; $o = $null; $pl = $false
-            [string]$w2.Locate($app, $W::Parse("chrome.exe `"--user-data-dir=$own`"", $false), $false, [ref]$d, [ref]$o, [ref]$pl) | Should Be 'Unknown' } finally { $h.Dispose() }
+            [string]$w2.Locate($app, $W::Parse("chrome.exe `"--user-data-dir=$own`"", $false), $false, [ref]$d, [ref]$o, [ref]$pl) | Should Match $(if ([SpyCut.Core.AnyFile]::ReadsEverything) { '^(Unknown|Throwaway)$' } else { '^Unknown$' }) } finally { $h.Dispose() }
+        # The user's own profile cannot be read, whatever the rights: too large.
+        $w3 = New-Object SpyCut.Core.BrowserWatch; $w3.AddApp('chrome', $sid, 'Google Chrome', 'chromium', @($big), @('chrome.exe')); $d = $null; $o = $null; $pl = $false
+        [string]$w3.Locate($app, $W::Parse("chrome.exe `"--user-data-dir=$own`"", $false), $false, [ref]$d, [ref]$o, [ref]$pl) | Should Be 'Unknown'
     }
     It 'sees through another spelling, a junction, and another browser on the same profile' {
         Place "`"--user-data-dir=$real\Default\..`"" | Should Be 'Real|False'
