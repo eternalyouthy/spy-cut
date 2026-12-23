@@ -169,6 +169,28 @@ Describe 'Shortcut file' {
         Test-Path -LiteralPath $lnk | Should Be $false
         Test-Path -LiteralPath $other | Should Be $true
     }
+    It 'writes and deletes through the open folder, and never through a link' {
+        $F = [SpyCut.Core.FolderFile]; $d = Join-Path $TestDrive 'ff'; $away = Join-Path $TestDrive 'ff-away'; foreach ($x in $d, $away) { [void][IO.Directory]::CreateDirectory($x) }
+        $b = [byte[]](1, 2, 3)
+        $F::Write($d, 'a b.lnk', $b, $false) | Should BeNullOrEmpty
+        ([IO.File]::ReadAllBytes("$d\a b.lnk") -join ',') | Should Be '1,2,3'
+        $F::Write($d, 'a b.lnk', $b, $false) | Should Match 'already exists'
+        $F::Write($d, 'A B.LNK', [byte[]](9), $true) | Should BeNullOrEmpty
+        ([IO.File]::ReadAllBytes("$d\a b.lnk") -join ',') | Should Be '9'
+        foreach ($n in '..\ff-away\x', '..', '.', '', 'x:y', 'a/b') { $F::Write($d, $n, $b, $true) | Should Match 'plain file name'; $F::Delete($d, $n) | Should Match 'plain file name' }
+        @([IO.Directory]::GetFileSystemEntries($away)).Count | Should Be 0
+        # the folder itself is a junction
+        $j = Join-Path $TestDrive 'ff-link'; $null = & cmd.exe /c mklink /J "$j" "$away"
+        [IO.File]::WriteAllText("$away\keep.lnk", 'x')
+        try { $F::Write($j, 'x.lnk', $b, $true) | Should Not BeNullOrEmpty; $F::Delete($j, 'keep.lnk') | Should Not BeNullOrEmpty } finally { [IO.Directory]::Delete($j, $false) }
+        (@([IO.Directory]::GetFiles($away) | ForEach-Object { Split-Path -Leaf $_ }) -join ',') | Should Be 'keep.lnk'
+        # a link with the name of the shortcut; a junction, because a symbolic link needs administrator rights
+        $null = & cmd.exe /c mklink /J "$d\s.lnk" "$away"
+        try { $F::Write($d, 's.lnk', $b, $true) | Should Not BeNullOrEmpty; $F::Delete($d, 's.lnk') | Should Not BeNullOrEmpty; [IO.File]::Exists("$away\keep.lnk") | Should Be $true } finally { [IO.Directory]::Delete("$d\s.lnk", $false) }
+        $F::Delete($d, 'a b.lnk') | Should BeNullOrEmpty
+        $F::Delete($d, 'a b.lnk') | Should Not BeNullOrEmpty                                    # not there
+        [IO.File]::Exists("$d\a b.lnk") | Should Be $false
+    }
     It 'adds a missing shortcut for a logged-on user and leaves an existing one alone' {
         $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $desk = Join-Path $TestDrive 'Desktop2'; New-Item -ItemType Directory -Path $desk -Force | Out-Null
@@ -270,6 +292,8 @@ Describe 'False-positive rules' {
         $p = Get-STFalsePositivePolicy -SigStatus Valid -Signer 'Microsoft Windows' -UserWritable $false -RunsAnything $true
         $p.Allowed | Should Be $false; $p.Reason | Should Match 'does whatever it is told'
         foreach ($n in 'powershell.exe', 'pwsh.exe', 'python.exe', 'rundll32.exe', 'esentutl.exe', 'robocopy.exe', 'curl.exe') { Test-STRunsAnything -Image "$TestDrive\none\$n" | Should Be $true }
+        foreach ($n in 'python3.12.exe', 'pythonw3.13t.exe', 'pypy3.exe', 'scp.exe', 'rclone.exe', '7z.exe', 'git.exe') { Test-STRunsAnything -Image "$TestDrive\none\$n" | Should Be $true }
+        foreach ($n in 'pythonista.exe', 'python-backup.exe', '7zbackup.exe') { Test-STRunsAnything -Image "$TestDrive\none\$n" | Should Be $false }
         Test-STRunsAnything -Image "$TestDrive\none\backup.exe" | Should Be $false
         $ps = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
         Test-STRunsAnything -Image "$TestDrive\none\backup.exe" -File $ps | Should Be $true

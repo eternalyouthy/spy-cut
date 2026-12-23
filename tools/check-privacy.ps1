@@ -7,11 +7,13 @@
       * machine-specific values: current user name, computer name, user domain,
         the user's SID, profile path and OneDrive paths   (skipped with -NoMachineValues)
       * generic patterns: X:\Users\<real name>, private IPv4 addresses, MAC addresses,
-        real-looking domain SIDs, e-mail addresses outside an allow-list.
+        real-looking account SIDs (local, domain, Entra ID), private IPv6 addresses,
+        e-mail addresses outside an allow-list.
 
     A line that legitimately needs such a literal (e.g. the RFC1918 ranges used for
     -KeepRdpFromLan) can carry the marker  privacy-ok  in a comment. Use it sparingly;
-    reviewers should question every occurrence.
+    reviewers should question every occurrence. The marker is for the generic patterns only:
+    values of this PC are never let through.
 
 .PARAMETER Staged
     Scan the staged (index) version of added/modified files. Default mode; used by the pre-commit hook.
@@ -78,6 +80,7 @@ function ConvertTo-Text([byte[]]$Bytes) {
     for ($i = 0; $i -lt $probe; $i++) { if ($Bytes[$i] -eq 0) {
         # UTF-16 LE text has many NULs; detect BOM, otherwise treat as binary.
         if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) { return [Text.Encoding]::Unicode.GetString($Bytes) }
+        if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) { return [Text.Encoding]::BigEndianUnicode.GetString($Bytes) }
         return $null
     } }
     return [Text.Encoding]::UTF8.GetString($Bytes)
@@ -119,10 +122,15 @@ $GenericRules = @(
         $name = $m.Groups[1].Value.Trim()
         -not ($AllowedUserDirs | Where-Object { $_ -ieq $name })
     } }
-    [pscustomobject]@{ Kind = 'private IPv4'; Regex = '(?<![\d.])(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})(?![\d.])'; Check = $null }
+    [pscustomobject]@{ Kind = 'private IPv4'; Regex = '(?<![\d.])(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?![\d.])'; Check = $null }
+    # fc00::/7 and fe80::/10; the two ranges themselves ("fe80::/10") are no address
+    [pscustomobject]@{ Kind = 'private IPv6'; Regex = '(?i)(?<![0-9a-z:.])(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*[0-9a-f](?![0-9a-z:])'; Check = $null }
     [pscustomobject]@{ Kind = 'MAC address'; Regex = '(?i)(?<![0-9a-f:-])([0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f:-])'; Check = $null }
     [pscustomobject]@{ Kind = 'domain SID'; Regex = 'S-1-5-21-\d{5,10}-\d{5,10}-\d{5,10}'; Check = {
         param($m) -not $m.Value.StartsWith($AllowedSidPrefix)
+    } }
+    [pscustomobject]@{ Kind = 'Entra ID SID'; Regex = 'S-1-12-1-\d{5,10}-\d{5,10}-\d{5,10}-\d{5,10}'; Check = {
+        param($m) -not $m.Value.StartsWith('S-1-12-1-1111111111-2222222222')
     } }
     [pscustomobject]@{ Kind = 'e-mail address'; Regex = '(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b'; Check = {
         param($m) $m.Value -notmatch $AllowedEmail
@@ -135,11 +143,12 @@ function Find-Leaks([string]$Name, [string]$Text, $MachineValues) {
     $lines = @($Name) + ($Text -split "`r?`n")
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
-        if (-not $line -or $line.Contains($LineOptOut)) { continue }
+        if (-not $line) { continue }
         $where = if ($i -eq 0) { "${Name} (file name)" } else { "${Name}:$i" }
         foreach ($mv in $MachineValues) {
             if ($line -match $mv.Regex) { $out.Add("${where}: $($mv.Kind)") }
         }
+        if ($line.Contains($LineOptOut)) { continue }
         foreach ($r in $GenericRules) {
             foreach ($m in [regex]::Matches($line, $r.Regex)) {
                 if ($null -eq $r.Check -or (& $r.Check $m)) {

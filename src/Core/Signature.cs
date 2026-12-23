@@ -138,14 +138,17 @@ namespace SpyCut.Core
             SigResult r;
             try
             {
-                if (!File.Exists(path))
-                    return new SigResult { Status = SigStatus.Error, Message = "file not found", ElapsedMs = sw.ElapsedMilliseconds };
-                r = VerifyEmbedded(path);
-                if (r.Status == SigStatus.NotSigned)
+                // One handle for everything: opened so that the owner of the file cannot keep us out (AnyFile), and
+                // Windows checks the file behind it, not whatever has that name a moment later.
+                using (var fs = AnyFile.OpenRead(path))
                 {
-                    SigResult c = VerifyCatalog(path, "SHA256");
-                    if (c == null) c = VerifyCatalog(path, null);   // legacy SHA1 catalogs
-                    if (c != null) r = c;
+                    r = VerifyEmbedded(path, fs);
+                    if (r.Status == SigStatus.NotSigned)
+                    {
+                        SigResult c = VerifyCatalog(path, fs, "SHA256");
+                        if (c == null) c = VerifyCatalog(path, fs, null);   // legacy SHA1 catalogs
+                        if (c != null) r = c;
+                    }
                 }
             }
             catch (Exception ex)
@@ -156,9 +159,9 @@ namespace SpyCut.Core
             return r;
         }
 
-        static SigResult VerifyEmbedded(string path)
+        static SigResult VerifyEmbedded(string path, FileStream fs)
         {
-            var fi = new WINTRUST_FILE_INFO { cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)), pcwszFilePath = path };
+            var fi = new WINTRUST_FILE_INFO { cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)), pcwszFilePath = path, hFile = fs.SafeFileHandle.DangerousGetHandle() };
             IntPtr pFi = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
             try
             {
@@ -171,53 +174,51 @@ namespace SpyCut.Core
         }
 
         // Returns null when the file's hash is not in any catalog.
-        static SigResult VerifyCatalog(string path, string hashAlg)
+        static SigResult VerifyCatalog(string path, FileStream fs, string hashAlg)
         {
             IntPtr hCatAdmin;
             if (!CryptCATAdminAcquireContext2(out hCatAdmin, IntPtr.Zero, hashAlg, IntPtr.Zero, 0)) return null;
             IntPtr hCatInfo = IntPtr.Zero;
             try
             {
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                fs.Position = 0;
+                uint cb = 0;
+                CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, fs.SafeFileHandle, ref cb, null, 0);
+                if (cb == 0 || cb > 256) return null;
+                byte[] hash = new byte[cb];
+                if (!CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, fs.SafeFileHandle, ref cb, hash, 0)) return null;
+
+                hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hash, cb, 0, IntPtr.Zero);
+                if (hCatInfo == IntPtr.Zero) return null;
+
+                var ci = new CATALOG_INFO { cbStruct = (uint)Marshal.SizeOf(typeof(CATALOG_INFO)) };
+                if (!CryptCATCatalogInfoFromContext(hCatInfo, ref ci, 0)) return null;
+
+                GCHandle hHash = GCHandle.Alloc(hash, GCHandleType.Pinned);
+                IntPtr pCi = IntPtr.Zero;
+                try
                 {
-                    uint cb = 0;
-                    CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, fs.SafeFileHandle, ref cb, null, 0);
-                    if (cb == 0 || cb > 256) return null;
-                    byte[] hash = new byte[cb];
-                    if (!CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, fs.SafeFileHandle, ref cb, hash, 0)) return null;
-
-                    hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hash, cb, 0, IntPtr.Zero);
-                    if (hCatInfo == IntPtr.Zero) return null;
-
-                    var ci = new CATALOG_INFO { cbStruct = (uint)Marshal.SizeOf(typeof(CATALOG_INFO)) };
-                    if (!CryptCATCatalogInfoFromContext(hCatInfo, ref ci, 0)) return null;
-
-                    GCHandle hHash = GCHandle.Alloc(hash, GCHandleType.Pinned);
-                    IntPtr pCi = IntPtr.Zero;
-                    try
+                    var wci = new WINTRUST_CATALOG_INFO
                     {
-                        var wci = new WINTRUST_CATALOG_INFO
-                        {
-                            cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_CATALOG_INFO)),
-                            pcwszCatalogFilePath = ci.wszCatalogFile,
-                            pcwszMemberTag = BitConverter.ToString(hash).Replace("-", ""),
-                            pcwszMemberFilePath = path,
-                            hMemberFile = fs.SafeFileHandle.DangerousGetHandle(),
-                            pbCalculatedFileHash = hHash.AddrOfPinnedObject(),
-                            cbCalculatedFileHash = cb,
-                            hCatAdmin = hCatAdmin
-                        };
-                        pCi = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_CATALOG_INFO)));
-                        Marshal.StructureToPtr(wci, pCi, false);
-                        SigResult r = RunWinVerifyTrust(WTD_CHOICE_CATALOG, pCi, SigKind.Catalog);
-                        Marshal.DestroyStructure(pCi, typeof(WINTRUST_CATALOG_INFO));
-                        return r;
-                    }
-                    finally
-                    {
-                        if (pCi != IntPtr.Zero) Marshal.FreeHGlobal(pCi);
-                        hHash.Free();
-                    }
+                        cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_CATALOG_INFO)),
+                        pcwszCatalogFilePath = ci.wszCatalogFile,
+                        pcwszMemberTag = BitConverter.ToString(hash).Replace("-", ""),
+                        pcwszMemberFilePath = path,
+                        hMemberFile = fs.SafeFileHandle.DangerousGetHandle(),
+                        pbCalculatedFileHash = hHash.AddrOfPinnedObject(),
+                        cbCalculatedFileHash = cb,
+                        hCatAdmin = hCatAdmin
+                    };
+                    pCi = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_CATALOG_INFO)));
+                    Marshal.StructureToPtr(wci, pCi, false);
+                    SigResult r = RunWinVerifyTrust(WTD_CHOICE_CATALOG, pCi, SigKind.Catalog);
+                    Marshal.DestroyStructure(pCi, typeof(WINTRUST_CATALOG_INFO));
+                    return r;
+                }
+                finally
+                {
+                    if (pCi != IntPtr.Zero) Marshal.FreeHGlobal(pCi);
+                    hHash.Free();
                 }
             }
             catch (IOException) { return null; }

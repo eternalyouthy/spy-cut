@@ -33,8 +33,16 @@ Describe 'Resolve-STShellFolder (Desktop resolution)' {
     It 'follows redirection stored with a user variable' {
         Resolve-STShellFolder -Raw '%OneDrive%\Desktop' -Default $default -UserVars $vars | Should Be 'X:\Profiles\alice\OneDrive\Desktop'
     }
-    It 'accepts GPO redirection to a UNC path' {
-        Resolve-STShellFolder -Raw '\\server\share\alice\Desktop' -Default $default -UserVars $vars | Should Be '\\server\share\alice\Desktop'
+    It 'never sends SYSTEM to a server or a device because a user''s registry says so' {
+        foreach ($v in '\\server\share\alice\Desktop', '//server/share/x', '\\?\C:\x', '\\.\pipe\x', 'C:x') { Resolve-STShellFolder -Raw $v -Default $default -UserVars $vars | Should Be $default }
+    }
+    It 'takes a folder on another drive, but none of Windows, of somebody else or above the profile' {
+        $m = Get-STMachineFolders; $all = Split-Path -Parent $m.SystemRoot
+        $me = Join-Path $all 'Profiles\alice'
+        foreach ($v in (Join-Path $me 'OneDrive\Desktop'), 'X:\Moved\Desktop', (Join-Path $all 'MyDesktop')) { Test-STUserFolderAllowed $v $me | Should Be $true }
+        foreach ($v in $m.SystemRoot, (Join-Path $m.SystemRoot 'System32'), (Join-Path $m.ProgramData 'x'), (Join-Path $m.ProgramFiles 'x'), (Join-Path $all 'Profiles\bob\Desktop'), (Join-Path $all 'Profiles'), $all, "$me\..\bob\Desktop", '\\server\x', '', $null) {
+            Test-STUserFolderAllowed $v $me | Should Be $false
+        }
     }
     It 'falls back to the default when the value is missing' {
         Resolve-STShellFolder -Raw $null -Default $default -UserVars $vars | Should Be $default
@@ -246,6 +254,41 @@ Describe 'Set-STInstallAcl (install folder layout, D42)' {
     }
 }
 
+Describe 'A folder that was waiting before the first install (D71)' {
+    $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $e2e = $p.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544') -and ($env:SPYCUT_E2E -eq '1')
+    It 'trusts a folder of Windows, nothing, and no one else''s folder, file or link' {
+        Get-STRootDistrust ([Environment]::GetFolderPath('System')) | Should BeNullOrEmpty
+        Get-STRootDistrust (Join-Path $TestDrive 'not there') | Should BeNullOrEmpty
+        $d = Join-Path $TestDrive 'waiting'; [void][IO.Directory]::CreateDirectory($d)
+        Get-STRootDistrust $d | Should Match 'belongs to|can write to it'
+        [IO.File]::WriteAllText("$d\f", 'x'); Get-STRootDistrust "$d\f" | Should Match 'is a file'
+        $j = Join-Path $TestDrive 'waiting-link'; $null = & cmd.exe /c mklink /J "$j" "$d"
+        try { Get-STRootDistrust $j | Should Match 'junction'; Get-STRootDistrust "$j\x" | Should Match 'junction' } finally { [IO.Directory]::Delete($j, $false) }
+    }
+    It 'is moved aside unread; a new one is closed from the start' -Skip:(-not $e2e) {
+        $root = Join-Path $TestDrive 'pre\SpyCut'; [void][IO.Directory]::CreateDirectory("$root\data"); [IO.File]::WriteAllText("$root\data\config.json", '{"mode":"Test"}')
+        $null = & icacls.exe $root /grant '*S-1-5-32-545:(OI)(CI)M' 2>&1
+        $aside = Initialize-STInstallRoot -Path $root 3>$null
+        $aside | Should Match 'untrusted-[0-9a-f]{8}$'
+        [IO.File]::Exists("$aside\data\config.json") | Should Be $true
+        @([IO.Directory]::GetFileSystemEntries($root)).Count | Should Be 0
+        Get-STRootDistrust $root | Should BeNullOrEmpty
+        (Get-Acl -LiteralPath $root).GetOwner([Security.Principal.SecurityIdentifier]).Value | Should Be 'S-1-5-32-544'
+        [IO.File]::WriteAllText("$root\mine.txt", 'x')
+        Initialize-STInstallRoot -Path $root | Should BeNullOrEmpty                 # an update leaves it alone
+        [IO.File]::Exists("$root\mine.txt") | Should Be $true
+    }
+    It 'compiles in a folder of administrators only, and cleans up' {
+        $old = $env:TEMP
+        $in = Invoke-STWithClosedTemp { $env:TEMP }
+        $env:TEMP | Should Be $old
+        if (Test-STAdmin) { $in | Should Match 'Temp\\SpyCut-[0-9a-f]{32}$'; [IO.Directory]::Exists($in) | Should Be $false } else { $in | Should Be $old }
+        { Invoke-STWithClosedTemp { throw 'inner' } } | Should Throw 'inner'
+        $env:TEMP | Should Be $old
+    }
+}
+
 Describe 'Test-STInstallerAlive' {
     $written = [datetime]::new(2026, 1, 2, 10, 0, 0, [DateTimeKind]::Utc)
     $marker = [pscustomobject]@{ utc = $written.ToString('o'); pid = 4242 }
@@ -295,6 +338,29 @@ Describe 'Data lock and state.json recovery' {
         $m = $null
         try { $m = New-Object Threading.Mutex($true, 'Global\SpyCut.Data') } catch { }             # an installed older SpyCut may own it
         try { Invoke-STLocked { 1 } -TimeoutMs 200 | Should Be 1 } finally { if ($m) { $m.Dispose() } }
+    }
+    It 'a sign of tampering waits for the lock and is written even if it never comes' {
+        $lock = Join-Path $paths.Data '.lock'
+        Add-STTamperSignal -Kind 'tamper-one' -Cause 'a'
+        $h = New-Object IO.FileStream($lock, 'OpenOrCreate', 'ReadWrite', 'None')
+        try { Add-STTamperSignal -Kind 'tamper-two' -Cause 'b' } finally { $h.Dispose() }
+        (@(Get-STTamperSignals | ForEach-Object { $_.kind }) -join ',') | Should Be 'tamper-one,tamper-two'
+    }
+    It 'two writers at once: the file is always whole, and one of the two' {
+        $f = Join-Path $paths.Data 'two.txt'; $common = Join-Path $repo 'src\Common.psm1'
+        $jobs = foreach ($c in 'a', 'b') {
+            $ps = [PowerShell]::Create()
+            [void]$ps.AddScript({ param($m, $f, $c, $root) Import-Module $m -DisableNameChecking; Set-STInstallRootOverride $root; foreach ($i in 1..60) { try { Write-STAtomicText -Path $f -Text ($c * 20000) } catch { } } }).AddArgument($common).AddArgument($f).AddArgument($c).AddArgument((Join-Path $TestDrive 'pd\SpyCut'))
+            [pscustomobject]@{ Ps = $ps; Async = $ps.BeginInvoke() }
+        }
+        $bad = 0; $seen = 0
+        while (@($jobs | Where-Object { -not $_.Async.IsCompleted }).Count) {
+            try { $t = [IO.File]::ReadAllText($f) } catch { continue }
+            $seen++; if ($t.Length -ne 20000 -or $t -cne ([string]$t[0] * 20000)) { $bad++ }
+        }
+        foreach ($j in $jobs) { [void]$j.Ps.EndInvoke($j.Async); $j.Ps.Dispose() }
+        $seen | Should BeGreaterThan 0; $bad | Should Be 0
+        ([IO.File]::ReadAllText($f)).Length | Should Be 20000
     }
     It 'sets a damaged state.json aside and hands out a new one that knows it was recovered' {
         [IO.File]::WriteAllText($paths.State, '{ "armed": [')

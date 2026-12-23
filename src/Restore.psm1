@@ -143,15 +143,16 @@ function Write-STShortcutFile {
     <# Writes the .lnk; an existing file of that name is replaced only if it is a plain file. #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
     if (Test-STReparseChain (Split-Path -Parent $Path)) { return 'folder is behind a junction or symbolic link' }
-    try {
-        if ([IO.File]::Exists($Path)) {
-            if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { return 'a link with that name already exists' }
-            [IO.File]::Delete($Path)
-        }
-        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
-        return $null
-    } catch { return $_.Exception.Message }
+    # The Desktop belongs to its user, who could swap it for a junction after the check above: written through the open folder.
+    try { return [SpyCut.Core.FolderFile]::Write((Split-Path -Parent $Path), (Split-Path -Leaf $Path), $Bytes, $true) } catch { return $_.Exception.Message }
+}
+
+function Remove-STShortcutFile {
+    <# Deletes a .lnk from somebody's Desktop, through the open folder like Write-STShortcutFile. Returns the line to show. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $err = try { [SpyCut.Core.FolderFile]::Delete((Split-Path -Parent $Path), (Split-Path -Leaf $Path)) } catch { $_.Exception.Message }
+    if ($err) { return "could not remove ${Path}: $err" }
+    return "removed $Path"
 }
 
 function Test-STSameLink {
@@ -325,8 +326,7 @@ function Remove-STReportShortcuts {
     $paths += @($Targets | Where-Object { $_ -and $_.path } | ForEach-Object { [string]$_.path })
     $out = @()
     foreach ($p in ($paths | Select-Object -Unique)) {
-        if (-not (Test-STOurReportsShortcut $p)) { continue }
-        try { [IO.File]::Delete($p); $out += "removed $p" } catch { $out += "could not remove ${p}: $($_.Exception.Message)" }
+        if (Test-STOurReportsShortcut $p) { $out += Remove-STShortcutFile $p }
     }
     return $out
 }
@@ -338,8 +338,7 @@ function Remove-STRestoreShortcuts {
     if ($Name) { $paths += @(Get-STShortcutTargets -Name $Name | Where-Object { $_.path } | ForEach-Object { $_.path }) }
     $out = @()
     foreach ($p in ($paths | Select-Object -Unique)) {
-        if (-not (Test-STOurShortcut $p)) { continue }
-        try { [IO.File]::Delete($p); $out += "removed $p" } catch { $out += "could not remove ${p}: $($_.Exception.Message)" }
+        if (Test-STOurShortcut $p) { $out += Remove-STShortcutFile $p }
     }
     return $out
 }
@@ -529,6 +528,7 @@ function Set-STStateRestored {
         $l | Add-Member -NotePropertyName active -NotePropertyValue $false -Force
         $l | Add-Member -NotePropertyName endedUtc -NotePropertyValue $Utc -Force
         $l | Add-Member -NotePropertyName endedBy -NotePropertyValue $By -Force
+        $l | Add-Member -NotePropertyName endId -NotePropertyValue ([guid]::NewGuid().ToString('N')) -Force      # tells this restore from an earlier one, whatever the clock says
         $changed = $true
     }
     if ($null -ne (Get-Prop $State 'hotlist')) { $State | Add-Member -NotePropertyName hotlist -NotePropertyValue @() -Force; $changed = $true }
@@ -650,6 +650,12 @@ function Invoke-STNetworkRestore {
     $ad = @(Get-Prop $l 'disabledAdapters' @())
     if ($ad.Count) {
         foreach ($m in @(Restore-STAdapters -Records $ad)) { if ($m -like 'enabled *') { $done.Add($m) } else { $problems.Add($m) } }
+    }
+    $lost = @(Get-STLostAdapters -State $state)
+    if ($lost.Count) {
+        foreach ($m in @(Restore-STAdapters -Records $lost)) {
+            if ($m -like 'enabled *') { $done.Add("$m (SpyCut's list of what it had turned off was lost, so every network adapter that was off is on again; if you had turned this one off yourself, turn it off again)") } else { $problems.Add($m) }
+        }
     }
     $prof = @(Get-Prop $l 'profilesTurnedOn' @() | ForEach-Object { [int]$_ })
     if ($prof.Count) {

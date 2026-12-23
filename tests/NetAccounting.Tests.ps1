@@ -8,6 +8,16 @@ $e2e = (Test-STAdmin) -and ($env:SPYCUT_E2E -eq '1')
 $t0 = [datetime]::UtcNow
 
 function New-Key([int]$ProcId, [string]$Address = '203.0.113.5', [int]$Port = 443, [bool]$Udp = $false) { return [SpyCut.Core.FlowKey]::From($ProcId, $Udp, [Net.IPAddress]$Address, $Port) }
+Describe 'Who talked to a port of this PC itself' {
+    It 'names the process and the port, also after it has gone' {
+        $r = New-Object SpyCut.Core.NetRing; $t = [datetime]::UtcNow
+        $r.AddSend((New-Key 100 '127.0.0.1' 9222), 200, $t); $r.AddSend((New-Key 101 '::1' 9222), 200, $t); $r.AddSend((New-Key 102), 200, $t)
+        $r.AddSend((New-Key 103 '127.0.0.1' 9222 $true), 200, $t); $r.AddSend((New-Key 104 '127.0.0.1' 9222), 200, $t.AddSeconds(-30))
+        $c = @($r.LocalClients($t.AddSeconds(-10)) | Sort-Object Pid)
+        (@($c | ForEach-Object { "$($_.Pid) $($_.Remote) $($_.RemotePort) $($_.State)" }) -join '; ') | Should Be '100 127.0.0.1 9222 ESTABLISHED; 101 ::1 9222 ESTABLISHED'
+    }
+}
+
 function New-Tree([int[]]$Ids) {
     $l = New-Object 'Collections.Generic.List[SpyCut.Core.LeakMember]'
     foreach ($i in $Ids) { $m = New-Object SpyCut.Core.LeakMember; $m.Pid = $i; $l.Add($m) }

@@ -428,6 +428,11 @@ function New-STRedactor {
         if ($acc.Count -gt 1 -and $acc[0] -notin 'BUILTIN', 'NT AUTHORITY', 'AzureAD', 'MicrosoftAccount') { $names[$acc[0]] = '<computer>' }
         foreach ($f in 'Desktop', 'Documents', 'Downloads', 'Pictures', 'Videos', 'Music') { $folders += "$($u.ProfilePath)\$f" }
         if ([IO.Directory]::Exists($u.ProfilePath)) { try { $folders += [IO.Directory]::GetDirectories($u.ProfilePath, 'OneDrive*') } catch { } }
+        # "OneDrive - Contoso": the company is private, too, and the folders of its teams lie next to it in one named after it.
+        foreach ($f in @($folders)) {
+            if ([string]$f -notmatch '\\OneDrive - ([^\\]{2,})\\?$' -or $Matches[1] -eq 'Personal') { continue }
+            $names[$Matches[1]] = '<company>'; $folders += "$($u.ProfilePath)\$($Matches[1])"
+        }
     }
     $folders += @($folders | Where-Object { $_ } | ForEach-Object { [SpyCut.Core.PathNorm]::Short($_) })
     if ($Computer) { $names[$Computer] = '<computer>' }

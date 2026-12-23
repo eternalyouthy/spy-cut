@@ -206,6 +206,22 @@ function Restore-STAdapters {
     return $out
 }
 
+function Get-STLostAdapters {
+    <#
+        Adapters to turn on although no record names them: SpyCut's list of what a lockdown turned off was lost with
+        state.json (damaged or deleted), and physical adapters are off. Without this the PC would stay offline and
+        nobody would say why. $null $State = there is no readable state.json at all.
+    #>
+    param($State, [scriptblock]$List = { @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue) })
+    if ($null -ne $State) {
+        if (-not (Test-STStateRecovered $State)) { return @() }
+        $l = if ($State.PSObject.Properties['lockdown']) { $State.lockdown } else { $null }
+        $unknown = $null -eq $l -or -not $l.PSObject.Properties['disabledAdapters'] -or ($l.PSObject.Properties['adaptersUnknown'] -and $l.adaptersUnknown)
+        if (-not $unknown -or ($l -and $l.PSObject.Properties['disabledAdapters'] -and @($l.disabledAdapters).Count)) { return @() }
+    }
+    return @(& $List | Where-Object { $_.HardwareInterface -and [string]$_.AdminStatus -eq 'Down' } | ForEach-Object { [pscustomobject]@{ name = [string]$_.Name; interfaceGuid = [string]$_.InterfaceGuid } })
+}
+
 function Restore-STFirewallProfiles {
     <# Turns profiles back off that a lockdown turned on (NET_FW_PROFILE2 values). #>
     param([int[]]$Profiles = @())
@@ -346,6 +362,7 @@ function Repair-STState {
         if ($wfp -or $rules.Count) {
             $m = @(@(if ($wfp) { 'wfp' }) + @(if ($rules.Count) { 'firewall' })) -join '+'
             [void](Set-STLockdownRecord -State $s -Method $m -Rules ([string[]]$rules) -Wfp:$wfp)
+            $s.lockdown | Add-Member -NotePropertyName adaptersUnknown -NotePropertyValue $true -Force      # which ones it had turned off is lost
         }
         Save-STJson -InputObject $s -Path $p -Depth 12
         return "state.json was $($s.recoveredFrom)"
@@ -353,6 +370,6 @@ function Repair-STState {
 }
 
 Export-ModuleMember -Function Get-STEnabledBlockRules, Test-STLockdownInPlace, Repair-STState, Get-STFirewallGroup, Get-STFirewallRuleSpecs, Install-STFirewallRules, Get-STFirewallRules, Remove-STFirewallRules,
-    Set-STFirewallRulesEnabled, Test-STFirewallUsable, Invoke-STAdapterLockdown, Restore-STAdapters, Restore-STFirewallProfiles,
+    Set-STFirewallRulesEnabled, Test-STFirewallUsable, Invoke-STAdapterLockdown, Restore-STAdapters, Get-STLostAdapters, Restore-STFirewallProfiles,
     Get-STRdpStatus, Get-STRemoteAccessTools, Set-STLockdownRecord, Test-STLockdownActive,
     New-STWfpOptions, ConvertTo-STRuleSpecArray, Get-STRuleSpecsFor, Install-STWfpBase, Remove-STWfpLockdown, Get-STGuardArming

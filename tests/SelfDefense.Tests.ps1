@@ -409,7 +409,8 @@ Describe 'Noticed at once: auditing off, log cleared, auditing entry removed (D6
         New-STWatcherQuery -Tampering | Should Match 'EventID=1102'
         New-STWatcherQuery -AfterRecordId 7 | Should Not Match '4719'
         $w = Read-STText (Join-Path $repo 'src\Watcher.ps1')
-        @([regex]::Matches($w, 'New-STWatcherQuery -Tampering')).Count | Should Be 2
+        @([regex]::Matches($w, 'New-STWatcherQuery -Tampering')).Count | Should Be 3          # start, log cleared, changed whitelist
+        $w | Should Match 'if \(\$q -cne \$query\) \{ \$pump\.ReplaceQuery\(\$q\)'
         $w | Should Match '\$backlogQuery = New-STWatcherQuery -ExcludeProcess'
     }
     It 'a loop fills neither the Desktop nor the report: the first at once, then one in ten minutes with the number' {

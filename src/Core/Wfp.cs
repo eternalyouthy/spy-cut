@@ -656,7 +656,8 @@ namespace SpyCut.Core
     /// Re-applies an active lockdown whenever something undoes it (no exception for "a human did it":
     /// from inside the PC a person and admin malware look the same). The deliberate ways out write
     /// lockdown.endedBy to state.json first; on any change the guard reads that record and stands down
-    /// only if it ended after the guard was armed.
+    /// only if it ended after the guard was armed. Every restore leaves an id of its own (lockdown.endId): an id the
+    /// guard did not find when it was armed is a new restore, whatever the clock said meanwhile (D71).
     /// </summary>
     public sealed class LockdownGuard : IDisposable
     {
@@ -683,6 +684,7 @@ namespace SpyCut.Core
         string[] _rules = new string[0];
         readonly List<Guid> _adapters = new List<Guid>();
         DateTime _armedUtc;
+        string _armedEnd = UnknownEnd;
         DateTime _lastBoxUtc = DateTime.MinValue;
         int _sinceBox;
         string _trigger;
@@ -700,6 +702,10 @@ namespace SpyCut.Core
 
         public bool Armed { get { return _armed; } }
         public DateTime ArmedUtc { get { return _armedUtc; } }
+        /// <summary>state.json could not be read: only the time of a restore can tell whether it came later.</summary>
+        public const string UnknownEnd = "?";
+        /// <summary>The id of the newest restore on record when the guard was armed; "" = none.</summary>
+        public string ArmedEndId { get { return _armedEnd; } }
         public bool Running { get { return _thread != null && _thread.IsAlive; } }
 
         /// <summary>Guards what this lockdown applied. Every call moves the "armed since" time forward (a restore before it no longer counts).</summary>
@@ -708,6 +714,8 @@ namespace SpyCut.Core
             lock (_lock)
             {
                 _armedUtc = DateTime.UtcNow;
+                bool missing;
+                _armedEnd = EndIdOf(ReadState(out missing), missing);
                 if (!_armed) { _guardWfp = false; _rules = new string[0]; _adapters.Clear(); }
                 _guardWfp |= wfp;
                 var set = new List<string>(_rules);
@@ -740,7 +748,7 @@ namespace SpyCut.Core
             lock (_lock)
             {
                 if (!_armed) return true;
-                if (stateJson == null || Wanted(stateJson, _armedUtc, out endedBy)) return false;
+                if (stateJson == null || Wanted(stateJson, _armedUtc, _armedEnd, out endedBy)) return false;
                 Disarm();
                 return true;
             }
@@ -928,23 +936,51 @@ namespace SpyCut.Core
             return n;
         }
 
-        bool StillWanted(out string endedBy)
+        /// <summary>The text of state.json; null if it is missing or cannot be read.</summary>
+        string ReadState(out bool missing)
         {
-            endedBy = null;
-            string text = null;
-            for (int i = 0; i < 3 && text == null; i++)
+            missing = false;
+            if (string.IsNullOrEmpty(StatePath)) return null;
+            for (int i = 0; i < 3; i++)
             {
                 try
                 {
                     using (var fs = new FileStream(StatePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (var rd = new StreamReader(fs, Encoding.UTF8)) text = rd.ReadToEnd();
+                    using (var rd = new StreamReader(fs, Encoding.UTF8)) return rd.ReadToEnd();
                 }
-                catch (FileNotFoundException) { return true; }
-                catch (DirectoryNotFoundException) { return true; }
+                catch (FileNotFoundException) { missing = true; return null; }
+                catch (DirectoryNotFoundException) { missing = true; return null; }
                 catch { Thread.Sleep(30); }
             }
-            if (text == null) return true;                     // unreadable: fail closed
-            return Wanted(text, _armedUtc, out endedBy);
+            return null;
+        }
+
+        bool StillWanted(out string endedBy)
+        {
+            endedBy = null;
+            bool missing;
+            string text = ReadState(out missing);
+            return text == null || Wanted(text, _armedUtc, _armedEnd, out endedBy);      // missing or unreadable: fail closed
+        }
+
+        static Dictionary<string, object> LockdownOf(string stateJson)
+        {
+            object root;
+            try { root = MiniJson.Parse(stateJson); } catch { return null; }
+            var o = root as Dictionary<string, object>;
+            object lo;
+            return o != null && o.TryGetValue("lockdown", out lo) ? lo as Dictionary<string, object> : null;
+        }
+
+        /// <summary>Id of the restore on record in this state.json text; "" = none, UnknownEnd = the text says nothing.</summary>
+        public static string EndIdOf(string stateJson, bool missing)
+        {
+            if (missing) return "";
+            if (stateJson == null) return UnknownEnd;
+            try { if (!(MiniJson.Parse(stateJson) is Dictionary<string, object>)) return UnknownEnd; } catch { return UnknownEnd; }
+            var l = LockdownOf(stateJson);
+            object id;
+            return l != null && l.TryGetValue("endId", out id) && id is string ? (string)id : "";
         }
 
         /// <summary>
@@ -952,20 +988,24 @@ namespace SpyCut.Core
         /// at or after the time the guard was armed. A missing record, an older restore or an unreadable
         /// file keep it wanted (the state of a fresh lockdown may not be written yet).
         /// </summary>
-        public static bool Wanted(string stateJson, DateTime armedUtc, out string endedBy)
+        public static bool Wanted(string stateJson, DateTime armedUtc, out string endedBy) { return Wanted(stateJson, armedUtc, UnknownEnd, out endedBy); }
+
+        /// <param name="armedEnd">the restore on record when the guard was armed (EndIdOf). A record with another id is a
+        /// restore that came later, even if the clock was put back meanwhile; without ids the times decide.</param>
+        public static bool Wanted(string stateJson, DateTime armedUtc, string armedEnd, out string endedBy)
         {
             endedBy = null;
-            object root;
-            try { root = MiniJson.Parse(stateJson); } catch { return true; }
-            var o = root as Dictionary<string, object>;
-            if (o == null) return true;
-            object lo; if (!o.TryGetValue("lockdown", out lo)) return true;
-            var l = lo as Dictionary<string, object>;
+            var l = LockdownOf(stateJson);
             if (l == null) return true;
             object act; if (l.TryGetValue("active", out act) && act is bool && (bool)act) return true;
             object eu; DateTime ended;
             if (!l.TryGetValue("endedUtc", out eu) || !TryUtc(eu as string, out ended)) return true;
-            if (ended < armedUtc.AddMilliseconds(-1)) return true;
+            object id; string endId = l.TryGetValue("endId", out id) ? id as string : null;
+            if (!string.IsNullOrEmpty(endId) && armedEnd != null && armedEnd != UnknownEnd)
+            {
+                if (endId == armedEnd) return true;
+            }
+            else if (ended < armedUtc.AddMilliseconds(-1)) return true;
             object by; endedBy = l.TryGetValue("endedBy", out by) && by is string ? (string)by : "restore";
             return false;
         }

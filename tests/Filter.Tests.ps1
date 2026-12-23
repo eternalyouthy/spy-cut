@@ -357,11 +357,38 @@ Describe 'ContentProbe (credential stores under a harmless name)' {
         [SpyCut.Core.ContentProbe]::Identify($null, 0, $null) | Should BeNullOrEmpty
     }
     It 'reports a file its reader keeps locked, and nothing for a missing one' {
-        New-File "$TestDrive\probe\a.tmp"
+        New-File "$TestDrive\probe\a.tmp"; [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\a.tmp") | Should BeNullOrEmpty
+        [IO.File]::WriteAllText("$TestDrive\probe\a.tmp", "SQLite format 3`0 CREATE TABLE logins (x)")
         $h = [IO.File]::Open("$TestDrive\probe\a.tmp", 'Open', 'Read', 'None')
-        try { [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\a.tmp") | Should Match 'locked' } finally { $h.Dispose() }
-        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\a.tmp") | Should BeNullOrEmpty
+        # as an administrator SpyCut may read it like a backup program, lock or not
+        try { [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\a.tmp") | Should Match $(if ([SpyCut.Core.AnyFile]::ReadsEverything) { 'locked|browser database' } else { 'locked' }) } finally { $h.Dispose() }
         [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\none.tmp") | Should BeNullOrEmpty
+    }
+    It 'a file whose owner locked everybody out is read anyway (administrator) or reported, never called harmless' {
+        $f = "$TestDrive\probe\denied.tmp"; [IO.File]::WriteAllText($f, "SQLite format 3`0 CREATE TABLE logins (x)")
+        $acl = [IO.File]::GetAccessControl($f); $old = $acl.GetSecurityDescriptorSddlForm('Access')
+        $deny = New-Object Security.AccessControl.FileSecurity; $deny.SetSecurityDescriptorSddlForm('D:P(D;;FR;;;WD)', 'Access')
+        [IO.File]::SetAccessControl($f, $deny)
+        try {
+            { [IO.File]::ReadAllText($f) } | Should Throw
+            if ([SpyCut.Core.AnyFile]::ReadsEverything) { [SpyCut.Core.ContentProbe]::Look($f) | Should Match 'browser database'; [SpyCut.Core.AnyFile]::Sha256($f, 1MB).Length | Should Be 64 }
+            else { [SpyCut.Core.ContentProbe]::Look($f) | Should Be ([SpyCut.Core.ContentProbe]::Closed) }
+        } finally { $deny.SetSecurityDescriptorSddlForm($old, 'Access'); [IO.File]::SetAccessControl($f, $deny) }
+    }
+    It 'a folder is no file' {
+        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe") | Should BeNullOrEmpty
+        [SpyCut.Core.AnyFile]::Exists("$TestDrive\probe") | Should Be $false
+        { [SpyCut.Core.AnyFile]::OpenRead("$TestDrive\probe") } | Should Throw
+    }
+    It 'knows a database log that was copied away under another name, and leaves one next to its database alone' {
+        $wal = [byte[]](0x37, 0x7f, 0x06, 0x82) + (New-Object byte[] 60)
+        foreach ($n in 'x.tmp', 'orphan.sqlite-wal', 'app.db', 'app.db-wal') { [IO.File]::WriteAllBytes("$TestDrive\probe\$n", $wal) }
+        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\x.tmp") | Should Match 'write-ahead log'
+        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\orphan.sqlite-wal") | Should Match 'write-ahead log'
+        [SpyCut.Core.ContentProbe]::Look("$TestDrive\probe\app.db-wal") | Should BeNullOrEmpty
+    }
+    It 'sees through the other spelling of a file name' {
+        [SpyCut.Core.PathNorm]::Normalize('C:\x\Login Data::$DATA') | Should Be 'C:\x\Login Data'
     }
 }
 

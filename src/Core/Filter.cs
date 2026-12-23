@@ -140,8 +140,8 @@ namespace SpyCut.Core
             if (string.IsNullOrEmpty(path) || !_map.TryGetValue(path, out s)) return null;
             try
             {
-                var fi = new FileInfo(path);
-                if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != s.Ticks || fi.Length != s.Length) return null;
+                var fi = AnyFile.Facts(path);
+                if (!fi.Exists || fi.WriteTicks != s.Ticks || fi.Length != s.Length) return null;
                 if (string.IsNullOrEmpty(s.Stamp) || s.Stamp != FileStamp.Get(path)) return null;
             }
             catch { return null; }
@@ -151,16 +151,16 @@ namespace SpyCut.Core
         /// <summary>Verifies now (slow: hashes the file) and stores the result unless the file changed meanwhile.</summary>
         public SigInfo VerifyAndStore(string path)
         {
-            var fi = new FileInfo(path);
-            if (!fi.Exists) return null;
-            long t = fi.LastWriteTimeUtc.Ticks, l = fi.Length;
+            var fi = AnyFile.Facts(path);
+            if (!fi.Exists || fi.IsDirectory) return null;
+            long t = fi.WriteTicks, l = fi.Length;
             string stamp = FileStamp.Get(path);
             SigResult r = Authenticode.Verify(path);
             bool uw = Acl.IsUserWritable(path);
             string sha = null;
             if (r.Status.ToString() == "NotSigned") { try { sha = Hotlist.Sha256Of(path, long.MaxValue); } catch { } }
-            fi.Refresh();
-            if (!fi.Exists || fi.LastWriteTimeUtc.Ticks != t || fi.Length != l || stamp == null || stamp != FileStamp.Get(path)) return null;
+            fi = AnyFile.Facts(path);
+            if (!fi.Exists || fi.WriteTicks != t || fi.Length != l || stamp == null || stamp != FileStamp.Get(path)) return null;
             var s = new SigInfo { Ticks = t, Length = l, Status = r.Status.ToString(), Signer = r.SignerName, UserWritable = uw, VerifiedUtc = DateTime.UtcNow, Stamp = stamp, Sha256 = sha };
             _map[path] = s;
             _dirty.Enqueue(path);

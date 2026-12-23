@@ -223,7 +223,7 @@ Describe 'Invoke-STDiscovery on a synthetic machine' {
         @($fx.warnings | Where-Object { $_ -match 'suspicious' }).Count | Should Be 1
         @($fx.targets | Where-Object { $_.path -like '*elsewhere*' }).Count | Should Be 0
         $dir = $fx.targets | Where-Object { $_.kind -eq 'dir' }
-        ($dir.match -join ',') | Should Be 'logins.json,logins-backup.json'
+        ($dir.match -join ',') | Should Be 'logins.json,logins-backup.json,cookies.sqlite-wal'
         @($fx.targets | Where-Object { $_.path -like '*key4.db' }).Count | Should Be 1
     }
     It 'arms Telegram tdata files and the 16-hex subfolder, not emoji' {

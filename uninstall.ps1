@@ -81,6 +81,10 @@ try {
         foreach ($l in @(Restore-STAdapters -Records @($state.lockdown.disabledAdapters))) { Write-Host "  $l" }
         foreach ($l in @(Restore-STFirewallProfiles -Profiles ([int[]]@($state.lockdown.profilesTurnedOn)))) { Write-Host "  $l" }
     }
+    # The list of adapters a lockdown turned off is lost with state.json: SpyCut must not leave with the PC offline.
+    if ($state -or (Test-Path -LiteralPath $paths.Root)) {
+        foreach ($l in @(Restore-STAdapters -Records @(Get-STLostAdapters -State $state))) { Write-Host "  $l (the list of what a lockdown had turned off was lost, so every adapter that was off is on again)" }
+    }
     $n = Remove-STFirewallRules
     Write-Host "  removed $n firewall rule(s)"
 } catch {

@@ -80,14 +80,12 @@ namespace SpyCut.Core
     /// <summary>Where a file was downloaded from (Mark-of-the-Web).</summary>
     public static class DownloadMark
     {
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-
         public static string HostUrl(string path)
         {
             try
             {
-                using (var h = CreateFileW(path + ":Zone.Identifier", 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                int err;
+                using (var h = AnyFile.Open(path + ":Zone.Identifier", AnyFile.GENERIC_READ, true, out err))
                 {
                     if (h.IsInvalid) return null;
                     using (var f = new FileStream(h, FileAccess.Read))
@@ -118,7 +116,7 @@ namespace SpyCut.Core
             public readonly List<Sibling> List = new List<Sibling>();
         }
 
-        static long SizeOf(string path) { try { var f = new FileInfo(path); return f.Exists ? f.Length : -1; } catch { return -1; } }
+        static long SizeOf(string path) { return AnyFile.Facts(path).Length; }
 
         /// <summary>Everything that may be a sibling, frozen (Armed). Signatures and hashes wait until the network is cut.</summary>
         SiblingSet HoldSiblings(string trigger, int offenderPid, string offenderImage, DateTime? offenderCreatedUtc, int parentPid, List<Held> held)

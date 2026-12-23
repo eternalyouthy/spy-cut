@@ -785,6 +785,7 @@ namespace SpyCut.Core
             Mac = new Regex(@"\b(?:[0-9A-F]{2}[-:]){5}[0-9A-F]{2}\b", O),
             ServerName = new Regex(@"((?<![\p{L}\p{N}:\\/])\\\\(?![?.]\\)|\\\\\?\\UNC\\|\\Device\\(?:Mup|LanmanRedirector)\\(?:;[^\\]*\\)*)[^\\/:*?""<>|\s]+", O),
             Login = new Regex(@"(?<=://)[^/\s@""]+@", O),
+            Company = new Regex(@"(?<=\bOneDrive(?: |%20)-(?: |%20))(?!Personal\b)[^\\/:*?""<>|\r\n]+", O),        // "OneDrive - Contoso": whom somebody works for
             PrivateIp = new Regex(@"(?<![\d.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})(?![\d.])|\[?\bf(?:e80|[cd][0-9a-f]{2}):[0-9a-f:%]+\]?", O);
 
         /// <summary>A whole word (a user or computer name), replaced wherever it stands. Longer ones have to be added first.</summary>
@@ -862,6 +863,7 @@ namespace SpyCut.Core
         {
             if (string.IsNullOrEmpty(s)) return s;
             if (s.IndexOf('\\') >= 0 || s.IndexOf('/') >= 0) { s = _personal.Replace(s, PersonalFile); s = ServerName.Replace(s, "$1<server>"); s = Login.Replace(s, "<login>@"); }
+            if (s.IndexOf("OneDrive", StringComparison.OrdinalIgnoreCase) >= 0) s = Company.Replace(s, "<company>");
             if (s.IndexOf("S-1-", StringComparison.OrdinalIgnoreCase) >= 0) s = Sid.Replace(s, "<sid>");
             if (s.IndexOf('@') >= 0) s = Mail.Replace(s, "<e-mail>");
             s = Mac.Replace(s, "<mac>"); s = PrivateIp.Replace(s, "<private-ip>");

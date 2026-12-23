@@ -146,18 +146,17 @@ namespace SpyCut.Core
 
         string Sha(string path)
         {
-            var fi = new FileInfo(path);
-            if (!fi.Exists || fi.Length > MaxKeyBytes) return null;
+            var fi = AnyFile.Facts(path);                 // the copy belongs to the thief, who can lock us out of it
+            if (!fi.Exists || fi.IsDirectory || fi.Length > MaxKeyBytes) return null;
             Cached c;
             lock (_lock)
-                if (_hashes.TryGetValue(path, out c) && c.Length == fi.Length && c.Ticks == fi.LastWriteTimeUtc.Ticks) return c.Sha;
-            string sha;
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var h = SHA256.Create()) sha = BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "");
+                if (_hashes.TryGetValue(path, out c) && c.Length == fi.Length && c.Ticks == fi.WriteTicks) return c.Sha;
+            string sha = AnyFile.Sha256(path, MaxKeyBytes);
+            if (sha == null) return null;
             lock (_lock)
             {
                 if (_hashes.Count > 256) _hashes.Clear();
-                _hashes[path] = new Cached { Length = fi.Length, Ticks = fi.LastWriteTimeUtc.Ticks, Sha = sha };
+                _hashes[path] = new Cached { Length = fi.Length, Ticks = fi.WriteTicks, Sha = sha };
             }
             return sha;
         }
@@ -184,18 +183,18 @@ namespace SpyCut.Core
                 {
                     // A copy left where the portable-app search looks (e.g. %TEMP%\x) is taken for a portable install by the
                     // next rediscovery. Of known folders with the same key_datas, the oldest key file is the real session.
-                    if (refs.Length < 2 || !File.Exists(key)) continue;
+                    if (refs.Length < 2 || !AnyFile.Exists(key)) continue;
                     try
                     {
                         string mine = Sha(key);
                         if (mine == null) continue;
-                        DateTime born = File.GetCreationTimeUtc(key);
+                        DateTime born = AnyFile.Facts(key).CreatedUtc;
                         foreach (var r in refs)
                         {
                             if (r == self) continue;
                             string rk = Path.Combine(r.Root, KeyRelative);
                             string other = Sha(rk);
-                            if (other != null && string.Equals(other, mine, StringComparison.OrdinalIgnoreCase) && File.GetCreationTimeUtc(rk) < born)
+                            if (other != null && string.Equals(other, mine, StringComparison.OrdinalIgnoreCase) && AnyFile.Facts(rk).CreatedUtc < born)
                             {
                                 System.Threading.Interlocked.Increment(ref Hits);
                                 return new SessionCopyHit { AppName = r.AppName, RealRoot = r.Root, CopyRoot = kv.Key, KeyFile = key, How = kv.Value + "; the copy was taken for a portable install" };
@@ -205,7 +204,7 @@ namespace SpyCut.Core
                     catch (Exception ex) { LastError = ex.Message; }
                     continue;
                 }
-                if (!File.Exists(key)) continue;
+                if (!AnyFile.Exists(key)) continue;
                 System.Threading.Interlocked.Increment(ref Candidates);
                 try
                 {

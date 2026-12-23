@@ -122,6 +122,35 @@ Describe 'Lockdown guard decisions (synthetic state.json)' {
         $ms = ([DateTimeOffset]$armed.AddSeconds(2)).ToUnixTimeMilliseconds()
         [SpyCut.Core.LockdownGuard]::Wanted(('{"lockdown":{"active":false,"endedUtc":"\/Date(' + $ms + ')\/"}}'), $armed, [ref]$by) | Should Be $false
     }
+    It 'goes by the id of the restore, not by the clock' {
+        $by = $null; $W = [SpyCut.Core.LockdownGuard]
+        $rec = { param($id, $utc) '{"lockdown":{"active":false,"endedUtc":"' + $utc.ToString('o') + '","endedBy":"restore-ui","endId":"' + $id + '"}}' }
+        # clock put back an hour before the restore: still a new restore
+        $W::Wanted((& $rec 'new' $armed.AddHours(-1)), $armed, 'old', [ref]$by) | Should Be $false; $by | Should Be 'restore-ui'
+        $W::Wanted((& $rec 'new' $armed.AddHours(-1)), $armed, '', [ref]$by) | Should Be $false
+        # the restore of the lockdown before this one, with a clock that ran ahead then
+        $W::Wanted((& $rec 'old' $armed.AddHours(1)), $armed, 'old', [ref]$by) | Should Be $true
+        # state.json could not be read when the guard was armed, or a record without an id: the time decides
+        $W::Wanted((& $rec 'x' $armed.AddHours(-1)), $armed, $W::UnknownEnd, [ref]$by) | Should Be $true
+        $W::Wanted((& $rec 'x' $armed.AddHours(1)), $armed, $W::UnknownEnd, [ref]$by) | Should Be $false
+        $W::Wanted((& $rec '' $armed.AddHours(-1)), $armed, 'old', [ref]$by) | Should Be $true
+        $W::EndIdOf((& $rec 'abc' $armed), $false) | Should Be 'abc'
+        $W::EndIdOf([NullString]::Value, $true) | Should Be ''
+        foreach ($t in '{ broken', '[]', '') { $W::EndIdOf($t, $false) | Should Be $W::UnknownEnd }
+        $W::EndIdOf([NullString]::Value, $false) | Should Be $W::UnknownEnd
+    }
+    It 'the guard remembers the restore it found when it was armed' {
+        $p0 = New-Object SpyCut.Core.Pump((New-Object SpyCut.Core.TargetFilter), "$TestDrive\led2.txt", [Environment]::GetFolderPath('Windows'))
+        $g = New-Object SpyCut.Core.LockdownGuard($p0); $g.StatePath = Join-Path $TestDrive 'ids\state.json'
+        Import-Module (Join-Path $repo 'src\Restore.psm1') -DisableNameChecking
+        $s = [pscustomobject]@{ armed = @() }; [void](Set-STStateRestored -State $s -Always -Utc ([datetime]::UtcNow.AddHours(2).ToString('o')))
+        New-StateFile $g.StatePath ($s | ConvertTo-Json -Depth 5)
+        $g.Arm($true, [string[]]@(), [string[]]@()); $g.ArmedEndId | Should Be $s.lockdown.endId; $by = $null
+        $g.StandDownIfEnded(($s | ConvertTo-Json -Depth 5), [ref]$by) | Should Be $false          # dated in the future, but the old one
+        $s.lockdown.active = $true; [void](Set-STStateRestored -State $s -Utc ([datetime]::UtcNow.AddHours(-3).ToString('o')))
+        $g.StandDownIfEnded(($s | ConvertTo-Json -Depth 5), [ref]$by) | Should Be $true
+        $p0.Dispose()
+    }
     It 'keeps the guard of a lockdown whose record is not written yet, or whose state.json was lost' {
         $by = $null
         $f = New-Object SpyCut.Core.TargetFilter
@@ -235,6 +264,22 @@ Describe 'Lockdown guard decisions (synthetic state.json)' {
         $g.ArmedUtc | Should BeGreaterThan $t1
     }
     $pump.Dispose()
+}
+
+Describe 'Network adapters when the list of them was lost (D71)' {
+    $nics = { [pscustomobject]@{ Name = 'Ethernet'; InterfaceGuid = '{11111111-2222-3333-4444-555555555555}'; HardwareInterface = $true; AdminStatus = 'Down' }
+              [pscustomobject]@{ Name = 'Wi-Fi'; InterfaceGuid = '{11111111-2222-3333-4444-555555555556}'; HardwareInterface = $true; AdminStatus = 'Up' }
+              [pscustomobject]@{ Name = 'vEthernet'; InterfaceGuid = '{11111111-2222-3333-4444-555555555557}'; HardwareInterface = $false; AdminStatus = 'Down' } }
+    function Names($s) { @(Get-STLostAdapters -State $s -List $nics | ForEach-Object { $_.name }) -join ',' }
+    It 'turns on what is off only if state.json was lost' {
+        Names $null | Should Be 'Ethernet'
+        Names ([pscustomobject]@{ recoveredUtc = '2026-01-01T00:00:00Z' }) | Should Be 'Ethernet'
+        Names ([pscustomobject]@{ recoveredUtc = '2026-01-01T00:00:00Z'; lockdown = [pscustomobject]@{ active = $true; disabledAdapters = @(); adaptersUnknown = $true } }) | Should Be 'Ethernet'
+        Names ([pscustomobject]@{ armed = @() }) | Should Be ''                                                          # adapters the user turned off stay off
+        Names ([pscustomobject]@{ lockdown = [pscustomobject]@{ active = $true; disabledAdapters = @() } }) | Should Be ''
+        Names ([pscustomobject]@{ recoveredUtc = '2026-01-01T00:00:00Z'; lockdown = [pscustomobject]@{ active = $true; disabledAdapters = @() } }) | Should Be ''      # a lockdown after the loss
+        Names ([pscustomobject]@{ recoveredUtc = '2026-01-01T00:00:00Z'; lockdown = [pscustomobject]@{ active = $true; adaptersUnknown = $true; disabledAdapters = @([pscustomobject]@{ name = 'Ethernet' }) } }) | Should Be ''
+    }
 }
 
 Describe 'Undo attempts in the incident report' {

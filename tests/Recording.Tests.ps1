@@ -299,6 +299,8 @@ Describe 'Rules and verdict' {
         Test-Rule 'file-write' $p | Should Be 'browser-files'
         Test-Rule 'file-write' $p 'C:\Program Files\Google\Chrome\Application\chrome.exe' | Should Be ''
         Test-Rule 'file-write' $p 'C:\Users\alice\Downloads\chrome.exe' | Should Be 'browser-files'
+        Test-Rule 'file-write' $p 'C:\Users\alice\AppData\Local\Programs\Opera GX\120.0.1\opera.exe' | Should Be ''
+        foreach ($x in 'C:\Users\alice\AppData\Local\Temp\chrome.exe', 'C:\Users\alice\AppData\Local\Updater\firefox.exe') { Test-Rule 'file-write' $p $x | Should Be 'browser-files' }
     }
     It 'takes unsigned DLLs of a per-user program for information, an unsigned program for a point to look at' {
         $f = { param($p) [pscustomobject]@{ path = $p; signature = 'NotSigned'; signer = ''; userWritable = $true; started = $false; sha256 = 'x' } }
@@ -370,6 +372,12 @@ Describe 'Saving and sharing' {
         $x.Apply('HKU\S-1-5-21-1111111111-2222222222-3333333333-1001\Software') | Should Be 'HKU\<sid>\Software'
         $x.Apply('testpc sent to 192.168.1.20 and 203.0.113.5, bob@example.org, 00-11-22-33-44-55') | Should Be '<computer> sent to <private-ip> and 203.0.113.5, <e-mail>, <mac>'          # made up: privacy-ok
         $x.Apply('aliceblue 1.10.0.0.1 malice') | Should Be 'aliceblue 1.10.0.0.1 malice'
+    }
+    It 'does not tell whom somebody works for' {
+        $x = New-STRedactor -Users @($user) -Computer 'TESTPC' -Target 'X:\get\setup.exe' -PersonalFolders @('X:\Users\alice\OneDrive - Contoso')
+        $x.Apply('X:\Users\alice\OneDrive - Contoso\Desktop\tax.pdf') | Should Not Match 'Contoso|tax|alice'
+        $x.Apply('X:\Users\bob\OneDrive%20-%20Contoso Ltd\x.txt') | Should Not Match 'Contoso'
+        $x.Apply('OneDrive - Personal') | Should Be 'OneDrive - Personal'
     }
     It 'removes names in every spelling of a folder' {
         $x = New-STRedactor -Users @($user) -Computer 'TESTPC' -Target 'X:\get\setup.exe' -PersonalFolders @('Y:\Pics', '\\nas\home\alice')

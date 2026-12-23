@@ -78,6 +78,30 @@ function Test-ERAdmin {
     return $p.IsInRole([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
 }
 
+function Get-ERDistrust([string[]]$Paths) {
+    <#
+        Why one of these cannot be SpyCut's own (a link, someone else's, or someone else may change it), or $null. Every
+        user may create folders in %ProgramData%: without this check a "SpyCut" folder made by malware would decide what
+        this elevated script runs, which adapters it turns on and which firewall profiles it turns off.
+    #>
+    $trusted = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'     # SYSTEM, Administrators, TrustedInstaller
+    foreach ($p in $Paths) {
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try {
+            if ((Get-Item -LiteralPath $p -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$p is a junction or symbolic link" }
+            $acl = Get-Acl -LiteralPath $p -ErrorAction Stop
+        } catch { return "the permissions of $p cannot be read ($($_.Exception.Message))" }
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($trusted -notcontains $owner) { return "$p belongs to $owner" }
+        foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            $sid = $ace.IdentityReference.Value
+            if ([string]$ace.AccessControlType -ne 'Allow' -or $trusted -contains $sid -or $sid -eq 'S-1-3-0') { continue }
+            if (([int]$ace.FileSystemRights) -band 0x500D0046) { return "$sid can change $p" }      # write, append, delete, permissions, owner, generic write/all
+        }
+    }
+    return $null
+}
+
 function Get-ERProp($o, [string]$n, $d = $null) {
     if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }
     return $d
@@ -100,9 +124,10 @@ function Read-ERJson([string]$Path) {
 function Save-ERJson($Object, [string]$Path) {
     # Atomic, like Save-STJson. Depth 32: never truncate the caller's structure.
     $tmp = "$Path.tmp"
-    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Object -Depth 32), (New-Object Text.UTF8Encoding($false)))
+    $text = ConvertTo-Json -InputObject $Object -Depth 32
     for ($i = 1; ; $i++) {
         try {
+            [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
             if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }
             return
         } catch [IO.IOException] { if ($i -ge 40) { throw } }
@@ -201,6 +226,7 @@ function Set-ERStateRestored {
         $l | Add-Member -NotePropertyName active -NotePropertyValue $false -Force
         $l | Add-Member -NotePropertyName endedUtc -NotePropertyValue $Utc -Force
         $l | Add-Member -NotePropertyName endedBy -NotePropertyValue 'emergency-restore' -Force
+        $l | Add-Member -NotePropertyName endId -NotePropertyValue ([guid]::NewGuid().ToString('N')) -Force
         $changed = $true
     }
     if ($null -ne (Get-ERProp $State 'hotlist')) {
@@ -210,13 +236,35 @@ function Set-ERStateRestored {
     return $changed
 }
 
+function Add-ERType([string]$Source) {
+    <#
+        Add-Type with a temp folder only administrators can write to: the compiler loads what it built from %TEMP%, for an
+        elevated window the user's own folder. If that folder cannot be made, compile anyway: the network matters more.
+    #>
+    $old = $env:TEMP, $env:TMP; $dir = $null
+    if (Test-ERAdmin) {
+        try {
+            $s = New-Object Security.AccessControl.DirectorySecurity
+            $s.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+            $dir = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)) "Temp\SpyCut-$([guid]::NewGuid().ToString('N'))"
+            [void][IO.Directory]::CreateDirectory($dir, $s)
+            $env:TEMP = $env:TMP = $dir
+        } catch { Write-Verbose "no closed temp folder: $_"; $dir = $null }
+    }
+    try { Add-Type -TypeDefinition $Source }
+    finally {
+        $env:TEMP, $env:TMP = $old
+        if ($dir) { try { [IO.Directory]::Delete($dir, $true) } catch { } }
+    }
+}
+
 function Remove-ERWfpFilters {
     <#
         Deletes SpyCut's WFP filters by key with a few lines of P/Invoke compiled here (no SpyCut DLL
         needed). Returns lines 'removed:<key>', 'absent:<key>' or 'error:...'.
     #>
     if (-not ('SpyCutEmergencyWfp' -as [type])) {
-        Add-Type -TypeDefinition @'
+        Add-ERType @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -273,11 +321,10 @@ function Invoke-EmergencyRestore {
     Write-Host ''
 
     $installed = Test-Path -LiteralPath $paths.Root
-    if ($installed -and (Test-Path -LiteralPath $paths.Root -PathType Container)) {
-        if ((Get-Item -LiteralPath $paths.Root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            Bad "$($paths.Root) is a junction/symlink; its files are not touched."
-            $installed = $false
-        }
+    $why = Get-ERDistrust $paths.Root, $paths.Data
+    if ($why) {
+        Bad "$why. Nothing in it is used or changed. If SpyCut is installed and blocks the network again, uninstall it."
+        $installed = $false
     }
 
     # ---- read state (tolerant: a damaged state.json must not stop the restore)
@@ -486,8 +533,13 @@ if (-not (Test-ERAdmin)) {
 
 # Elevated: hand over to the protected installed copy if we are a different file.
 $installedCopy = Join-Path (Get-ERPaths).App 'emergency-restore.ps1'
-if ((Test-Path -LiteralPath $installedCopy) -and $PSCommandPath -and
-    -not [string]::Equals([IO.Path]::GetFullPath($PSCommandPath), [IO.Path]::GetFullPath($installedCopy), [StringComparison]::OrdinalIgnoreCase)) {
+$handOver = (Test-Path -LiteralPath $installedCopy) -and $PSCommandPath -and
+    -not [string]::Equals([IO.Path]::GetFullPath($PSCommandPath), [IO.Path]::GetFullPath($installedCopy), [StringComparison]::OrdinalIgnoreCase)
+if ($handOver) {
+    $distrust = Get-ERDistrust (Get-ERPaths).Root, (Get-ERPaths).App, $installedCopy
+    if ($distrust) { Write-Host "The installed copy is not used: $distrust." -ForegroundColor Yellow; $handOver = $false }
+}
+if ($handOver) {
     Write-Host "Using the protected installed copy: $installedCopy"
     $fwd = @{}
     foreach ($k in 'KeepProtection', 'EnableAllAdapters', 'NonInteractive', 'PauseAtEnd') { if ((Get-Variable $k -ValueOnly)) { $fwd[$k] = $true } }

@@ -660,7 +660,8 @@ function Invoke-STDiscovery {
                 foreach ($hs in $hintSets) {
                     if (-not $hs) { continue }
                     foreach ($k in @($hs.RegRoots.Keys)) {
-                        if ($k.StartsWith("$($app.id)|") -and [IO.Directory]::Exists($hs.RegRoots[$k])) { $cands.Add((Get-STFullPath $hs.RegRoots[$k])) }
+                        # Checked before the first look at it: asking whether \\server\share exists already signs in there.
+                        if ($k.StartsWith("$($app.id)|") -and (Test-STLocalPath $hs.RegRoots[$k]) -and [IO.Directory]::Exists($hs.RegRoots[$k])) { $cands.Add((Get-STFullPath $hs.RegRoots[$k])) }
                     }
                 }
                 $s = Get-P $app 'search'

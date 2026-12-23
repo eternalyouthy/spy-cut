@@ -282,6 +282,9 @@ try {
                     Save-DirtySignatures $pump
                     $pump.Filter = New-Filter
                     $options = Set-STPumpOptions -Pump $pump -Config $cfg -SystemRoot $sysRoot
+                    # Programs the event query leaves out altogether: one no longer trusted must be seen from now on.
+                    $q = New-STWatcherQuery -Tampering -ExcludeProcess (Get-STXPathExclusions $cfg)
+                    if ($q -cne $query) { $pump.ReplaceQuery($q); $query = $q }
                     if ($flusher.IntervalMs -ne [int]$options.securityLogFlushMs) { Start-Flusher; $flushWarned = $false }
                     $warmer.Dispose()
                     $warmer = New-Object SpyCut.Core.CacheWarmer($pump)

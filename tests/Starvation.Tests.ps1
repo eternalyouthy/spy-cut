@@ -122,6 +122,17 @@ Describe 'Siblings: harmless test processes, no lockdown' {
             @((Get-Process -Id $x.Second).Threads | Where-Object { $_.ThreadState -ne 'Wait' -or $_.WaitReason -ne 'Suspended' }).Count | Should BeGreaterThan 0
         } finally { Stop-Ours }
     }
+    It 'a held one is noted meanwhile, so that the next watcher wakes it up if this one dies' {
+        $x = Start-Pair $other 'sleep 60'
+        try {
+            $noted = New-Object Collections.ArrayList; $gone = New-Object Collections.ArrayList
+            $r0 = New-Responder
+            $r0.Remember = { param($l) $o = New-Object 'Collections.Generic.List[int]'; foreach ($h in $l) { [void]$noted.Add($h.Pid); $o.Add($h.Pid) }; return , $o }
+            $r0.Forget = { param($l) foreach ($i in $l) { [void]$gone.Add($i) } }
+            [void]$r0.Respond('alert', $x.Thief, $thief, [datetime]::UtcNow, $false)
+            ($noted -join ',') | Should Be "$($x.Second)"; ($gone -join ',') | Should Be "$($x.Second)"
+        } finally { Stop-Ours }
+    }
     It 'one that loads the processor is killed and may not start again' {
         $x = Start-Pair $other 'spin 60 1' -Busy
         try {

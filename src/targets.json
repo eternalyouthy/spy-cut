@@ -40,6 +40,7 @@
       { "path": "logins-backup.json", "type": "file", "save": "replaced" },
       { "path": "key4.db", "type": "file", "save": "inPlace" },
       { "path": "cookies.sqlite", "type": "file", "save": "inPlace" },
+      { "path": "cookies.sqlite-wal", "type": "file", "save": "replaced" },
       { "path": "cert9.db", "type": "file", "save": "inPlace" }
     ],
     "electron": [

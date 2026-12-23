@@ -121,7 +121,8 @@ if ($Describe) {
         readers = @(Get-STDetectedReaders -Catalog (Get-STCatalog -Path (Join-Path $repo 'src\targets.json')) -Users (Get-STUserContexts -CurrentUserOnly:(-not $admin)))
         rdpEnabled = [bool]$rdp.Enabled; overRdp = [bool]$rdp.OverRdp; remoteTools = @(Get-STRemoteAccessTools); securityLogMB = [int]((Get-STSecurityLogMaxBytes) / 1MB) }
     $c = $null
-    try { $c = Read-STJson (Get-STPaths).Config } catch { }          # closed to normal users, or damaged: treated as "not known"
+    # Closed to normal users, damaged, or in a folder that is not SpyCut's own: treated as "not known"
+    try { if (-not (Get-STRootDistrust (Get-STPaths).Root)) { $c = Read-STJson (Get-STPaths).Config } } catch { }
     if ($c -and $c.PSObject.Properties['mode']) {
         $r = if ($c.PSObject.Properties['response']) { $c.response } else { $null }
         $get = { param($n, $d) if ($r -and $r.PSObject.Properties[$n]) { $r.$n } else { $d } }
@@ -154,6 +155,8 @@ if ($DryRun) {
 }
 
 $paths = Get-STPaths
+# First of all: a folder of that name that somebody else made is moved aside before anything in it is read.
+[void](Initialize-STInstallRoot -Path $paths.Root)
 # While files, the core DLL and config.json are being replaced, the watchdog would see half of it (a new DLL
 # with the old hash) and raise a false tamper alert: it skips its run while this marker is fresh (30 min).
 $installMarker = Join-Path $paths.Data 'installing.json'

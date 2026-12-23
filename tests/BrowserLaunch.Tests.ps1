@@ -116,7 +116,7 @@ Describe 'Whose profile a browser opens (synthetic profiles)' {
     It 'does not take a profile it cannot read for a throwaway' {
         $locked = New-Profile (Join-Path $TestDrive 'Temp\locked') (New-Key 1)
         $h = [IO.File]::Open((Join-Path $locked 'Local State'), 'Open', 'Read', 'None')
-        try { Place "`"--user-data-dir=$locked`"" | Should Match '^Unknown' } finally { $h.Dispose() }
+        try { Place "`"--user-data-dir=$locked`"" | Should Match $(if ([SpyCut.Core.AnyFile]::ReadsEverything) { '^(Unknown|Copy)' } else { '^Unknown' }) } finally { $h.Dispose() }          # an administrator reads it like a backup program
         Place "`"--user-data-dir=$locked`"" | Should Match '^Copy'
         $big = New-Profile (Join-Path $TestDrive 'Temp\big') (New-Key 1); $s = [IO.File]::OpenWrite((Join-Path $big 'Local State')); $s.SetLength(200MB); $s.Dispose()
         Place "`"--user-data-dir=$big`"" | Should Match '^Unknown'
@@ -229,6 +229,11 @@ Describe 'A browser start through the pump, the responder and the report (Test m
             # the test program belongs to the "browser" folder here; what counts is that it is unsigned in a user folder
             [string]$f[0].Level | Should Be 'High'
             @($w.CheckPorts($t, $filter)).Count | Should Be 0
+            # One that has ended already is known from its start (4688) and the network ring.
+            $map = New-Object SpyCut.Core.ProcMap; $i = New-Object SpyCut.Core.ProcInfo; $i.Pid = 999996; $i.ParentPid = 4; $i.Image = $exe; $i.CreatedUtc = [datetime]::UtcNow; $map.Add($i)
+            $x.Pid = 999996
+            @($w.CheckPorts($t, $filter)).Count | Should Be 0
+            $f = @($w.CheckPorts($t, $filter, $map)); $f.Count | Should Be 1; [string]$f[0].Level | Should Be 'High'; $f[0].SubjectImage | Should Be $exe
         } finally { foreach ($q in $b, $c) { try { $q.Kill() } catch { } } }
     }
     It 'believes a refused key request only from the browser''s own service' {

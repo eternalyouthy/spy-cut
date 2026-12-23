@@ -43,8 +43,7 @@ It refuses to run if SpyCut is installed. What it does:
 * a temporary per-user scheduled task: the report names it, Task Scheduler is left alone, a
   renamed copy started by a second task is caught as a relaunch (size + SHA-256), and the
   next run cannot start the quarantined file;
-* a file held open by another process: Deny Execute in place plus a move at the next
-  restart, both undone by the false-positive restore;
+* a file held open by another process: Deny Execute in place, undone by the false-positive restore;
 * Telegram started on a copy of a dummy session (random key bytes, copy made before install):
   stopped, reported as a session copy;
 * a recording of a harmless made-up installer: Run key, task, unsigned program, encoded command, bytes sent, copy without names; one that reads passwords is stopped and gets a red verdict;

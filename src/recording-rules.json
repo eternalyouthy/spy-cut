@@ -183,7 +183,7 @@
         "file-rename"
       ],
       "match": "\\\\User Data\\\\[^\\\\]+\\\\((Secure )?Preferences|Extensions\\\\.+)$|\\\\Firefox\\\\Profiles\\\\[^\\\\]+\\\\(prefs\\.js|user\\.js|extensions\\\\.+)$",
-      "notBy": "^[A-Z]:\\\\(Program Files( \\(x86\\))?|Users\\\\[^\\\\]+\\\\AppData\\\\Local)\\\\.*\\\\(chrome|msedge|brave|opera|vivaldi|firefox|browser)\\.exe$",
+      "notBy": "^[A-Z]:\\\\(Program Files( \\(x86\\))?|Users\\\\[^\\\\]+\\\\AppData\\\\Local)\\\\((Google\\\\Chrome[^\\\\]*|Microsoft\\\\Edge[^\\\\]*|BraveSoftware\\\\[^\\\\]+|Vivaldi|Chromium|Yandex\\\\YandexBrowser)\\\\Application|(Programs\\\\)?Opera[^\\\\]*(\\\\[0-9.]+)?|Mozilla Firefox|Firefox [^\\\\]+)\\\\(chrome|msedge|brave|opera|vivaldi|firefox|browser)\\.exe$",
       "title": "Changed files of your browser"
     },
     {

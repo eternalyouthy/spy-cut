@@ -70,12 +70,24 @@ Describe 'Get-ERLockdownRecord' {
     }
 }
 
+Describe 'Get-ERDistrust (whose folder is it?)' {
+    It 'takes orders only from a folder of administrators' {
+        Get-ERDistrust ([Environment]::GetFolderPath('System')) | Should BeNullOrEmpty
+        Get-ERDistrust (Join-Path $TestDrive 'not there') | Should BeNullOrEmpty
+        $d = Join-Path $TestDrive 'planted'; [void][IO.Directory]::CreateDirectory($d)
+        Get-ERDistrust ([Environment]::GetFolderPath('System')), $d | Should Match 'belongs to|can change'
+        $j = Join-Path $TestDrive 'planted-link'; $null = & cmd.exe /c mklink /J "$j" "$d"
+        try { Get-ERDistrust $j | Should Match 'junction' } finally { [IO.Directory]::Delete($j, $false) }
+    }
+}
+
 Describe 'Set-ERStateRestored' {
     It 'ends the lockdown, clears the hotlist and keeps everything else' {
         $s = '{"schemaVersion":1,"armed":[{"path":"x"}],"lockdown":{"active":true,"startedUtc":"2026-01-01T00:00:00Z"},"hotlist":[{"image":"a"}]}' | ConvertFrom-Json
         Set-ERStateRestored -State $s -Utc '2026-01-01T00:05:00Z' | Should Be $true
         $s.lockdown.active | Should Be $false
         $s.lockdown.endedBy | Should Be 'emergency-restore'
+        $s.lockdown.endId | Should Match '^[0-9a-f]{32}$'
         $s.lockdown.startedUtc | Should Be '2026-01-01T00:00:00Z'
         @($s.hotlist).Count | Should Be 0
         @($s.armed).Count | Should Be 1

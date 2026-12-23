@@ -400,6 +400,7 @@ namespace SpyCut.Core
         /// <summary>Owner, group and DACL of a file as SDDL, read through a checked handle; null if it cannot be opened.</summary>
         public static string GetSddlByPath(string path)
         {
+            Privileges.Enable("SeBackupPrivilege");
             string err;
             using (var h = OpenChecked(path, READ_CONTROL | SYNCHRONIZE, 7, false, out err)) { return h == null ? null : GetSddl(h); }
         }
@@ -483,22 +484,23 @@ namespace SpyCut.Core
         {
             var r = new QuarantineResult();
             string dest = null;
-            if (!File.Exists(source)) { r.Gone = true; r.Error = "file not found"; return r; }
-            Privileges.Enable("SeRestorePrivilege"); Privileges.Enable("SeTakeOwnershipPrivilege");
-            using (var h = CreateFileW(source, DELETE | GENERIC_READ | READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
+            // Backup semantics with both privileges: the thief may have taken SYSTEM out of the permissions of its program.
+            Privileges.Enable("SeBackupPrivilege"); Privileges.Enable("SeRestorePrivilege"); Privileges.Enable("SeTakeOwnershipPrivilege");
+            using (var h = CreateFileW(source, DELETE | GENERIC_READ | READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero))
             {
                 if (h.IsInvalid)
                 {
                     int err = Marshal.GetLastWin32Error();
                     r.Locked = err == 32 || err == 33 || err == 5;        // sharing / lock violation, access denied
                     r.Gone = err == 2 || err == 3;
-                    r.Error = "open failed (error " + err + ")";
+                    r.Error = r.Gone ? "file not found" : "open failed (error " + err + ")";
                     return r;
                 }
                 string fp = FinalPath(h);
                 if (!SamePath(fp, source)) { r.Error = "the path now leads to " + (fp ?? "an unknown place") + " (a folder above it was replaced by a link?); not moved"; return r; }
                 BY_HANDLE_FILE_INFORMATION bh;
-                if (GetFileInformationByHandle(h, out bh) && (bh.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { r.Error = "file is a reparse point; not moved"; return r; }
+                if (!GetFileInformationByHandle(h, out bh) || (bh.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) { r.Error = "file is a reparse point; not moved"; return r; }
+                if ((bh.Attributes & 0x10) != 0) { r.Error = "this is a folder, not a file; not moved"; return r; }
                 using (var fs = new FileStream(h, FileAccess.Read))
                 {
                     try { r.OriginalSddl = fs.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group); } catch { }

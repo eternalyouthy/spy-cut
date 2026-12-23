@@ -1198,10 +1198,12 @@ function Write-STIncidentEventLog {
 
 # ------------------------------------------------------------------ state.json: lockdown record, hotlist, quarantine
 function Test-STEndedAfter {
-    <# Did a restore end the lockdown (lockdown.endedUtc) after this response had applied its own? #>
+    <# Did a restore end the lockdown after this response had applied its own? By the id of the restore; without one by its time. #>
     param($State, $Response)
     $e = Get-Prop (Get-Prop $State 'lockdown') 'endedUtc'
     if (-not $e) { return $false }
+    $id = [string](Get-Prop (Get-Prop $State 'lockdown') 'endId'); $before = Get-Prop $Response 'EndIdBefore'
+    if ($id -and $null -ne $before -and $before -ne [SpyCut.Core.LockdownGuard]::UnknownEnd) { return $id -cne [string]$before }
     try { $ended = if ($e -is [datetime]) { $e.ToUniversalTime() } else { [datetime]::Parse([string]$e, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } } catch { return $false }
     $ms = [double](Get-Prop $Response 'EventToLockdownMs' -1)
     $at = [datetime](Get-Prop $Response 'EventUtc' ([datetime]::MinValue))
@@ -1427,7 +1429,12 @@ function Test-STSystemBoxDue {
         At most one message box per kind of system alert and hour (numbers in the title do not make a new kind),
         across processes: the watchdog is a new one every 5 minutes. Records the box when it is due.
     #>
-    param([Parameter(Mandatory)][string]$Title, [datetime]$Now = [datetime]::UtcNow, [int]$Minutes = 60)
+    param([Parameter(Mandatory)][string]$Title, [datetime]$Now = [datetime]::UtcNow, [int]$Minutes = 60, [switch]$Locked)
+    # Watcher and watchdog may raise the same alert at the same moment: one of them asks first.
+    if (-not $Locked) {
+        try { return (Invoke-STLocked -TimeoutMs 5000 { Test-STSystemBoxDue -Title $Title -Now $Now -Minutes $Minutes -Locked }) }
+        catch { Write-STLog WARN "alert-boxes.json: $_" }          # rather a second box than none
+    }
     $file = Join-Path (Get-STPaths).Data 'alert-boxes.json'
     $key = [regex]::Replace($Title, '\d+', '#')
     $keep = [ordered]@{}; $due = $true

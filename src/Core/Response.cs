@@ -37,12 +37,26 @@ namespace SpyCut.Core
             "javaw.exe", "msiexec.exe", "wmic.exe", "bash.exe", "wsl.exe", "msbuild.exe", "installutil.exe", "regasm.exe",
             "regsvcs.exe", "cmstp.exe", "certutil.exe", "bitsadmin.exe", "forfiles.exe", "conhost.exe", "dotnet.exe" };
 
-        /// <summary>Programs that copy or run whatever they are told; like the interpreters, never a trustworthy reader.</summary>
+        // python3.exe, python3.12.exe, pythonw3.13t.exe, pypy3.exe
+        static readonly System.Text.RegularExpressions.Regex VersionedPython = new System.Text.RegularExpressions.Regex(@"^(python|pypy)w?\d+(\.\d+)*t?\.exe$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// Programs that copy, pack, upload or run whatever they are told; like the interpreters, never a trustworthy reader.
+        /// First what Windows brings along, then what is often installed.
+        /// </summary>
         public static readonly string[] GenericTools = {
-            "robocopy.exe", "xcopy.exe", "esentutl.exe", "curl.exe", "tar.exe", "expand.exe", "extrac32.exe", "makecab.exe", "replace.exe",
-            "findstr.exe", "find.exe", "more.com", "print.exe", "diskshadow.exe", "wbadmin.exe", "hh.exe", "odbcconf.exe", "ieexec.exe", "schtasks.exe",
-            "sh.exe", "perl.exe", "ruby.exe", "php.exe", "lua.exe", "deno.exe", "bun.exe", "busybox.exe", "cp.exe", "cat.exe", "dd.exe",
+            "robocopy.exe", "xcopy.exe", "esentutl.exe", "curl.exe", "tar.exe", "bsdtar", "bsdtar.exe", "expand.exe", "extrac32.exe", "makecab.exe", "diantz.exe", "replace.exe",
+            "findstr.exe", "find.exe", "more.com", "print.exe", "printbrm.exe", "sort.exe", "clip.exe", "fc.exe", "comp.exe", "diskshadow.exe", "wbadmin.exe",
+            "certreq.exe", "scp.exe", "sftp.exe", "ssh.exe", "ftp.exe", "tftp.exe", "configsecuritypolicy.exe", "datasvcutil.exe",
+            "hh.exe", "odbcconf.exe", "ieexec.exe", "schtasks.exe", "pcalua.exe", "sudo.exe",
+            "sh.exe", "perl.exe", "wperl.exe", "ruby.exe", "rubyw.exe", "php.exe", "php-cgi.exe", "php-win.exe", "lua.exe", "luajit.exe", "deno.exe", "bun.exe", "busybox.exe", "cp.exe", "cat.exe", "dd.exe",
+            "git.exe", "wget.exe", "aria2c.exe", "rclone.exe", "rsync.exe", "pscp.exe", "psftp.exe", "plink.exe", "winscp.exe", "winscp.com", "sqlite3.exe",
+            "7z.exe", "7za.exe", "7zr.exe", "7zg.exe", "7zfm.exe", "rar.exe", "winrar.exe",
             "autoit3.exe", "autohotkey.exe", "autohotkey32.exe", "autohotkey64.exe", "autohotkeyu64.exe" };
+
+        /// <summary>Stands for the original name of a program whose permissions keep it from being looked up.</summary>
+        public const string NameHidden = "?";
 
         /// <summary>
         /// Whitelisting this program would whitelist everything that can start it (a stealer needs one command line).
@@ -74,7 +88,17 @@ namespace SpyCut.Core
             if (sig.Status == "NotSigned") return "not signed";
             if (sig.Status != "Valid") return "the signature is " + sig.Status;
             if (string.IsNullOrEmpty(sig.Signer)) return "the signature names no publisher";
+            if (originalFilename == NameHidden) return "its permissions hide which program it really is";
+            // The signer of Windows' own tools. Copied out of the Windows folder and renamed, one still has a valid
+            // signature; not every one of them (OpenSSH) carries its real name in the file.
+            if (sig.UserWritable && IsWindowsSigner(sig.Signer)) return "a program of Windows, copied into a folder where every program can write";
             return null;
+        }
+
+        /// <summary>Signer of the parts of Windows itself. OneDrive, Teams, VS Code are signed "Microsoft Corporation".</summary>
+        public static bool IsWindowsSigner(string signer)
+        {
+            return signer != null && (signer.Equals("Microsoft Windows", StringComparison.OrdinalIgnoreCase) || signer.Equals("Microsoft Windows Publisher", StringComparison.OrdinalIgnoreCase));
         }
 
         public static bool IsUnder(string path, string folder)
@@ -120,9 +144,7 @@ namespace SpyCut.Core
 
         public static bool IsMicrosoftSigner(string signer)
         {
-            return signer != null && (signer.Equals("Microsoft Windows", StringComparison.OrdinalIgnoreCase)
-                || signer.Equals("Microsoft Windows Publisher", StringComparison.OrdinalIgnoreCase)
-                || signer.Equals("Microsoft Corporation", StringComparison.OrdinalIgnoreCase));
+            return IsWindowsSigner(signer) || (signer != null && signer.Equals("Microsoft Corporation", StringComparison.OrdinalIgnoreCase));
         }
 
         public static bool IsInterpreter(string image)
@@ -130,7 +152,7 @@ namespace SpyCut.Core
             if (string.IsNullOrEmpty(image)) return false;
             string n = Path.GetFileName(image);
             foreach (var i in Interpreters) if (string.Equals(i, n, StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
+            return VersionedPython.IsMatch(n);
         }
 
         /// <summary>
@@ -233,6 +255,7 @@ namespace SpyCut.Core
         public bool LockdownAttempted;
         public bool LockdownOk;
         public bool LockdownAlreadyActive;
+        public string EndIdBefore = LockdownGuard.UnknownEnd;      // the newest restore on record when this lockdown was applied
         public LockdownResult Lockdown;
         public string CreatorImage;
         public int CreatorPid;
@@ -257,6 +280,13 @@ namespace SpyCut.Core
         public ILockdown Lockdown = new FirewallLockdown();
         public LockdownGuard Guard;                   // armed after every successful lockdown (D51)
         public NetAccounting Net;                     // who sent what in the last minute (D61); null = not running (tests)
+        /// <summary>
+        /// Notes programs that were frozen but may turn out to be harmless (a parent, a sibling), so that the next watcher
+        /// wakes them up if this one dies now. Returns the PIDs it noted; Forget takes them off again. Set by the pump. (D71)
+        /// </summary>
+        public Func<List<Held>, List<int>> Remember;
+        public Action<List<int>> Forget;
+        public int KillWaitMs = 50;                   // before the lockdown; what has not exited by then is waited for after it
         public readonly ProcMap Map;
         public readonly Hotlist Hot;
         public long Responses, Kills, LockdownsApplied;
@@ -340,6 +370,7 @@ namespace SpyCut.Core
                 finally
                 {
                     _hotlistByCmd = false;
+                    ForgetNoted(held);
                     foreach (var h in held) h.Dispose();
                     r.EndUtc = DateTime.UtcNow;
                 }
@@ -366,6 +397,7 @@ namespace SpyCut.Core
                 r.Act(Armed ? "kill" : "would kill", pid + " " + expectedImage, false, "process already gone");
                 // Reading and leaving at once while another program of the same loader sends is the obvious way to be fast.
                 var others = known != null && SameImage(known.Image, expectedImage) ? HoldSiblings(r.Trigger, pid, known.Image, known.CreatedUtc, known.ParentPid, held) : null;
+                Note(null, others);
                 try
                 {
                     LockdownStep(r);
@@ -403,6 +435,7 @@ namespace SpyCut.Core
             SiblingSet sib = null;
             try { if (!r.OffenderProtected) sib = HoldSiblings(r.Trigger, pid, off.Image, off.CreatedUtc, off.ParentPid, held); }
             catch (Exception ex) { r.Act("siblings", null, false, ex.Message); }
+            Note(anc, sib);
 
             // ---- 2. snapshot while frozen
             r.Offender = Proc.SnapshotHeld(off);
@@ -423,18 +456,24 @@ namespace SpyCut.Core
             else if (Armed)
             {
                 foreach (var d in desc) { bool k = Proc.Kill(d, 0); r.Act("kill", d.Pid + " " + d.Image, k, "descendant"); if (k) Kills++; }
-                bool ko = Proc.Kill(off, 500);
+                bool ko = Proc.Kill(off, KillWaitMs);
                 r.Killed = ko; if (ko) Kills++;
                 r.EventToKillMs = (DateTime.UtcNow - eventUtc).TotalMilliseconds;
                 r.FreezeToKillMs = (DateTime.UtcNow - frozenAt).TotalMilliseconds;
                 r.Act("kill", pid + " " + off.Image, ko, ko ? null : "TerminateProcess failed (access denied?); the process stays suspended");
-                foreach (var d in desc) if (!Proc.HasExited(d)) Proc.Kill(d, 200);
             }
             else
             {
                 r.Act("would kill", pid + " " + off.Image + (desc.Count > 0 ? " and " + desc.Count + " child process(es)" : ""), true, "Test mode");
             }
             LockdownStep(r);
+            if (Armed && !r.OffenderProtected)
+            {
+                // An exit can take a while (open files, a driver). Only now: the network must not wait for it.
+                var end = DateTime.UtcNow.AddMilliseconds(500);
+                if (r.Killed && !Proc.HasExited(off)) Proc.Kill(off, 500);
+                foreach (var d in desc) if (!Proc.HasExited(d)) Proc.Kill(d, Math.Max(0, (int)(end - DateTime.UtcNow).TotalMilliseconds));
+            }
 
             // ---- 3b. other programs of the same loader: killed with a reason, otherwise let go when all is done (D50)
             // ---- 4. parent candidates: verify, then kill or resume (one level at a time). A parent candidate that
@@ -449,6 +488,33 @@ namespace SpyCut.Core
                 foreach (var a in anc) if (a.Frozen && !a.Killed && !Proc.HasExited(a)) Proc.Thaw(a);
                 if (sib != null) Release(r, sib);
             }
+        }
+
+        readonly List<int> _noted = new List<int>();
+
+        void Note(List<Held> parents, SiblingSet siblings)
+        {
+            if (!Armed || Remember == null) return;
+            var l = new List<Held>();
+            if (parents != null) foreach (var a in parents) if (a.Frozen) l.Add(a);
+            if (siblings != null) foreach (var s in siblings.List) if (s.H.Frozen) l.Add(s.H);
+            if (l.Count == 0) return;
+            try { _noted.AddRange(Remember(l)); } catch { }
+        }
+
+        /// <summary>Takes everything off the note that runs again or is gone; what could not be woken up stays on it.</summary>
+        void ForgetNoted(List<Held> held)
+        {
+            if (_noted.Count == 0) return;
+            var done = new List<int>();
+            foreach (int pid in _noted)
+            {
+                bool stuck = false;
+                foreach (var h in held) if (h.Pid == pid && h.Frozen && !Proc.HasExited(h)) stuck = true;
+                if (!stuck) done.Add(pid);
+            }
+            _noted.Clear();
+            if (Forget != null && done.Count > 0) try { Forget(done); } catch { }
         }
 
         void RunAncestors(ResponseResult r, Held off, List<Held> anc, List<Held> held)
@@ -527,7 +593,7 @@ namespace SpyCut.Core
             if (lr.Ok) r.EventToBlockMs = lr.BlockMs >= 0 ? before + lr.BlockMs : r.EventToLockdownMs;
             // Guard first, flag second: the watcher's periodic state check must never see the flag of a lockdown
             // whose guard is not armed yet. A partial result (one rule on, the rest failed) is guarded too.
-            if (Guard != null) { try { Guard.ArmFrom(lr); } catch { } }
+            if (Guard != null) { try { Guard.ArmFrom(lr); r.EndIdBefore = Guard.ArmedEndId; } catch { } }
             if (lr.Ok) { LockdownActive = true; LockdownsApplied++; }
             r.Act("lock down network", lr.Method, lr.Ok, lr.Ok ? Describe(lr) : lr.Error);
         }
@@ -626,7 +692,7 @@ namespace SpyCut.Core
                 bool exact = Policy.IsInterpreter(image) || Policy.IsUnder(image, _systemRoot) || _hotlistByCmd;
                 string cmd = known != null ? known.CommandLine : null;
                 if (exact && string.IsNullOrEmpty(cmd)) return;
-                var fi = new FileInfo(image);
+                var fi = AnyFile.Facts(image);
                 var e = new HotEntry
                 {
                     Image = image, Size = fi.Exists ? fi.Length : 0, MatchCommandLine = exact, CommandLine = exact ? cmd : null,
@@ -644,7 +710,7 @@ namespace SpyCut.Core
         {
             try
             {
-                var fi = new FileInfo(h.Image);
+                var fi = AnyFile.Facts(h.Image);
                 bool exact = Policy.IsInterpreter(h.Image) || Policy.IsUnder(h.Image, _systemRoot) || (_hotlistByCmd && r.Offender != null && r.Offender.Pid == h.Pid);
                 var e = new HotEntry
                 {

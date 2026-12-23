@@ -136,14 +136,15 @@ function Write-STAtomicText {
     <#
         Writes a whole file so that readers see either the old or the new content, never half of it:
         temp file next to it, then File.Replace (or Move for a new file). Callers check the path.
+        Two writers at once: each attempt writes the temp file again, so the last one wins with its own whole content.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [Text.Encoding]$Encoding = (New-Object Text.UTF8Encoding($false)))
     $tmp = "$Path.tmp"
-    [IO.File]::WriteAllText($tmp, $Text, $Encoding)
     # A reader that opened the file without FileShare.Delete (another tool, an editor) blocks the
     # replace for a moment: retry briefly instead of losing the write.
     for ($i = 1; ; $i++) {
         try {
+            [IO.File]::WriteAllText($tmp, $Text, $Encoding)
             if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
             else { [IO.File]::Move($tmp, $Path) }
             return
@@ -352,8 +353,16 @@ function Add-STTamperSignal {
     <# -Cause: what was hit (audit, network, ...). Two signals about the same thing within 2 minutes are one event. #>
     param([Parameter(Mandatory)][string]$Kind, [string]$Cause = '', [datetime]$Utc = [datetime]::UtcNow)
     if (-not $Cause) { $Cause = $Kind }
-    $keep = @(Get-STTamperSignals | Where-Object { $t = ConvertTo-STUtcDate $_.utc; $t -and ($Utc - $t).TotalHours -lt 24 }) + [pscustomobject][ordered]@{ utc = $Utc.ToString('o'); kind = $Kind; cause = $Cause }
-    try { Save-STJson -InputObject ([pscustomobject]@{ signals = @($keep | Select-Object -Last 100) }) -Path (Join-Path (Get-STPaths).Data 'tamper.json') } catch { Write-STLog WARN "tamper.json not written: $_" }
+    # Watcher and watchdog both add signals: without the lock one of them could be lost, and two are what cuts the network.
+    $add = {
+        $keep = @(Get-STTamperSignals | Where-Object { $t = ConvertTo-STUtcDate $_.utc; $t -and ($Utc - $t).TotalHours -lt 24 }) + [pscustomobject][ordered]@{ utc = $Utc.ToString('o'); kind = $Kind; cause = $Cause }
+        Save-STJson -InputObject ([pscustomobject]@{ signals = @($keep | Select-Object -Last 100) }) -Path (Join-Path (Get-STPaths).Data 'tamper.json')
+    }
+    try { Invoke-STLocked -TimeoutMs 5000 $add }
+    catch {
+        Write-STLog WARN "tamper.json: $_"
+        try { & $add } catch { Write-STLog WARN "tamper.json not written: $_" }          # rather unlocked than not at all
+    }
 }
 
 # ------------------------------------------------------------------ interpreters and copy tools
@@ -367,12 +376,16 @@ function Test-STRunsAnything {
     <#
         Is the image an interpreter, a LOLBin or a copy tool, by its file name or (a renamed copy) by the original
         name in its version resource? Whitelisting one would whitelist whatever starts it. -File: where the image is
-        now, if not at -Image (quarantine). Needs the C# core.
+        now, if not at -Image (quarantine). A file that keeps us from reading that name counts as one. Needs the C# core.
     #>
     param([Parameter(Mandatory)][string]$Image, [string]$File)
     if (-not $File) { $File = $Image }
     $orig = $null
-    try { if ([IO.File]::Exists($File)) { $orig = [Diagnostics.FileVersionInfo]::GetVersionInfo($File).OriginalFilename } } catch { }
+    if ([IO.File]::Exists($File)) {
+        # GetVersionInfo says nothing about a file it may not open: ask first.
+        try { ([IO.File]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))).Dispose() } catch [UnauthorizedAccessException] { return $true } catch { }
+        try { $orig = [Diagnostics.FileVersionInfo]::GetVersionInfo($File).OriginalFilename } catch { }
+    }
     return [SpyCut.Core.Policy]::RunsAnything($Image, $orig)
 }
 
@@ -467,15 +480,43 @@ function Expand-STUserPath {
     return $out.TrimEnd('\')
 }
 
+function Test-STLocalPath {
+    <#
+        True for a plain path on a drive of this PC. A user's registry must not send SYSTEM to \\server\share (it would
+        sign in there with the PC's account), to a device name or to a mapped network drive.
+    #>
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { return $false }
+    try { return ((New-Object IO.DriveInfo $Path.Substring(0, 1)).DriveType -ne [IO.DriveType]::Network) } catch { return $false }
+}
+
+function Test-STUserFolderAllowed {
+    <#
+        May this user's own registry say that one of their folders (Desktop, AppData, ...) is here? Install and SYSTEM
+        write and arm files there. Yes in the profile and on another drive (moved Documents); no for network paths,
+        Windows' own folders, another user's profile and everything above the own one.
+    #>
+    param([string]$Path, [string]$ProfilePath)
+    if (-not (Test-STLocalPath $Path)) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $false }
+    if (-not $ProfilePath -or (Test-STPathUnder $full $ProfilePath)) { return $true }
+    if (Test-STPathUnder $ProfilePath $full) { return $false }
+    $m = Get-STMachineFolders
+    foreach ($d in $m.SystemRoot, $m.ProgramData, $m.ProgramFiles, $m.ProgramFilesX86) { if ($d -and (Test-STPathUnder $full $d)) { return $false } }
+    $all = [IO.Path]::GetDirectoryName((Get-STFullPath $ProfilePath))          # C:\Users; $null or D:\ says nothing about other profiles
+    if ($all -and [IO.Path]::GetPathRoot($all) -ne $all -and (Test-STPathUnder $full $all)) { return $false }
+    return $true
+}
+
 function Resolve-STShellFolder {
     <#
         Pure helper: turn a raw 'User Shell Folders' value into a path for one user.
-        Falls back to the default under the profile when the value is missing, unresolvable
-        or not an absolute path.
+        Falls back to the default under the profile when the value is missing, unresolvable,
+        not an absolute path or not a place this user may name (Test-STUserFolderAllowed).
     #>
     param([string]$Raw, [string]$Default, [hashtable]$UserVars)
     $v = Expand-STUserPath -Value $Raw -UserVars $UserVars
-    if ($v -and ([IO.Path]::IsPathRooted($v)) -and ($v -match '^([A-Za-z]:\\|\\\\)')) { return $v }
+    if ($v -and (Test-STUserFolderAllowed -Path $v -ProfilePath ([string]$UserVars['USERPROFILE']))) { return $v }
     return $Default
 }
 
@@ -621,18 +662,62 @@ function Test-STUserWritable {
 }
 
 # ------------------------------------------------------------------ install folder ACL
+function Get-STRootDistrust {
+    <#
+        Why an existing folder cannot be one that only administrators ever wrote to: a link, someone else's, or someone
+        else may change it. $null = it can (or nothing is there). %ProgramData% lets every user create folders, so
+        "SpyCut" may be waiting there with a config.json of somebody else's before the first install.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (Test-STReparseChain $Path) { return 'it is a junction or symbolic link, or lies behind one' }
+    if ([IO.File]::Exists($Path)) { return 'it is a file' }
+    if (-not [IO.Directory]::Exists($Path)) { return $null }
+    try { $acl = [IO.Directory]::GetAccessControl($Path) } catch { return "its permissions cannot be read ($($_.Exception.Message))" }
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($script:PrivilegedSids -notcontains $owner) { return "it belongs to $owner" }
+    foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $sid = $ace.IdentityReference.Value
+        if ($ace.AccessControlType -ne 'Allow' -or $script:PrivilegedSids -contains $sid -or $sid -eq $script:Sid.CreatorOwner) { continue }
+        if (([int]$ace.FileSystemRights) -band $script:AclWriteMask) { return "$sid can write to it" }
+    }
+    return $null
+}
+
+function Initialize-STClosedRoot {
+    <#
+        Makes sure $Path is a folder only SYSTEM and Administrators ever wrote to. One that is not is moved aside, whole
+        and unread; a new one is created with its final permissions at once, so there is no moment to put something in.
+        Returns the name of what was moved aside, or $null.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][Security.AccessControl.DirectorySecurity]$Security)
+    $parent = Split-Path -Parent $Path
+    $Security.SetOwner([Security.Principal.SecurityIdentifier]$script:Sid.Administrators)
+    if (Test-STReparseChain $parent) { throw "The folder $parent is, or lies behind, a junction or symbolic link." }
+    $aside = $null
+    for ($i = 0; $i -lt 3; $i++) {
+        $why = Get-STRootDistrust $Path
+        if ($why) {
+            $aside = "$Path.untrusted-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+            try { [IO.Directory]::Move($Path, $aside) }
+            catch { throw "$Path is not a folder SpyCut can trust ($why), and it could not be moved aside: $($_.Exception.Message) Delete or rename it and run this again." }
+            Write-Warning "$Path was there already and is not trusted ($why). It was moved to $aside; nothing in it is used."
+        }
+        elseif ([IO.Directory]::Exists($Path)) { return $aside }
+        [void][IO.Directory]::CreateDirectory($Path, $Security)          # does not fail if somebody was faster: hence the loop
+        if (-not (Get-STRootDistrust $Path)) { return $aside }
+    }
+    throw "Another program keeps creating $Path. SpyCut was not installed."
+}
+
 function Set-STProtectedAcl {
     <#
         Folder writable (and readable) only by SYSTEM and Administrators: inheritance removed,
-        existing explicit entries dropped, owner = Administrators. Refuses reparse points so a
-        pre-created junction cannot redirect SYSTEM's writes.
+        existing explicit entries dropped, owner = Administrators. A folder somebody else made first is moved aside.
     #>
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
-    if (Test-STReparseChain $Path) { throw "Install folder or one of its parents is a reparse point: $Path" }
-    # The folder may have been created by a normal user before install (ProgramData lets users create
-    # folders). A junction planted inside would make the recursive reset below rewrite the ACLs of
-    # whatever it points to (System32...). Refuse instead.
+    [void](Initialize-STClosedRoot -Path $Path -Security (New-STDirSecurity @(@($script:Sid.System, 'FullControl'), @($script:Sid.Administrators, 'FullControl'))))
+    # A junction inside would make the recursive reset below rewrite the ACLs of whatever it points to
+    # (System32...). Refuse instead.
     $inside = Find-STReparseInside $Path
     if ($inside) { throw "There is a junction or symbolic link inside $Path ($inside). Remove it (or the whole folder) and run again." }
     $sys = "*$($script:Sid.System)"; $adm = "*$($script:Sid.Administrators)"
@@ -704,6 +789,12 @@ function New-STQuarantineFileSecurity {
         $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)))
     }
     return $s
+}
+
+function Initialize-STInstallRoot {
+    <# Before install reads or writes anything in the install folder. Returns what was moved aside, or $null. #>
+    param([string]$Path = (Get-STPaths).Root)
+    return (Initialize-STClosedRoot -Path $Path -Security (New-STDirSecurity @(@($script:Sid.System, 'FullControl'), @($script:Sid.Administrators, 'FullControl'), @($script:UsersSid, 'ReadAndExecute'))))
 }
 
 function Set-STInstallAcl {
@@ -857,6 +948,25 @@ function Initialize-STUserReportDir {
 }
 
 # ------------------------------------------------------------------ C# core
+function Invoke-STWithClosedTemp {
+    <#
+        Runs $Script (it starts the C# compiler) with a temp folder that only administrators can write to. The compiler
+        puts the program it builds into %TEMP% and loads it from there; for an elevated window that is the user's own
+        folder, where any program of theirs could swap the file. (A patched .NET 4.8 guards against this by itself, an
+        older one does not.) Not elevated there is nothing to gain: it just runs.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Script)
+    if (-not (Test-STAdmin)) { return (& $Script) }
+    $closed = Join-Path (Get-STMachineFolders).SystemRoot "Temp\SpyCut-$([guid]::NewGuid().ToString('N'))"
+    [void](Initialize-STClosedRoot -Path $closed -Security (New-STDirSecurity @(@($script:Sid.System, 'FullControl'), @($script:Sid.Administrators, 'FullControl'))))
+    $old = $env:TEMP, $env:TMP
+    try { $env:TEMP = $env:TMP = $closed; return (& $Script) }
+    finally {
+        $env:TEMP, $env:TMP = $old
+        try { [IO.Directory]::Delete($closed, $true) } catch { Write-Verbose "temp folder not deleted: $_" }
+    }
+}
+
 function Get-STCoreSourceFiles {
     param([string]$SourceDir = (Join-Path $script:SourceDir 'Core'))
     return @(Get-ChildItem -LiteralPath $SourceDir -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
@@ -873,7 +983,7 @@ function New-STCoreAssembly {
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $builder = Join-Path $script:SourceDir 'Build-Core.ps1'
     $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
-    $out = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder -SourceDir $SourceDir -OutputAssembly $OutputAssembly 2>&1
+    $out = Invoke-STWithClosedTemp { & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $builder -SourceDir $SourceDir -OutputAssembly $OutputAssembly 2>&1 }
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutputAssembly)) { throw "Core build failed: $out" }
     return (Get-FileHash -LiteralPath $OutputAssembly -Algorithm SHA256).Hash
 }
@@ -894,7 +1004,7 @@ function Import-STCore {
         [void][Reflection.Assembly]::LoadFrom($DllPath)
         return
     }
-    Add-Type -Path (Get-STCoreSourceFiles) -ReferencedAssemblies System.Core
+    Invoke-STWithClosedTemp { Add-Type -Path (Get-STCoreSourceFiles) -ReferencedAssemblies System.Core }
 }
 
 Export-ModuleMember -Function *-ST*

@@ -22,7 +22,7 @@ function New-STTrayExe {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         if ([IO.File]::Exists($Exe)) { [IO.File]::Delete($Exe) }
         $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
-        $out = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $SourceDir 'Build-Tray.ps1') -Source (Join-Path $SourceDir 'Tray\Tray.cs') -OutputAssembly $Exe -Icon $Icon 2>&1
+        $out = Invoke-STWithClosedTemp { & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $SourceDir 'Build-Tray.ps1') -Source (Join-Path $SourceDir 'Tray\Tray.cs') -OutputAssembly $Exe -Icon $Icon 2>&1 }
         if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($Exe)) { return "not compiled: $out" }
         $i = New-Object Diagnostics.ProcessStartInfo $Exe, '--check'
         $i.UseShellExecute = $false

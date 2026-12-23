@@ -15,11 +15,8 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: work in progress, milestone 4 of 5 toward v1.0.**
-> Detection, response and restore work: discovery, audit SACLs, the event watcher, the
-> watchdog, freeze + kill, network lockdown, quarantine, reports and the alert message box,
-> plus the [Restore window](#after-an-alert-the-restore-window) behind the "SpyCut" Desktop
-> shortcut. A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
+> **Status: version 1.2. All planned functions are there, the long tests on real PCs are not finished.**
+> A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
 > choose so): **unknown unsigned programs and scripts are killed and the network is cut from the
 > first minute.** To only watch, install with `-Mode Test`.
 > CI runs a full cycle (install, kill, lockdown, report with the leak check, quarantine, restore, learning and its
@@ -27,7 +24,7 @@ modules, no internet access, no telemetry. Every line is readable in this reposi
 > are swapped for rules that block only a test network, and the parts that need a desktop
 > (message box, Desktop reports, UAC, the Restore window, Remote Desktop, the adapter
 > fallback) do not run. Manual tests on a desktop VM and a 48 h field test on a real PC are
-> still open (milestone 5). See [Roadmap](#roadmap).
+> still open. See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
@@ -79,6 +76,10 @@ not replace it.
     (Chrome, Edge, Firefox, Telegram, ...) never trust an unsigned file, wherever it lives.
   * **DLL side-loading:** a signed program in a user-writable folder that loads a malicious
     DLL is killed, but not quarantined (only unsigned files are).
+  * **What you accept in the learning review may read that app's data** from then on, no matter who starts it. SpyCut never offers script hosts, copy
+    tools and the like, but it cannot know every program that can be misused.
+  * **Files encrypted with Windows (EFS)** cannot be read by SpyCut. An encrypted copy of a browser profile or a Telegram session is therefore not recognised as
+    a copy.
   * **Relaunch window:** Windows reports a new process slightly after it starts, so a
     restarted stealer can run for a fraction of a second before it is killed. The network
     is already off by then.
@@ -95,7 +96,7 @@ automatically** (kill plus network cut) instead of only alerting.
 | Project | What it does | Difference |
 |---|---|---|
 | Splunk Security Content: *Non Chrome Process Accessing Chrome Default Dir*, *Credentials from Password Stores Chrome Login Data Access* | Security 4663 on Chrome files, with a process-*name* exclusion list | SpyCut requires path **and** a valid signature from the expected publisher. A renamed `chrome.exe` in `%TEMP%` does not pass. |
-| Elastic: *Potential Cookies Theft via Browser Debugging*, *Access of Stored Browser Credentials* | Alerts on remote-debugging flags and credential-file access | Same signals (the flags arrive in v1.1), plus automatic response |
+| Elastic: *Potential Cookies Theft via Browser Debugging*, *Access of Stored Browser Credentials* | Alerts on remote-debugging flags and credential-file access | Same signals, plus automatic response |
 | Palo Alto Cortex XDR: Credential Gathering Protection | Commercial EDR module | Free, local, auditable |
 | scidrow-hunter (hobby project, Python) | Polls every ~5 s for unverified processes holding Chrome / Telegram files with an external connection, then kills them | Event-driven (sub-second target), more apps, cuts the network |
 
@@ -290,8 +291,9 @@ the prompt you start it from.
 
 ### What install changes on your system
 
-Nothing is hidden, and `uninstall.ps1` undoes all of it. Two exceptions: if SpyCut's `state.json`
-was lost, the audit settings from before SpyCut are unknown and stay on (uninstall says so), and a
+Nothing is hidden, and `uninstall.ps1` undoes all of it. Three exceptions: if SpyCut's `state.json`
+was lost, the audit settings from before SpyCut are unknown and stay on (uninstall says so); if it was lost during a lockdown that had
+to turn network adapters off, every adapter that is off is turned on, also one you had turned off yourself; and a
 suspicious file that is still in use stays blocked where it is (uninstall names it):
 
 * **Install folder.** `%ProgramData%\SpyCut`. Only SYSTEM and Administrators can change
@@ -414,8 +416,8 @@ about SpyCut. So the lockdown does not depend on the firewall:
 
 * **Its own filters.** The block filters live in the Windows Filtering Platform, the layer
   underneath Windows Firewall. Turning the firewall off, `netsh advfirewall reset` or a
-  third-party firewall taking over leave them in place, and Windows re-applies them at boot
-  before any program runs. The firewall rules are a second layer.
+  third-party firewall taking over leave them in place. After a restart Windows puts them back as soon as its
+  filtering service starts, early in the boot and without SpyCut. The firewall rules are a second layer.
 * **Every undo is undone at once.** While a lockdown is active, SpyCut watches for its
   filters being deleted, its rules being disabled or deleted, firewall profiles being turned
   off, the firewall or filtering services being stopped and disabled adapters being turned
@@ -595,7 +597,7 @@ If you debug your own browser profile at work, `install.ps1 -DeveloperMode` repo
 are still stopped. If the thief was a **script** (PowerShell, Python, ...), the script file goes to quarantine, too.
 
 Discovery runs for every local profile. It resolves each user's real folders from that
-user's registry, so OneDrive and GPO redirection work, and it never uses a hardcoded drive
+user's registry, so OneDrive and folders moved to another drive work (one on a network share is not followed), and it never uses a hardcoded drive
 or name. It verifies every legitimate executable offline (embedded or catalog signature)
 and caches the result.
 
@@ -646,7 +648,7 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
 | 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; install and uninstall tried in Windows Sandbox); ready-made downloads built by GitHub Actions are still to come |
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
-| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | next |
+| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | functions **done**; field test, measurements and demo GIF open |
 | v1.1 | Browser started on a copied profile or for debugging, browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon, status icon | **implemented** (unit tests; a real Chrome with a made-up profile; not yet tested on a VM) |
 | v1.2 | [Recording](#recording-what-does-this-program-really-do): what one installer and everything it started did | **implemented** (unit tests; a made-up installer recorded in Windows Sandbox and in the CI end-to-end test; not yet tried with real installers) |
 

@@ -249,6 +249,20 @@ namespace SpyCut.Core
             return n;
         }
 
+        /// <summary>Who sent something over TCP to a port of this PC itself since then, as connections. They may be closed by now.</summary>
+        public List<TcpConn> LocalClients(DateTime sinceUtc)
+        {
+            long since = sinceUtc.Ticks; var l = new List<TcpConn>();
+            lock (_lock)
+                foreach (var kv in _flows)
+                {
+                    var k = kv.Key; var last = kv.Value.Buckets.Last;
+                    if (k.Proto != 6 || last == null || last.Value.Last < since || !IPAddress.IsLoopback(k.Address)) continue;
+                    l.Add(new TcpConn { Pid = k.Pid, State = "ESTABLISHED", Local = k.V6 ? "::1" : "127.0.0.1", Remote = k.Address.ToString(), RemotePort = k.Port });
+                }
+            return l;
+        }
+
         /// <summary>Did this process ask for this name? (self-test)</summary>
         public bool HasName(int pid, string name)
         {

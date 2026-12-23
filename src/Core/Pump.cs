@@ -173,7 +173,7 @@ namespace SpyCut.Core
         {
             _filter = filter; _ledgerPath = ledgerPath; _systemRoot = systemRoot;
             StartedUtc = DateTime.UtcNow;
-            Responder = new Responder(systemRoot, Map, Hot, () => _filter);
+            Responder = new Responder(systemRoot, Map, Hot, () => _filter) { Remember = LedgerAdd, Forget = LedgerRemove };
             Sessions.SystemRoot = systemRoot;
             Browsers.SystemRoot = systemRoot;
         }
@@ -220,11 +220,27 @@ namespace SpyCut.Core
             try { if (_watcher != null) { _watcher.Enabled = false; _watcher.Dispose(); } } catch { }
             Interlocked.Exchange(ref LastRecordId, 0);
             Interlocked.Exchange(ref SkipLiveUpToRecordId, 0);
+            _watcher = Subscribe(xpath);
+        }
+
+        /// <summary>
+        /// Another query (other programs left out), the log itself is fine. The new subscription runs before the old one
+        /// ends: an event in between comes twice, which the incident merges, instead of not at all.
+        /// </summary>
+        public void ReplaceQuery(string xpath)
+        {
+            var old = _watcher;
+            _watcher = Subscribe(xpath);
+            try { if (old != null) { old.Enabled = false; old.Dispose(); } } catch { }
+        }
+
+        EventLogWatcher Subscribe(string xpath)
+        {
             bool structured = xpath != null && xpath.TrimStart().StartsWith("<", StringComparison.Ordinal);
-            var q = new EventLogQuery(structured ? null : "Security", PathType.LogName, xpath);
-            _watcher = new EventLogWatcher(q, null, false);
-            _watcher.EventRecordWritten += OnRecord;
-            _watcher.Enabled = true;
+            var w = new EventLogWatcher(new EventLogQuery(structured ? null : "Security", PathType.LogName, xpath), null, false);
+            w.EventRecordWritten += OnRecord;
+            w.Enabled = true;
+            return w;
         }
 
         /// <summary>Record id of the newest event in a log, or -1.</summary>
@@ -467,7 +483,14 @@ namespace SpyCut.Core
             if (sig != null && sig.OriginalName == null)
             {
                 string o = null;
-                try { o = System.Diagnostics.FileVersionInfo.GetVersionInfo(image).OriginalFilename; } catch { }
+                try
+                {
+                    // Windows looks the name up with an ordinary open: with changed permissions it would just come back empty.
+                    using (new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { }
+                    o = System.Diagnostics.FileVersionInfo.GetVersionInfo(image).OriginalFilename;
+                }
+                catch (UnauthorizedAccessException) { o = Policy.NameHidden; }
+                catch { }
                 sig.OriginalName = o ?? "";
             }
             return Policy.LearnVeto(image, sig, sig != null ? sig.OriginalName : null);
@@ -531,7 +554,7 @@ namespace SpyCut.Core
             // Renamed copy? Same size as a hotlisted image, not a whitelisted app: hash it on the responder thread.
             try
             {
-                var fi = new FileInfo(img);
+                var fi = AnyFile.Facts(img);
                 if (fi.Exists && Hot.SizeCandidate(fi.Length) && _filter.MatchProcess(img).Length == 0) QueueRelaunch(e, null, true);
             }
             catch { }
@@ -640,7 +663,7 @@ namespace SpyCut.Core
                             Interlocked.Increment(ref HashChecks);
                             if (Acl.IsUserWritable(img))
                             {
-                                long size = new FileInfo(img).Length;
+                                long size = AnyFile.Facts(img).Length;
                                 hit = Hot.MatchHash(Hotlist.Sha256Of(img, Hot.MaxHashBytes), size);
                             }
                             if (hit == null) continue;
@@ -815,6 +838,29 @@ namespace SpyCut.Core
         void LedgerRemove(int pid)
         {
             lock (_ledgerLock) { if (_ledger.Remove(pid)) WriteLedger(); }
+        }
+
+        /// <summary>The responder froze these. Returns the ones that were not on the list yet (those are its to take off again).</summary>
+        List<int> LedgerAdd(List<Held> frozen)
+        {
+            var added = new List<int>();
+            lock (_ledgerLock)
+            {
+                foreach (var h in frozen)
+                    if (!_ledger.ContainsKey(h.Pid)) { _ledger[h.Pid] = h.CreatedUtc.HasValue ? h.CreatedUtc.Value.Ticks : 0; added.Add(h.Pid); }
+                if (added.Count > 0) WriteLedger();
+            }
+            return added;
+        }
+
+        void LedgerRemove(List<int> pids)
+        {
+            lock (_ledgerLock)
+            {
+                bool any = false;
+                foreach (int pid in pids) any |= _ledger.Remove(pid);
+                if (any) WriteLedger();
+            }
         }
 
         void WriteLedger()

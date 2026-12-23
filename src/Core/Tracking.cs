@@ -305,11 +305,7 @@ namespace SpyCut.Core
 
         public static string Sha256Of(string path, long maxBytes)
         {
-            var fi = new FileInfo(path);
-            if (!fi.Exists || fi.Length > maxBytes) return null;
-            using (var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var h = System.Security.Cryptography.SHA256.Create())
-                return BitConverter.ToString(h.ComputeHash(s)).Replace("-", "");
+            return AnyFile.Sha256(path, maxBytes);
         }
     }
 

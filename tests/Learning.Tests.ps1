@@ -42,6 +42,17 @@ Describe 'Policy.LearnVeto: who may become a candidate' {
     }
 }
 
+Describe 'Policy.LearnVeto: tools of Windows under another name' {
+    It 'learns no copy of one in a folder where every program can write, and none whose name is hidden' {
+        $s = New-Sig 'Valid' 'Microsoft Windows'; $s.UserWritable = $true
+        [SpyCut.Core.Policy]::LearnVeto('C:\Users\alice\x\sync.exe', $s, '') | Should Match 'copied into a folder'
+        $s.UserWritable = $false; [SpyCut.Core.Policy]::LearnVeto('C:\Program Files\x\sync.exe', $s, '') | Should BeNullOrEmpty
+        $o = New-Sig 'Valid' 'Microsoft Corporation'; $o.UserWritable = $true                       # OneDrive, Teams
+        [SpyCut.Core.Policy]::LearnVeto('C:\Users\alice\x\OneDrive.exe', $o, 'OneDrive.exe') | Should BeNullOrEmpty
+        [SpyCut.Core.Policy]::LearnVeto('C:\Users\alice\x\OneDrive.exe', $o, [SpyCut.Core.Policy]::NameHidden) | Should Match 'permissions hide'
+    }
+}
+
 Describe 'TargetFilter: learnable alerts and app-scoped entries' {
     $chromeDb = "$TestDrive\c\Login Data"; $tg = "$TestDrive\t\tdata"
     New-File $chromeDb; New-File "$tg\key_datas"; New-File "$TestDrive\app\chrome.exe" 'c'; New-File "$TestDrive\disc\Discord.exe" 'd'

@@ -1715,6 +1715,49 @@ A review of D64 - D69 found places where SpyCut said less than it knew, or trust
 
 Not changed: relative script names (see D66). Resolving them would need the working folder of a process that is already gone, and guessing could put the wrong file in quarantine.
 
+## D71: What an outside audit changed
+
+An outside audit listed 20 findings. Each was checked against the code; most were right, some were rated too high, and one asked for something decided otherwise before. What came out of it:
+
+**Files whose owner locks SpyCut out**
+
+* **Permissions are no hiding place.** The owner of a file can take SYSTEM out of its permissions without being an administrator. SpyCut then got "access denied" and took the file for harmless: a copied
+  password database, a copied Telegram session, the thief's own program. SYSTEM and administrators may read such files the way backup programs do (`SeBackupPrivilege`), and now every check does (`src/Core/AnyFile.cs`).
+* **What still cannot be opened is reported,** not called harmless. Files encrypted with EFS stay unreadable.
+* **A database log under another name** (SQLite's `-wal`, it holds the newest cookies) is recognised, and Firefox's own one is watched.
+
+**What an elevated script believes**
+
+* **A folder that was waiting.** Every user may create folders in `%ProgramData%`. If `SpyCut` is there before the first install and does not belong to administrators alone, it is moved aside, unread, and a new one is
+  created with its final permissions at once. `emergency-restore.ps1` takes neither orders nor scripts from such a folder.
+* **The compiler gets a closed temp folder.** It loads what it built from `%TEMP%`, which for an elevated window is the user's own. A patched .NET 4.8 guards against that itself, an older one does not.
+* **A user's registry does not send SYSTEM to a server.** Paths of Desktop, AppData and Steam count only on a drive of this PC and not in Windows' folders or another user's profile. Price: with a Desktop redirected to a
+  network share the shortcuts go into the local default folder; the icon next to the clock opens the same window.
+* **Shortcuts on other people's Desktops** are written and deleted through the opened folder (`src/Core/FolderFile.cs`), so a junction put there between check and write leads nowhere.
+
+**Learning mode**
+
+* More tools of Windows and common copy, pack and upload tools are never learned, and neither is a part of Windows copied into a writable folder: not every one carries its real name inside. Candidates signed by a known
+  publisher are still offered: a list can never be complete, which is why the review leaves the decision to a person.
+
+**Lockdown**
+
+* **A restore is recognised by its id, not by the clock.** The guard compared times. With the clock set back during a lockdown it blocked the network again after every restore.
+* **Adapters after a lost `state.json`.** If the list of what a lockdown turned off is lost, a restore turns on every physical adapter that is off, and says so. Staying offline without a word is worse than one adapter too many.
+* **The network does not wait for a process to end.** Killing waited up to half a second per process before the block. Now 50 ms; the rest is waited for afterwards. The kill still comes first: it takes a
+  few milliseconds and stops the upload at once, while the block takes a few dozen.
+* **Everything frozen is noted,** also a parent or a sibling that is only held, so that the next watcher wakes it up if this one dies in between.
+
+**Smaller things**
+
+* A program that connects to a browser's debugging port and is gone before the next look at the TCP table is found in the network ring (D61).
+* A changed whitelist also changes the event query, without a restart. Two processes that write the same file no longer lose signs of tampering.
+* A recording no longer excuses any `chrome.exe` below `AppData\Local` for changing browser files, and a shared copy does not name the company behind `OneDrive - <company>`.
+* CI downloads exactly one version of the checkout action and of Pester. The privacy check knows Entra ID accounts, private IPv6 and carrier-grade addresses, and its marker does not excuse values of the PC it runs on.
+
+**Not changed:** certificate revocation is not checked, not even from the cache. The check would need the network at the moment it is cut, and a cache that may or may not know a certificate would give the same program two
+answers on two days. Known stolen certificates are the job of Microsoft Defender.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

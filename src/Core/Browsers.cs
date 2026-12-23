@@ -186,16 +186,16 @@ namespace SpyCut.Core
             {
                 try
                 {
-                    var fi = new FileInfo(file);
+                    var fi = AnyFile.Facts(file);                 // also a file whose permissions keep SpyCut out
                     if (!fi.Exists) return Missing(file) ? new string[0] : null;
-                    if (fi.Length > MaxStateBytes) return null;
+                    if (fi.IsDirectory || fi.Length > MaxStateBytes) return null;
                     Cached c;
-                    lock (_lock) if (_keys.TryGetValue(file, out c) && c.Length == fi.Length && c.Ticks == fi.LastWriteTimeUtc.Ticks) return c.Keys;
+                    lock (_lock) if (_keys.TryGetValue(file, out c) && c.Length == fi.Length && c.Ticks == fi.WriteTicks) return c.Keys;
                     string text;
-                    using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var fs = AnyFile.OpenRead(file))
                     using (var r = new StreamReader(fs, Encoding.UTF8, true)) text = r.ReadToEnd();
                     var k = KeysIn(text);
-                    lock (_lock) { if (_keys.Count > 256) _keys.Clear(); _keys[file] = new Cached { Length = fi.Length, Ticks = fi.LastWriteTimeUtc.Ticks, Keys = k }; }
+                    lock (_lock) { if (_keys.Count > 256) _keys.Clear(); _keys[file] = new Cached { Length = fi.Length, Ticks = fi.WriteTicks, Keys = k }; }
                     return k;
                 }
                 catch (Exception ex) { if (attempt >= 3) { LastError = ex.Message; return null; } Thread.Sleep(25); }     // being written right now
@@ -548,7 +548,10 @@ namespace SpyCut.Core
         /// A Chromium browser on the user's own profile has no reason to listen for TCP connections. If it does, a debugging
         /// server was turned on inside it. Whoever connects from this PC and is not the browser is its client.
         /// </summary>
-        public List<BrowserFinding> CheckPorts(List<TcpConn> table, TargetFilter filter)
+        public List<BrowserFinding> CheckPorts(List<TcpConn> table, TargetFilter filter) { return CheckPorts(table, filter, null); }
+
+        /// <param name="map">who a process was that has ended already</param>
+        public List<BrowserFinding> CheckPorts(List<TcpConn> table, TargetFilter filter, ProcMap map)
         {
             var found = new List<BrowserFinding>();
             var ports = new Dictionary<int, RunningBrowser>();
@@ -571,8 +574,10 @@ namespace SpyCut.Core
                 if (c.State != "ESTABLISHED" || c.Pid <= 4 || !ports.TryGetValue(c.RemotePort, out r) || c.Pid == r.Pid) continue;
                 if (!IsLoopback(c.Remote) && c.Remote != c.Local) continue;
                 string img = PathNorm.Normalize(Proc.GetImagePath(c.Pid));
-                if (string.IsNullOrEmpty(img) || string.Equals(img, r.Image, StringComparison.OrdinalIgnoreCase) || Proc.IsProtected(c.Pid, img, SystemRoot)) continue;
                 var born = Proc.GetCreationUtc(c.Pid);
+                var was = string.IsNullOrEmpty(img) && map != null ? map.Get(c.Pid) : null;
+                if (was != null) { img = was.Image; born = was.CreatedUtc; }
+                if (string.IsNullOrEmpty(img) || string.Equals(img, r.Image, StringComparison.OrdinalIgnoreCase) || Proc.IsProtected(c.Pid, img, SystemRoot)) continue;
                 if (!FirstTime("C|" + c.Pid + "|" + (born.HasValue ? born.Value.Ticks : 0) + "|" + c.RemotePort)) continue;
                 if (IsTrustedReader(img, r.AppId, filter)) continue;
                 var level = JudgeClient(KindOf(img, true, filter), DeveloperMode);
@@ -804,7 +809,10 @@ namespace SpyCut.Core
                 {
                     Browsers.Refresh();
                     if (Browsers.Running().Length == 0) continue;
-                    foreach (var f in Browsers.CheckPorts(TcpTable.ForPids(null), _filter)) RaiseBrowser(f, Now(0, 0, DateTime.UtcNow));
+                    var table = TcpTable.ForPids(null);
+                    // A client that connects, takes the cookies and leaves between two looks is in no table, but in the ring.
+                    var net = Responder.Net; if (net != null) table.AddRange(net.Ring.LocalClients(DateTime.UtcNow.AddSeconds(-10)));
+                    foreach (var f in Browsers.CheckPorts(table, _filter, Map)) RaiseBrowser(f, Now(0, 0, DateTime.UtcNow));
                 }
                 catch (Exception ex) { Interlocked.Increment(ref Errors); LastError = "browser ports: " + ex.Message; }
             }

@@ -438,34 +438,21 @@ namespace SpyCut.Core
 
     public static class FileLinks
     {
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
-        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-        [StructLayout(LayoutKind.Sequential, Pack = 4)]      // FILETIME is two DWORDs: no 8-byte alignment
-        struct BY_HANDLE_FILE_INFORMATION
-        {
-            public uint Attributes; public long Created, Accessed, Written;
-            public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-        }
-
         /// <summary>
         /// Hard-link count of a file; -1 if it does not exist (any more). Opens with FILE_READ_ATTRIBUTES only,
         /// which the ReadData SACLs do not audit, and does not follow a final reparse point.
         /// </summary>
         public static int Count(string path)
         {
-            const uint FILE_READ_ATTRIBUTES = 0x80, SHARE_ALL = 7, OPEN_EXISTING = 3, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
             if (string.IsNullOrEmpty(path)) return -1;
-            IntPtr h = CreateFileW(path, FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
-            if (h == new IntPtr(-1))
+            int err;
+            using (var h = AnyFile.Open(path, AnyFile.FILE_READ_ATTRIBUTES, false, out err))
             {
-                int err = Marshal.GetLastWin32Error();
-                return (err == 2 || err == 3) ? -1 : 1;      // not found = gone; access denied etc.: cannot tell, treat as one name
+                // Not found = gone. Access denied etc.: cannot tell, treat as one name; ContentProbe decides.
+                if (h.IsInvalid) return (err == AnyFile.NotFound || err == AnyFile.NoPath) ? -1 : 1;
+                var f = AnyFile.Facts(h);
+                return f.Exists && !f.IsDirectory ? f.Links : 1;
             }
-            try { BY_HANDLE_FILE_INFORMATION i; return GetFileInformationByHandle(h, out i) ? (int)i.Links : 1; }
-            finally { CloseHandle(h); }
         }
     }
 
@@ -476,13 +463,10 @@ namespace SpyCut.Core
     /// </summary>
     public static class FileStamp
     {
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
+        static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
         [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
-        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle h, uint code, IntPtr inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         struct BY_HANDLE_FILE_INFORMATION
         {
@@ -494,12 +478,11 @@ namespace SpyCut.Core
         static string Read(string path, bool usn)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            IntPtr h = CreateFileW(path, 0x80 /* FILE_READ_ATTRIBUTES */, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
-            if (h == new IntPtr(-1)) return null;
-            try
+            int err;
+            using (var h = AnyFile.Open(path, AnyFile.FILE_READ_ATTRIBUTES, true, out err))
             {
                 BY_HANDLE_FILE_INFORMATION i;
-                if (!GetFileInformationByHandle(h, out i)) return null;
+                if (h.IsInvalid || !GetFileInformationByHandle(h, out i) || (i.Attributes & 0x10) != 0) return null;      // a folder is no file version
                 string id = i.VolumeSerial.ToString("X8") + ":" + i.IndexHigh.ToString("X8") + i.IndexLow.ToString("X8");
                 if (!usn) return id;
                 long u = 0; int n;
@@ -509,7 +492,6 @@ namespace SpyCut.Core
                     u = BitConverter.ToInt64(buf, BitConverter.ToUInt16(buf, 4) >= 3 ? 40 : 24);
                 return id + ":" + u.ToString("X");       // no change journal (FAT, journal off): 0, only the ID counts
             }
-            finally { CloseHandle(h); }
         }
 
         /// <summary>"volume:fileId:usn"; null if the file cannot be opened.</summary>
@@ -529,11 +511,11 @@ namespace SpyCut.Core
     /// </summary>
     public static class ContentProbe
     {
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll")] static extern uint GetFileType(Microsoft.Win32.SafeHandles.SafeFileHandle h);
 
         public const int MaxBytes = 1 << 20;
+        /// <summary>What Look says about a file it may not open.</summary>
+        public const string Closed = "a file whose permissions keep SpyCut out";
         static readonly string[] SqliteTables = { "logins", "cookies", "credit_cards", "token_service", "moz_cookies", "nssPrivate", "nssPublic" };
         // Every string of a group must be present.
         static readonly string[][] TextMarkers = {
@@ -575,17 +557,31 @@ namespace SpyCut.Core
         }
 
         /// <summary>
+        /// A SQLite write-ahead log holds the newest rows of its database (Firefox: the session cookies of today) but not
+        /// the names of the tables. SQLite always calls it "database name" + "-wal"; anything else was renamed. Pure except
+        /// for hasDatabase, which is asked about the database of a properly named log.
+        /// </summary>
+        public static bool IsStrayLog(byte[] head, int count, string path, Func<string, bool> hasDatabase)
+        {
+            if (head == null || count < 4 || head[0] != 0x37 || head[1] != 0x7f || head[2] != 0x06 || (head[3] != 0x82 && head[3] != 0x83)) return false;
+            if (path == null || !path.EndsWith("-wal", StringComparison.OrdinalIgnoreCase)) return true;
+            return !hasDatabase(path.Substring(0, path.Length - 4));
+        }
+
+        /// <summary>
         /// Looks at up to 1 MB of the file. Never follows a final link. Null = harmless, or not readable for a reason
-        /// that says nothing; a file that someone keeps locked against everybody right after reading it is reported.
+        /// that says nothing. A file that someone keeps locked against everybody right after reading it is reported, and so
+        /// is one whose permissions keep even a backup program out (encrypted for its owner, or about to be deleted).
         /// </summary>
         public static string Look(string path)
         {
             try
             {
-                using (var h = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x00200000 /* OPEN_REPARSE_POINT */, IntPtr.Zero))
+                int err;
+                using (var h = AnyFile.Open(path, AnyFile.GENERIC_READ, false, out err))
                 {
-                    if (h.IsInvalid) return Marshal.GetLastWin32Error() == 32 ? "a file its reader keeps locked" : null;
-                    if (GetFileType(h) != 1) return null;
+                    if (h.IsInvalid) return err == AnyFile.SharingViolation ? "a file its reader keeps locked" : err == AnyFile.AccessDenied ? Closed : null;
+                    if (GetFileType(h) != 1 || AnyFile.Facts(h).IsDirectory) return null;
                     using (var fs = new FileStream(h, FileAccess.Read, 1))
                     {
                         long len = fs.Length;
@@ -594,7 +590,7 @@ namespace SpyCut.Core
                         while (n < buf.Length && (r = fs.Read(buf, n, buf.Length - n)) > 0) n += r;
                         byte[] tail = null;
                         if (len >= 48) { tail = new byte[8]; fs.Seek(-8, SeekOrigin.End); int k = 0; while (k < 8 && (r = fs.Read(tail, k, 8 - k)) > 0) k += r; }
-                        return Identify(buf, n, tail);
+                        return IsStrayLog(buf, n, path, AnyFile.Exists) ? "a SQLite write-ahead log" : Identify(buf, n, tail);
                     }
                 }
             }
@@ -705,6 +701,8 @@ namespace SpyCut.Core
                 int n = GetLongPathName(p, sb, sb.Capacity);
                 if (n > 0 && n < sb.Capacity) p = sb.ToString(0, n);
             }
+            // "file::$DATA" is the file itself
+            if (p.EndsWith("::$DATA", StringComparison.OrdinalIgnoreCase)) p = p.Substring(0, p.Length - 7);
             return p;
         }
     }
