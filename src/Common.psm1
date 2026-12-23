@@ -523,11 +523,11 @@ function Get-STUserFolders {
     param([Parameter(Mandatory)]$User)
     $prof = $User.ProfilePath
     $defaults = [ordered]@{
-        AppData      = Join-Path $prof 'AppData\Roaming'
-        LocalAppData = Join-Path $prof 'AppData\Local'
-        Desktop      = Join-Path $prof 'Desktop'
-        Documents    = Join-Path $prof 'Documents'
-        Downloads    = Join-Path $prof 'Downloads'
+        AppData      = [IO.Path]::Combine($prof, 'AppData\Roaming')
+        LocalAppData = [IO.Path]::Combine($prof, 'AppData\Local')
+        Desktop      = [IO.Path]::Combine($prof, 'Desktop')
+        Documents    = [IO.Path]::Combine($prof, 'Documents')
+        Downloads    = [IO.Path]::Combine($prof, 'Downloads')
     }
     $valueNames = [ordered]@{
         AppData      = 'AppData'

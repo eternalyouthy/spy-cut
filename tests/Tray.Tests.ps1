@@ -1,6 +1,7 @@
 # D68: the status icon next to the clock. Pure decisions, the compiled program without showing it, and the keeper's timing.
 $repo = Split-Path -Parent $PSScriptRoot
-foreach ($m in 'Common', 'Tray') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+# All that the icon's module uses, or it would keep an older copy that still looks at another folder.
+foreach ($m in 'Common', 'Lockdown', 'Learning', 'SelfDefense', 'Restore', 'Tray') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
 Import-STCore
 $root = Join-Path ([IO.Path]::GetTempPath()) ('spycut-tray-' + [guid]::NewGuid().ToString('N'))
 Set-STInstallRootOverride $root
@@ -52,6 +53,17 @@ Describe 'The public status file' {
     }
 }
 
+Describe 'Alerts and the light' {
+    It 'finds a serious alert under any number of notes, until somebody has seen it' {
+        1..30 | ForEach-Object { $n = "SpyCut_ALERT_20260102-1000$($_.ToString('00'))"
+            Save-STJson -InputObject ([pscustomobject]@{ severity = $(if ($_ -eq 1) { 'high' } else { 'low' }); kind = 'alert'; firstUtc = $now.ToString('o'); process = [pscustomobject]@{ image = 'x' } }) -Path (Join-Path $paths.Reports "$n.json"); [IO.File]::WriteAllText((Join-Path $paths.Reports "$n.txt"), 'x') }
+        $title = { [void](Update-STTrayStatus -Mode Armed -Force); ((Get-Content -Raw (Get-STTrayStatusPath)) | ConvertFrom-Json).title }
+        & $title | Should Be 'New alert'
+        Set-STAlertsSeen -Utc ([datetime]::UtcNow.AddMinutes(-10)); & $title | Should Be 'New alert'            # what the window showed was older
+        Start-Sleep -Milliseconds 20; Set-STAlertsSeen; & $title | Should Not Be 'New alert'
+    }
+}
+
 Describe 'The icon program' {
     $err = New-STTrayExe -SourceDir (Join-Path $repo 'src')
     It 'compiles here and starts' { $err | Should Be $null; [IO.File]::Exists((Get-STTrayExe)) | Should Be $true }
@@ -90,6 +102,26 @@ Describe 'Keeping the icon there' {
     }
     It 'recognises only the program in the install folder' {
         [SpyCut.Core.TrayKeeper]::RunningIn((Get-STTrayExe)).Count | Should Be 0
+    }
+    It 'is not kept away by a program that only took its name' {
+        # A real start would put an icon on this desktop, so only the question behind it is asked.
+        [SpyCut.Tray.Program]::OtherOne((Get-STTrayExe)) | Should Be $false
+        $exe = Join-Path $root "other-$([guid]::NewGuid().ToString('N')).exe"; Copy-Item -LiteralPath "$env:SystemRoot\System32\ping.exe" -Destination $exe
+        $p = Start-Process -FilePath $exe -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            [SpyCut.Tray.Program]::OtherOne($exe) | Should Be $true
+            [SpyCut.Tray.Program]::OtherOne((Join-Path $TestDrive (Split-Path -Leaf $exe))) | Should Be $false          # the same name in another folder
+        } finally { $p.Kill(); [void]$p.WaitForExit(5000) }
+    }
+    It 'gives back the switch it set, and touches no other icon' {
+        $k = "Software\SpyCut-test-$([guid]::NewGuid().ToString('N'))"; $all = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($k)
+        try {
+            foreach ($x in @('1', (Get-STTrayExe).ToUpperInvariant()), @('2', 'X:\other.exe')) { $s = $all.CreateSubKey($x[0]); $s.SetValue('ExecutablePath', $x[1]); $s.SetValue('IsPromoted', 1); $s.Close() }
+            Clear-STTrayPromotion -Settings $all | Should Be 1
+            $a = $all.OpenSubKey('1'); $b = $all.OpenSubKey('2')
+            $a.GetValue('IsPromoted') | Should BeNullOrEmpty; $a.GetValue('ExecutablePath') | Should Not BeNullOrEmpty; $b.GetValue('IsPromoted') | Should Be 1; $a.Close(); $b.Close()
+        } finally { $all.Close(); [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($k) }
     }
 }
 Set-STInstallRootOverride $null

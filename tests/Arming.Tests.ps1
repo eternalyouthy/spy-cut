@@ -211,6 +211,12 @@ Describe 'Incidents and reports' {
         $f -contains $a | Should Be $true
         $f -contains $b | Should Be $true
         @(Get-STCommandLineFiles -CommandLine "wscript.exe /script:$b" -Image $null) | Should Be $b
+        # however it is quoted (F8 of the audit of 1.2): a folder with a space, a command inside a command, slashes
+        $s = Join-Path (New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'with space')).FullName 'x y.ps1'; [IO.File]::WriteAllText($s, '1')
+        foreach ($c in "powershell -File:`"$s`"", "powershell -File=`"$s`"", "powershell -c `"& '$s'`"", "powershell -c `"& { . '$s' }`"", "cmd /c `"`"$s`" `"", "cmd /c `"powershell -File $b`"", "powershell -File $($b -replace '\\', '/')", "rundll32 $b,Start") {
+            $hit = @(Get-STCommandLineFiles -CommandLine $c -Image $null); "$c -> $($hit -join '|')" | Should Be "$c -> $(if ($c -match 'with space') { $s } else { $b })"
+        }
+        foreach ($c in ('"' * 32000), ("'" + ':\' * 16000), ('"a' * 16000)) { $sw = [Diagnostics.Stopwatch]::StartNew(); [void][SpyCut.Core.Policy]::PathsOn($c); $sw.ElapsedMilliseconds | Should BeLessThan 1500 }
         @(Get-STCommandLineFiles -CommandLine $null).Count | Should Be 0
     }
     It 'rates a cross-app read as low severity without planned kill' {

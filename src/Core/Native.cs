@@ -232,7 +232,7 @@ namespace SpyCut.Core
                     int st = NtQueryInformationProcess(h, 60, buf, len, out ret);
                     if (st == unchecked((int)0xC0000004) && ret > len) { len = ret; continue; }   // length mismatch
                     if (st != 0) return null;
-                    int chars = Marshal.ReadInt16(buf) / 2;
+                    int chars = (ushort)Marshal.ReadInt16(buf) / 2;                              // UNICODE_STRING.Length has no sign: up to 32,767 characters
                     IntPtr text = Marshal.ReadIntPtr(buf, IntPtr.Size);
                     return chars > 0 && text != IntPtr.Zero ? Marshal.PtrToStringUni(text, chars) : "";
                 }
@@ -645,6 +645,16 @@ namespace SpyCut.Core
         static extern int QueryDosDevice(string device, StringBuilder target, int max);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern int GetLongPathName(string shortPath, StringBuilder longPath, int len);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern int GetShortPathName(string longPath, StringBuilder shortPath, int len);
+
+        /// <summary>The 8.3 form of an existing path; the path itself if there is none.</summary>
+        public static string Short(string p)
+        {
+            if (!Policy.IsLocalPath(p)) return p;
+            var sb = new StringBuilder(1024); int n = GetShortPathName(p, sb, sb.Capacity);
+            return n > 0 && n < sb.Capacity ? sb.ToString(0, n) : p;
+        }
 
         static volatile KeyValuePair<string, string>[] _map;
         static long _lastRefresh;       // ticks; a device that is not in the map (a drive attached later) re-reads it, at most every 5 s

@@ -13,6 +13,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace SpyCut.Core
@@ -80,6 +81,41 @@ namespace SpyCut.Core
         {
             if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(folder)) return false;
             return path.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>A path on a drive of this PC. Names out of events and command lines are untrusted: SpyCut never opens \\server\... for them.</summary>
+        public static bool IsLocalPath(string p) { return p != null && p.Length > 3 && IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/'); }
+        static bool IsLetter(char c) { return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'; }
+
+        // "" as an empty argument | "...", also with the quotes doubled (cmd /c ""C:\a b\x.bat" ") | 'C:\...' of PowerShell | a word
+        // No part of it goes back over text it has read, so a command line made for that cannot make it slow.
+        static readonly Regex Words = new Regex("\"\"(?=\\s|$)|(?<!\")(?>\"+)((?>[^\"]+))\"+|'(?=[^'\"]*:\\\\)((?>[^'\"]+))'|([^\\s\"]+)", RegexOptions.CultureInvariant);
+        static readonly Regex Drive = new Regex(@"(?<![\p{L}\p{N}])[A-Za-z]:[\\/]", RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// Candidates for the files a command line names by full local path (-File X:\a.ps1, /script:X:\a.js, X:\a.dll,Start), most likely
+        /// first. Only text is taken apart here: the caller checks whether such a file exists or is known. Relative names are not resolved.
+        /// </summary>
+        public static List<string> PathsOn(string commandLine)
+        {
+            var l = new List<string>();
+            foreach (Match m in Words.Matches(commandLine ?? ""))
+            {
+                string t = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
+                AddPath(l, t);
+                if (m.Groups[1].Success) foreach (Match inner in Words.Matches(t)) AddPath(l, inner.Groups[2].Success ? inner.Groups[2].Value : inner.Groups[3].Value);      // a whole command in quotes
+            }
+            return l;
+        }
+
+        static void AddPath(List<string> l, string t)
+        {
+            var d = Drive.Match(t); if (!d.Success) return;
+            t = t.Substring(d.Index).Replace('/', '\\').TrimEnd();
+            if (t.Length > 3 && !l.Contains(t)) l.Add(t);
+            string bare = t.TrimEnd('\'', ')', ';', ',', '}', ']', '&', '|');
+            int comma = bare.IndexOf(',', bare.LastIndexOf('\\'));                         // rundll32 X:\a.dll,Start
+            foreach (var s in new[] { bare, comma > 0 ? bare.Substring(0, comma) : null }) if (s != null && s.Length > 3 && !l.Contains(s)) l.Add(s);
         }
 
         public static bool IsMicrosoftSigner(string signer)

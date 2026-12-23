@@ -753,7 +753,7 @@ public sealed class E2ESink
             }
             $rows = @($rs.Session.Recorder.Rows()); $rec = Complete-STRecording
             $ids = @($rec.findings | ForEach-Object { $_.id })
-            Check ($rec.verdict.Level -eq 'yellow') "recording: verdict '$($rec.verdict.Title)' ($($ids -join ', '))"
+            Check ($rec.verdict.Level -eq 'yellow') "recording: verdict '$($rec.verdict.Title)' ($($ids -join ', ')); missing: $(if (@($rec.gaps).Count) { $rec.gaps -join ' ' } else { 'nothing' })"
             foreach ($id in 'autostart', 'unsigned-started', 'hidden-command') { Check ($ids -contains $id) "recording: found $id" }
             Check (@(($rec.findings | Where-Object { $_.id -eq 'autostart' }).details | Where-Object { $_ -match 'SpyCutTestApp' }).Count -eq 2) 'recording: names the Run key and the scheduled task'
             $s = [long]0; $rows | Where-Object { $_.Op -eq 'net-send' } | ForEach-Object { $s += $_.Bytes }

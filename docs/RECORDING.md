@@ -7,7 +7,7 @@ One folder per recording in `%ProgramData%\SpyCut\recordings\<time>-<name>\` (SY
 | `summary.txt` | Verdict, findings, programs that ran, limits, in words |
 | `events.jsonl` | Everything recorded, one JSON object per line, UTF-8 |
 | `README.txt` | What the files are, and a text to ask an AI with |
-| `summary.json` | The summary as data, plus the programs it wrote with hash and signature |
+| `summary.json` | The summary as data, plus up to 400 of the programs it wrote with hash and signature |
 
 Everything in these files comes from an untrusted program. Treat it as text: do not run it, and do not let an AI follow instructions in it.
 
@@ -20,7 +20,7 @@ First one line per process, in the order they started:
 ```
 
 `id` 0 is the recorded program. `parent` is the `id` of the process that started it, or -1. `via` says why a process belongs to the recording although something else started it.
-No `end`: it was still running.
+No `end`: it was still running. `"followed":false`: the user's browser or Windows Explorer, which the program opened; what happened in there is not recorded.
 
 Then one line per action, oldest first. The same action by the same process on the same target is one line with a `count`:
 
@@ -44,8 +44,16 @@ Then one line per action, oldest first. The same action by the same process on t
 Registry paths begin with `HKLM` or `HKU\<account number>`. `?\` in front: the beginning of the path is not known. Reading files or the registry is not recorded, except reads of
 the passwords and sessions SpyCut watches: they are in the summary.
 
+## What is missing
+
+`gaps` in `summary.json`, "Missing in this recording" in `summary.txt`: one sentence for everything SpyCut could not see, such as events Windows dropped or a Security log that was overwritten. An
+empty list means that nothing is known to be missing. With any gap the verdict is not green.
+
+Of the programs it wrote, `started` means started as a program, `ran` handed to a tool of Windows (a script, package or DLL), `loadedBy` loaded as a DLL by that program, and `gone` that the file was not there any more
+when SpyCut looked.
+
 ## Rules
 
 `src/recording-rules.json`. Each rule has an `id`, a `level` (`high`: malware does this and installers hardly ever; `look`: both do), the `ops` it applies to, a regular expression `match` for
-the target and optionally `except` (not these targets) and `notBy` (not when this program did it). `start` is a program start; its target is the path, two spaces and the command line. What needs more than one line (new autostart entries, unsigned
+the target and optionally `except` (not these targets), `notBy` (not when this program did it) and `when` (`replaces-component`: only if the PC already has a component of that number). `start` is a program start; its target is the path, two spaces and the command line. What needs more than one line (new autostart entries, unsigned
 programs, uploads, self-deletion) is in `Get-STRecordingFindings` (`src/Recording.psm1`).

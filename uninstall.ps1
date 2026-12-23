@@ -38,7 +38,7 @@ try { Unregister-STTasks } catch { $problems.Add("tasks: $_") }
 Start-Sleep -Seconds 1
 
 Step 'Removing the status icon'
-try { [void](Stop-STTray) } catch { $problems.Add("status icon: $_") }
+try { [void](Stop-STTray); Remove-STTraySettings } catch { $problems.Add("status icon: $_") }
 
 $state = $null
 if (Test-Path -LiteralPath $paths.State) { try { $state = Read-STJson $paths.State } catch { $problems.Add("state.json unreadable: $_") } }

@@ -285,7 +285,7 @@ namespace SpyCut.Tray
             bool first;
             using (var one = new Mutex(true, @"Local\SpyCut.Tray", out first))
             {
-                if (!first) return 0;
+                if (!first && OtherOne(Application.ExecutablePath)) return 0;                                            // the name alone proves nothing: any program can take it
                 SetProcessDPIAware();
                 Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
                 // <install folder>\app\bin\SpyCut.Tray.exe
@@ -294,6 +294,15 @@ namespace SpyCut.Tray
                 GC.KeepAlive(one);
             }
             return 0;
+        }
+
+        /// <summary>Does this program run already in this session, in another process than this one?</summary>
+        public static bool OtherOne(string exe)
+        {
+            var me = Process.GetCurrentProcess();
+            foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe)))
+                try { if (p.Id != me.Id && p.SessionId == me.SessionId && string.Equals(p.MainModule.FileName, exe, StringComparison.OrdinalIgnoreCase)) return true; } catch { }
+            return false;
         }
     }
 }

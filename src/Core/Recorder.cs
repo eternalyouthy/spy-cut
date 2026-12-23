@@ -32,6 +32,10 @@ namespace SpyCut.Core
         public DateTime StartUtc;
         public DateTime? EndUtc;
         public int ExitCode;
+        /// <summary>The user's browser or Windows Explorer, opened by the program: named, but not followed. What happens in there is the user's business.</summary>
+        public bool Left;
+        /// <summary>Opened from the desktop, the Start menu or a folder window.</summary>
+        public bool ByExplorer { get { return ReferenceEquals(Via, Recorder.OpenedByExplorer); } }
         /// <summary>The Windows Installer service: it stays for some 10 minutes after its work, so nothing waits for it to end.</summary>
         public bool Service { get { return ReferenceEquals(Via, Recorder.InstallerService); } }
     }
@@ -44,27 +48,48 @@ namespace SpyCut.Core
         public DateTime First, Last;
     }
 
+    /// <summary>
+    /// Something the program had written and that then ran. Looked at while it runs, because it may be gone when the recording ends.
+    /// </summary>
+    public sealed class RecProgram
+    {
+        public string Path, Signature, Signer, Sha256;       // Signature: null = not looked at yet
+        public bool UserWritable = true;
+        public bool Started;                                 // a program of its own
+        public bool Ran;                                     // a script, DLL or package handed to a program of Windows (or another script host)
+        public string LoadedBy;                              // a DLL loaded by this signed program or program of Windows
+        public bool Gone;                                    // it had run and was gone (or locked) when SpyCut looked
+        internal DateTime Asked;
+        /// <summary>Unsigned, or not known, in a folder every program can change.</summary>
+        public bool Open { get { return UserWritable && Signature != "Valid"; } }
+    }
+
+    public sealed class NetTotal { public string Name; public long Sent, Got; }
+
     /// <summary>A pattern from recording-rules.json: which rows it means.</summary>
     public sealed class RecordRule
     {
         public string Id;
         public string[] Ops;
         public Regex Match, Except, NotBy;    // NotBy: not if this program did it (a browser changing its own files)
+        public Func<RecRow, bool> When;       // one more question, asked only if the pattern fits
+        public int TimedOut;                  // rows it could not decide in time: a gap, not a "no"
 
         public RecordRule(string id, string[] ops, string match, string except, string notBy)
         {
             Id = id; Ops = ops;
-            const RegexOptions o = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-            Match = new Regex(match, o, TimeSpan.FromSeconds(1));
-            if (!string.IsNullOrEmpty(except)) Except = new Regex(except, o, TimeSpan.FromSeconds(1));
-            if (!string.IsNullOrEmpty(notBy)) NotBy = new Regex(notBy, o, TimeSpan.FromSeconds(1));
+            const RegexOptions o = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
+            var max = TimeSpan.FromMilliseconds(500);
+            Match = new Regex(match, o, max);
+            if (!string.IsNullOrEmpty(except)) Except = new Regex(except, o, max);
+            if (!string.IsNullOrEmpty(notBy)) NotBy = new Regex(notBy, o, max);
         }
 
         public bool Fits(RecRow r)
         {
             if (Array.IndexOf(Ops, r.Op) < 0) return false;
             if (string.IsNullOrEmpty(r.Target)) return false;
-            try { return Match.IsMatch(r.Target) && (Except == null || !Except.IsMatch(r.Target)) && (NotBy == null || !NotBy.IsMatch(r.Process.Image ?? "")); } catch (RegexMatchTimeoutException) { return false; }
+            try { return Match.IsMatch(r.Target) && (Except == null || !Except.IsMatch(r.Target)) && (NotBy == null || !NotBy.IsMatch(r.Process.Image ?? "")) && (When == null || When(r)); } catch (RegexMatchTimeoutException) { TimedOut++; return false; }
         }
     }
 
@@ -75,35 +100,75 @@ namespace SpyCut.Core
         readonly object _lock = new object();
         readonly Dictionary<int, RecProcess> _byPid = new Dictionary<int, RecProcess>();
         readonly List<RecProcess> _all = new List<RecProcess>();
-        readonly Dictionary<string, RecRow> _rows = new Dictionary<string, RecRow>(StringComparer.OrdinalIgnoreCase);
-        readonly HashSet<string> _written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        struct RowKey { public int P; public string Op, Target; }
+        sealed class SameRow : IEqualityComparer<RowKey>
+        {
+            public bool Equals(RowKey a, RowKey b) { return a.P == b.P && a.Op == b.Op && string.Equals(a.Target, b.Target, StringComparison.OrdinalIgnoreCase); }
+            public int GetHashCode(RowKey k) { return (StringComparer.OrdinalIgnoreCase.GetHashCode(k.Target) * 31 + k.Op.GetHashCode()) * 31 + k.P; }
+        }
+        readonly Dictionary<RowKey, RecRow> _rows = new Dictionary<RowKey, RecRow>(new SameRow());
+        readonly Dictionary<string, DateTime> _written = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);      // file -> written last
+        readonly Dictionary<string, string> _scripts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);         // name without folder -> written script or DLL
+        readonly List<KeyValuePair<string, string>> _moved = new List<KeyValuePair<string, string>>();                              // renamed folders: new name -> old name
+        readonly Dictionary<string, RecProgram> _programs = new Dictionary<string, RecProgram>(StringComparer.OrdinalIgnoreCase);
+        readonly Queue<RecProgram> _toLook = new Queue<RecProgram>();
+        long _text;                                          // characters kept
         // Kernel objects by address -> name, two generations: the older one is dropped when the newer one is full.
         Dictionary<ulong, string> _files = new Dictionary<ulong, string>(), _filesOld = new Dictionary<ulong, string>();
         Dictionary<ulong, string> _keys = new Dictionary<ulong, string>(), _keysOld = new Dictionary<ulong, string>();
         const int MaxNames = 100000;
         internal const string InstallerService = "the Windows Installer service, working for the recorded program";
+        internal const string OpenedByExplorer = "opened from the desktop, the Start menu or a folder window";
+        static readonly HashSet<string> ScriptTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".sct",
+            ".py", ".pyw", ".pyc", ".pyz", ".jar", ".au3", ".a3x", ".ahk", ".lua", ".pl", ".rb", ".php" };
+        static readonly HashSet<string> PackageTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".msi", ".msp", ".mst" };
+        /// <summary>Hosts that run whatever file they are given, whatever its name.</summary>
+        static readonly HashSet<string> RunsAnyFile = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "rundll32.exe", "regsvr32.exe", "regasm.exe", "regsvcs.exe", "installutil.exe", "msbuild.exe", "mshta.exe", "wscript.exe", "cscript.exe", "cmstp.exe", "odbcconf.exe" };
+        /// <summary>On the list of tools that run or copy anything, but with a script on their command line they only read it.</summary>
+        static readonly HashSet<string> OnlyReads = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "powershell_ise.exe", "certutil.exe", "findstr.exe", "find.exe", "more.com", "print.exe", "robocopy.exe", "xcopy.exe", "replace.exe", "curl.exe", "tar.exe",
+            "expand.exe", "extrac32.exe", "makecab.exe", "esentutl.exe", "bitsadmin.exe", "cat.exe", "cp.exe", "dd.exe" };
 
         public readonly string Target;                       // the chosen file
-        readonly bool _hosted;                               // a script or .msi: another program opens it
+        readonly bool _hosted, _script;                      // hosted: another program opens it; script: a script or .msi, so a program that runs such files
         bool _msi;
-        public int MaxRows = 1000000;
+        public int MaxRows = 1000000, MaxPrograms = 5000;
+        public long MaxText = 200L * 1000 * 1000;            // 400 MB of memory
+        public int Unread;                                   // script hosts that were gone before their command line could be read, while waiting for the program
+        public bool ProgramsCut;                             // too many different programs to look at all of them
         public bool Flooded;
         public DateTime LastActivityUtc;
         public string SystemRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         public Func<int, string> CommandLineOf = Proc.GetCommandLine;
         public Func<List<RecProcess>> RunningInstallers = FindInstallers;
+        public Func<int, string> ImageOf = pid => PathNorm.Normalize(Proc.GetImagePath(pid));
+        public Func<string, RecProgram> LookAt = Look;
+        /// <summary>Is this an installed browser? By default by name, in a folder only administrators can change; see UseFilter.</summary>
+        public Func<string, bool> IsBrowser = p => BrowserWatch.IsKnownName(p) && !Acl.IsUserWritable(p);
         public long Files, Registry, Network;                // for the screen
 
         public Recorder(string target)
         {
             Target = PathNorm.Normalize(target);
-            _hosted = !string.Equals(Path.GetExtension(Target), ".exe", StringComparison.OrdinalIgnoreCase);
+            string type = Path.GetExtension(Target);
+            _hosted = !string.Equals(type, ".exe", StringComparison.OrdinalIgnoreCase);
+            _script = ScriptTypes.Contains(type) || PackageTypes.Contains(type);
+        }
+
+        /// <summary>The browsers SpyCut found on this PC, by the list the tripwire uses.</summary>
+        public void UseFilter(TargetFilter f)
+        {
+            var old = IsBrowser;
+            IsBrowser = p =>
+            {
+                foreach (int id in f.MatchProcess(p)) { var x = f.GetPrincipal(id); if (x != null && x.Kind == "app" && x.Browser) return true; }
+                return old(p);
+            };
         }
 
         public RecProcess Root { get { lock (_lock) return _all.Count > 0 ? _all[0] : null; } }
         public int RowCount { get { lock (_lock) return _rows.Count; } }
         public RecProcess[] Processes() { lock (_lock) return _all.ToArray(); }
-        public int Alive { get { lock (_lock) { int n = 0; foreach (var p in _all) if (!p.EndUtc.HasValue && !p.Service) n++; return n; } } }
+        public int Alive { get { lock (_lock) { int n = 0; foreach (var p in _all) if (!p.EndUtc.HasValue && !p.Service && !p.Left) n++; return n; } } }
         public RecRow[] Rows()
         {
             RecRow[] a;
@@ -147,27 +212,32 @@ namespace SpyCut.Core
             {
                 if (!string.Equals(image, Target, StringComparison.OrdinalIgnoreCase))
                 {
-                    // Not the same path: a script or .msi, or a mapped network drive that the kernel names differently.
-                    if (!_hosted && !string.Equals(Leaf(image), Leaf(Target), StringComparison.OrdinalIgnoreCase)) return null;
+                    if (!Opens(image)) return null;
                     cmd = CommandLineOf(pid);
-                    if (cmd == null || cmd.IndexOf(Target, StringComparison.OrdinalIgnoreCase) < 0) return null;
+                    if (string.IsNullOrEmpty(cmd)) { Interlocked.Increment(ref Unread); return null; }
+                    if (!IsTarget(image, cmd)) return null;
                 }
             }
             else if (parent == null)
             {
-                bool wrote; lock (_lock) wrote = _written.Contains(image);
-                if (wrote) via = "a program that the recorded one had written, started by something else";
+                if (Wrote(image) != null) via = "a program that the recorded one had written, started by something else";
                 else if (_msi && session == 0 && Msiexec(image)) via = InstallerService;
                 else if (Policy.RunsAnything(image, null))
                 {
                     cmd = CommandLineOf(pid);
-                    if (!NamesWritten(cmd)) return null;
+                    if (WrittenOn(image, cmd, false) == null) return null;
                     via = "a script that the recorded program had written, started by something else";
                 }
                 else return null;
+                // A click on the new icon, or the installer's own "start it now" by way of the desktop: neither is a trick.
+                if (!ReferenceEquals(via, InstallerService) && IsExplorer(ImageOf(parentPid))) via = OpenedByExplorer;
             }
             if (cmd == null) cmd = CommandLineOf(pid);
-            var p = Join(new RecProcess { Pid = pid, ParentPid = parentPid, Parent = parent != null ? parent.Index : -1, Image = image, CommandLine = cmd, Via = via, Elevated = elevated, StartUtc = utc });
+            var p = new RecProcess { Pid = pid, ParentPid = parentPid, Parent = parent != null ? parent.Index : -1, Image = image, CommandLine = cmd, Via = via, Elevated = elevated, StartUtc = utc };
+            p.Left = parent != null && LeavesTree(p, parent);
+            Join(p);
+            if (p.Left) return p;
+            Judge(p);
             if (!_msi && Msiexec(image))
             {
                 _msi = true;                                                               // the service may be running already
@@ -176,29 +246,155 @@ namespace SpyCut.Core
             return p;
         }
 
+        /// <summary>Can this program have been started to open the chosen file, although its own path is another one?</summary>
+        bool Opens(string image)
+        {
+            if (_script) return Policy.RunsAnything(image, null) && !OnlyReads.Contains(Leaf(image));        // not the editor or the virus scanner it was handed to
+            return _hosted || string.Equals(Leaf(image), Leaf(Target), StringComparison.OrdinalIgnoreCase);  // a mapped network drive: the kernel names it differently
+        }
+
+        /// <summary>Is a process with this image and command line the chosen program? Pure.</summary>
+        public bool IsTarget(string image, string cmd)
+        {
+            return string.Equals(image, Target, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(image) && Opens(image) && cmd != null && cmd.IndexOf(Target, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        bool IsExplorer(string image) { return image != null && string.Equals(image, Path.Combine(SystemRoot, "explorer.exe"), StringComparison.OrdinalIgnoreCase); }
+
+        /// <summary>
+        /// A "thank you" page in the user's browser, a folder window: from there on it is the user who acts, possibly for hours. Followed all the
+        /// same: a browser the program brought along, one started with switches thieves use or on another profile, one whose command line is unknown.
+        /// </summary>
+        bool LeavesTree(RecProcess p, RecProcess parent)
+        {
+            if (Wrote(p.Image) != null || string.Equals(p.Image, parent.Image, StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsExplorer(p.Image)) return true;
+            if (string.IsNullOrEmpty(p.CommandLine) || !IsBrowser(p.Image)) return false;
+            var f = BrowserWatch.Parse(p.CommandLine, BrowserWatch.IsGeckoName(p.Image));
+            return !f.Any && f.DataDir == null && !f.NamedProfile;
+        }
+
         RecProcess Join(RecProcess p)
         {
             lock (_lock)
             {
                 p.Index = _all.Count; if (p.CommandLine != null && p.CommandLine.Length > 8192) p.CommandLine = p.CommandLine.Substring(0, 8192);
-                _all.Add(p); _byPid[p.Pid] = p; LastActivityUtc = p.StartUtc;
-                if (_all.Count > 20000) Flooded = true;
+                _all.Add(p); if (!p.Left) _byPid[p.Pid] = p; LastActivityUtc = p.StartUtc;
+                _text += p.Image.Length + (p.CommandLine ?? "").Length;
+                if (_all.Count > 20000 || _text > MaxText) Flooded = true;
             }
             return p;
         }
 
-        bool NamesWritten(string cmd)
+        // ---------------------------------------------------------------- what it wrote and then ran
+        /// <summary>The path under which the program wrote this file, or null. A folder renamed afterwards does not hide it.</summary>
+        string Wrote(string path)
         {
-            if (string.IsNullOrEmpty(cmd)) return false;
-            foreach (Match m in Regex.Matches(cmd, "\"([^\"]+)\"|(\\S+)"))
-            {
-                string t = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-                int at = t.IndexOf(@":\", StringComparison.Ordinal);
-                if (at < 1) continue;
-                lock (_lock) if (_written.Contains(t.Substring(at - 1))) return true;
-            }
-            return false;
+            if (string.IsNullOrEmpty(path)) return null;
+            lock (_lock)
+                for (int depth = 0; depth < 5; depth++)
+                {
+                    if (_written.ContainsKey(path)) return path;
+                    string old = null;
+                    for (int i = _moved.Count - 1; i >= 0 && old == null; i--) if (Policy.IsUnder(path, _moved[i].Key)) old = _moved[i].Value + path.Substring(_moved[i].Key.Length);
+                    if (old == null) return null;
+                    path = old;
+                }
+            return null;
         }
+
+        static readonly Regex PackageStep = new Regex(@"^MSI[0-9A-F]+\.tmp$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        static bool Runs(string host, string file)
+        {
+            string type = ""; try { type = Path.GetExtension(file); } catch { }
+            host = Leaf(host);
+            if (OnlyReads.Contains(host)) return false;
+            return RunsAnyFile.Contains(host) || (string.Equals(host, "msiexec.exe", StringComparison.OrdinalIgnoreCase) ? PackageTypes : ScriptTypes).Contains(type);
+        }
+
+        /// <param name="relative">also a file named without its folder (for programs that belong to the tree anyway)</param>
+        string WrittenOn(string host, string cmd, bool relative)
+        {
+            if (string.IsNullOrEmpty(cmd)) return null;
+            foreach (var t in Policy.PathsOn(cmd))
+            {
+                string p = t.IndexOf('~') >= 0 ? PathNorm.Normalize(t) : t;
+                if (!string.Equals(p, host, StringComparison.OrdinalIgnoreCase) && Runs(host, p) && Wrote(p) != null) return p;
+            }
+            if (!relative) return null;
+            foreach (var word in cmd.Split(' ', '\t', '"', '\'', ',', ';', '&', '(', ')'))
+            {
+                string full; if (word.Length < 4 || word.IndexOf(':') >= 0) continue;
+                lock (_lock) if (!_scripts.TryGetValue(Leaf(word), out full)) continue;
+                if (Runs(host, full)) return full;
+            }
+            return null;
+        }
+
+        /// <summary>A program of the tree starts: if the program had written it, or hands a file it had written to a script host, that file has to be looked at now.</summary>
+        void Judge(RecProcess p)
+        {
+            if (Wrote(p.Image) != null) Ask(p.Image, p.StartUtc, x => x.Started = true);
+            if (!Policy.RunsAnything(p.Image, null)) return;
+            string file = WrittenOn(p.Image, p.CommandLine, true);
+            if (file == null) return;
+            RecProcess parent = null; lock (_lock) if (p.Parent >= 0) parent = _all[p.Parent];
+            if (parent != null && Msiexec(parent.Image) && PackageStep.IsMatch(Leaf(file))) return;      // the helper DLL inside nearly every Windows Installer package
+            Ask(file, p.StartUtc, x => x.Ran = true);
+        }
+
+        void Ask(string path, DateTime utc, Action<RecProgram> mark)
+        {
+            lock (_lock)
+            {
+                RecProgram x;
+                bool known = _programs.TryGetValue(path, out x);
+                if (!known)
+                {
+                    if (_programs.Count >= MaxPrograms) { ProgramsCut = true; return; }
+                    _programs[path] = x = new RecProgram { Path = path };
+                }
+                mark(x);
+                DateTime written; string by = Wrote(path);
+                if (known && (by == null || !_written.TryGetValue(by, out written) || written <= x.Asked)) return;       // not changed since
+                x.Asked = utc; _toLook.Enqueue(x);
+            }
+        }
+
+        /// <summary>Looks at the next file that ran: folder, signature, hash. Slow, so never on the thread that takes the events. False: nothing is waiting.</summary>
+        public bool LookNext()
+        {
+            RecProgram x; lock (_lock) { if (_toLook.Count == 0) return false; x = _toLook.Dequeue(); }
+            RecProgram n; try { n = LookAt(x.Path); } catch { n = null; }
+            lock (_lock)
+            {
+                if (n == null || n.Gone) { x.Gone = true; if (x.Signature == null && n != null) x.UserWritable = n.UserWritable; return true; }
+                if (x.Signature != null && x.Open && !n.Open) return true;                     // written again with something harmless: the worse one counts
+                x.Signature = n.Signature; x.Signer = n.Signer; x.Sha256 = n.Sha256; x.UserWritable = n.UserWritable;
+            }
+            return true;
+        }
+
+        public bool LookAll(int ms) { var sw = Stopwatch.StartNew(); while (LookNext()) if (sw.ElapsedMilliseconds > ms) { lock (_lock) return _toLook.Count == 0; } return true; }
+
+        public static RecProgram Look(string path)
+        {
+            var x = new RecProgram { Path = path };
+            if (!File.Exists(path))
+            {
+                x.Gone = true;
+                string dir = Path.GetDirectoryName(path); if (dir != null && Directory.Exists(dir)) x.UserWritable = Acl.IsUserWritable(dir);
+                return x;
+            }
+            x.UserWritable = Acl.IsUserWritable(path);
+            var s = Authenticode.Verify(path); x.Signature = s.Status.ToString(); x.Signer = s.SignerName;
+            try { x.Sha256 = Hotlist.Sha256Of(path, 200L << 20); } catch { }
+            return x;
+        }
+
+        /// <summary>Everything the program had written and that then ran.</summary>
+        public RecProgram[] Programs() { lock (_lock) { var a = new RecProgram[_programs.Count]; _programs.Values.CopyTo(a, 0); return a; } }
 
         public void ProcessStop(int pid, int exitCode, DateTime utc)
         {
@@ -230,19 +426,38 @@ namespace SpyCut.Core
             {
                 RecProcess p;
                 if (Flooded || !_byPid.TryGetValue(pid, out p)) return;
-                string key = p.Index.ToString(CultureInfo.InvariantCulture) + "|" + op + "|" + target;
+                var key = new RowKey { P = p.Index, Op = op, Target = target };
                 RecRow r;
                 if (!_rows.TryGetValue(key, out r))
                 {
-                    if (_rows.Count >= MaxRows) { Flooded = true; return; }
+                    if (_rows.Count >= MaxRows || _text > MaxText) { Flooded = true; return; }
                     _rows[key] = r = new RecRow { Process = p, Op = op, Target = target, First = utc, Order = _rows.Count };
+                    _text += target.Length;
                 }
-                r.Count++; r.Bytes += bytes; r.Last = utc; if (detail != null) r.Detail = detail;
+                r.Count++; r.Bytes += bytes; r.Last = utc;
+                if (detail != null) { _text += detail.Length - (r.Detail ?? "").Length; r.Detail = detail; }
                 LastActivityUtc = utc;
-                if (op[0] == 'f') { Files++; if (op == "file-create" || op == "file-write" || op == "file-rename") _written.Add(target); }
+                if (op[0] == 'f')
+                {
+                    Files++;
+                    if (op == "file-create" || op == "file-write" || op == "file-rename")
+                    {
+                        if (!_written.ContainsKey(target) && _scripts.Count < 20000 && IsScriptOrPart(target)) _scripts[Leaf(target)] = target;
+                        _written[target] = utc;
+                    }
+                }
                 else if (op[0] == 'r') Registry++; else if (op[0] == 'n') Network++;
             }
         }
+
+        static bool IsScriptOrPart(string path)
+        {
+            int dot = path.LastIndexOf('.'); if (dot <= path.LastIndexOf('\\')) return false;
+            string type = path.Substring(dot);
+            return ScriptTypes.Contains(type) || PackageTypes.Contains(type) || string.Equals(type, ".dll", StringComparison.OrdinalIgnoreCase) || string.Equals(type, ".ocx", StringComparison.OrdinalIgnoreCase) || string.Equals(type, ".cpl", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static string Short(string s) { return s != null && s.Length > 2048 ? s.Substring(0, 2048) : s; }
 
         static string Lookup(ulong o, Dictionary<ulong, string> now, Dictionary<ulong, string> old) { string s; return now.TryGetValue(o, out s) || old.TryGetValue(o, out s) ? s : null; }
 
@@ -250,7 +465,7 @@ namespace SpyCut.Core
         {
             name = Path.IsPathRooted(name ?? "") ? PathNorm.Normalize(name) : null;
             if (string.IsNullOrEmpty(name)) return;
-            lock (_lock) { if (_files.Count >= MaxNames) { _filesOld = _files; _files = new Dictionary<ulong, string>(); } _files[file] = name; }
+            lock (_lock) { if (_files.Count >= MaxNames) { _filesOld = _files; _files = new Dictionary<ulong, string>(); } _files[file] = Short(name); }
             if (created) Add(pid, (options & 1) != 0 ? "folder-create" : "file-create", name, 0, null, utc);
             if ((options & 0x1000) != 0) Add(pid, "file-delete", name, 0, "deleted when closed", utc);        // FILE_DELETE_ON_CLOSE
         }
@@ -266,7 +481,15 @@ namespace SpyCut.Core
         public void FileRenamed(int pid, ulong file, string to, DateTime utc)
         {
             string from; to = PathNorm.Normalize(to);
-            lock (_lock) { from = Lookup(file, _files, _filesOld); if (!string.IsNullOrEmpty(to)) _files[file] = to; }
+            lock (_lock)
+            {
+                from = Lookup(file, _files, _filesOld); if (!string.IsNullOrEmpty(to)) _files[file] = Short(to);
+                if (from != null && !string.IsNullOrEmpty(to) && !_written.ContainsKey(from) && _byPid.ContainsKey(pid))       // a folder, or a file it had not written
+                {
+                    if (_moved.Count >= 2000) _moved.RemoveAt(0);
+                    _moved.Add(new KeyValuePair<string, string>(to, from));
+                }
+            }
             Add(pid, "file-rename", to, 0, from != null && !string.Equals(from, to, StringComparison.OrdinalIgnoreCase) ? "was " + from : null, utc);
         }
 
@@ -275,6 +498,10 @@ namespace SpyCut.Core
             name = PathNorm.Normalize(name);
             if (string.IsNullOrEmpty(name) || Policy.IsUnder(name, SystemRoot) || name.StartsWith(@"\Device\vmsmb\", StringComparison.OrdinalIgnoreCase)) return;      // vmsmb: Windows itself, inside Windows Sandbox
             Add(pid, "module", name, 0, null, utc);
+            // A DLL it had written, inside a program of Windows or a signed one it brought along: whose code runs there says only the DLL.
+            RecProcess p; lock (_lock) if (!_byPid.TryGetValue(pid, out p)) return;
+            if (Msiexec(p.Image) || string.Equals(name, p.Image, StringComparison.OrdinalIgnoreCase)) return;
+            if ((Policy.IsUnder(p.Image, SystemRoot) || Wrote(p.Image) != null) && Wrote(name) != null) Ask(name, utc, x => { if (x.LoadedBy == null) x.LoadedBy = p.Image; });
         }
 
         /// <summary>\REGISTRY\MACHINE\... as people know it.</summary>
@@ -300,7 +527,7 @@ namespace SpyCut.Core
         {
             string n = FullKey(baseKey, baseName, relative);
             if (n == null) return;
-            lock (_lock) { if (_keys.Count >= MaxNames) { _keysOld = _keys; _keys = new Dictionary<ulong, string>(); } _keys[key] = n; }
+            lock (_lock) { if (_keys.Count >= MaxNames) { _keysOld = _keys; _keys = new Dictionary<ulong, string>(); } _keys[key] = Short(n); }
             if (created) Add(pid, "reg-create", n, 0, null, utc);
         }
 
@@ -347,12 +574,14 @@ namespace SpyCut.Core
         public void FillCommandLine(int pid, DateTime utc, string cmd)
         {
             if (string.IsNullOrEmpty(cmd)) return;
-            lock (_lock) foreach (var p in _all) if (p.Pid == pid && string.IsNullOrEmpty(p.CommandLine) && Math.Abs((p.StartUtc - utc).TotalSeconds) < 5) { p.CommandLine = cmd.Length > 8192 ? cmd.Substring(0, 8192) : cmd; return; }
+            RecProcess hit = null;
+            lock (_lock) foreach (var p in _all) if (p.Pid == pid && string.IsNullOrEmpty(p.CommandLine) && Math.Abs((p.StartUtc - utc).TotalSeconds) < 5) { hit = p; p.CommandLine = cmd.Length > 8192 ? cmd.Substring(0, 8192) : cmd; break; }
+            if (hit != null && !hit.Left) Judge(hit);
         }
 
         public RecProcess ProcessAt(int pid, DateTime utc)
         {
-            lock (_lock) for (int i = _all.Count - 1; i >= 0; i--) { var p = _all[i]; if (p.Pid == pid && p.StartUtc <= utc.AddSeconds(2) && (!p.EndUtc.HasValue || p.EndUtc.Value >= utc.AddSeconds(-2))) return p; }
+            lock (_lock) for (int i = _all.Count - 1; i >= 0; i--) { var p = _all[i]; if (p.Pid == pid && !p.Left && p.StartUtc <= utc.AddSeconds(2) && (!p.EndUtc.HasValue || p.EndUtc.Value >= utc.AddSeconds(-2))) return p; }
             return null;
         }
 
@@ -363,6 +592,8 @@ namespace SpyCut.Core
             foreach (var p in Processes()) l.Add(new RecRow { Process = p, Op = "start", Target = p.Image + (string.IsNullOrEmpty(p.CommandLine) ? "" : "  " + p.CommandLine), Detail = p.Image, Count = 1, First = p.StartUtc, Last = p.StartUtc });
             return l.ToArray();
         }
+
+        public RecRow[] WithStarts(RecRow[] rows) { var s = Starts(); var a = new RecRow[s.Length + rows.Length]; s.CopyTo(a, 0); rows.CopyTo(a, s.Length); return a; }
 
         static readonly EventLogPropertySelector LogFields = new EventLogPropertySelector(new[] {
             "Event/System/EventID", "Event/System/TimeCreated/@SystemTime", "Event/EventData/Data[@Name='NewProcessId']", "Event/EventData/Data[@Name='CommandLine']",
@@ -376,9 +607,21 @@ namespace SpyCut.Core
         /// </summary>
         public List<Decision> ReadSecurityLog(DateTime fromUtc, DateTime toUtc, TargetFilter filter)
         {
-            var found = new List<Decision>();
-            string q = "*[System[(EventID=4688 or EventID=4663) and TimeCreated[@SystemTime>='" + T(fromUtc) + "' and @SystemTime<='" + T(toUtc) + "']]]";
-            using (var log = new EventLogReader(new EventLogQuery("Security", PathType.LogName, q)))
+            var found = new List<Decision>(); LogProblem = null;
+            try { ReadLog(fromUtc, toUtc, filter, found); } catch (Exception ex) { LogProblem = ex.Message; }         // what was found up to then stays
+            return found;
+        }
+
+        /// <summary>Why the Security log is not complete for these minutes, or null.</summary>
+        public string LogProblem;
+
+        static string Query(string ids, DateTime fromUtc, DateTime toUtc) { return "*[System[(" + ids + ") and TimeCreated[@SystemTime>='" + T(fromUtc) + "' and @SystemTime<='" + T(toUtc) + "']]]"; }
+
+        void ReadLog(DateTime fromUtc, DateTime toUtc, TargetFilter filter, List<Decision> found)
+        {
+            using (var first = new EventLogReader(new EventLogQuery("Security", PathType.LogName, "*")))
+            using (var e = first.ReadEvent()) if (e == null || !e.TimeCreated.HasValue || e.TimeCreated.Value.ToUniversalTime() > fromUtc) LogProblem = "its beginning was overwritten or cleared";
+            using (var log = new EventLogReader(new EventLogQuery("Security", PathType.LogName, Query("EventID=4688 or EventID=4663", fromUtc, toUtc))))
                 for (EventRecord raw; (raw = log.ReadEvent()) != null; )
                     using (var e = (EventLogRecord)raw)
                     {
@@ -393,29 +636,90 @@ namespace SpyCut.Core
                         if (d != null && d.Verdict == Verdict.NeedsVerify) { filter.Cache.VerifyAndStore(PathNorm.Normalize(v[5] as string)); d = filter.Evaluate(raw4663); }
                         if (d != null && d.Target != null && d.Verdict != Verdict.Drop && d.Verdict != Verdict.Allowed) found.Add(d);
                     }
-            return found;
         }
 
-        public static List<RuleHits> Apply(RecRow[] rows, RecordRule[] rules, int maxRows)
+        /// <summary>
+        /// The program is waited for, and a script host came and went too fast for its command line to be read: was it the one? The Security
+        /// log knows. Then there is nothing to show, but "it was not started" would be wrong.
+        /// </summary>
+        public bool WasStarted(DateTime fromUtc, DateTime toUtc)
         {
-            var l = new List<RuleHits>();
+            var fields = new EventLogPropertySelector(new[] { "Event/EventData/Data[@Name='NewProcessName']", "Event/EventData/Data[@Name='CommandLine']" });
+            using (var log = new EventLogReader(new EventLogQuery("Security", PathType.LogName, Query("EventID=4688", fromUtc, toUtc))))
+                for (EventRecord raw; (raw = log.ReadEvent()) != null; )
+                    using (var e = (EventLogRecord)raw) { var v = e.GetPropertyValues(fields); if (IsTarget(PathNorm.Normalize(v[0] as string), v[1] as string)) return true; }
+            return false;
+        }
+
+        public static List<RuleHits> Apply(RecRow[] rows, RecordRule[] rules, int maxRows) { bool cut; return Apply(rows, rules, maxRows, int.MaxValue, out cut); }
+
+        /// <param name="cut">not every row could be compared with every rule: time was up, or a row was made to be slow</param>
+        public static List<RuleHits> Apply(RecRow[] rows, RecordRule[] rules, int maxRows, int ms, out bool cut)
+        {
+            var l = new List<RuleHits>(); var sw = Stopwatch.StartNew(); cut = false;
             foreach (var rule in rules)
             {
-                var h = new RuleHits { Id = rule.Id };
-                foreach (var r in rows) if (rule.Fits(r)) { h.Count++; if (h.Rows.Count < maxRows) h.Rows.Add(r); }
+                var h = new RuleHits { Id = rule.Id }; int n = 0;
+                foreach (var r in rows)
+                {
+                    if ((++n & 255) == 0 && sw.ElapsedMilliseconds > ms || rule.TimedOut >= 20) { cut = true; break; }
+                    if (rule.Fits(r)) { h.Count++; if (h.Rows.Count < maxRows) h.Rows.Add(r); }
+                }
+                if (rule.TimedOut > 0) cut = true;
                 if (h.Count > 0) l.Add(h);
             }
             return l;
         }
 
-        /// <summary>Program files the tree wrote that still exist, whatever their name: a Windows program shows itself by its first bytes.</summary>
-        public static List<RecRow> ProgramFiles(RecRow[] rows, int max)
+        static bool IsLocal(string endpoint)
         {
-            var l = new List<RecRow>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string a = endpoint.Replace(" (UDP)", ""); int colon = a.LastIndexOf(':'); if (colon > 0) a = a.Substring(0, colon);
+            IPAddress ip; return IPAddress.TryParse(a.Trim('[', ']'), out ip) && IsLocal(ip);
+        }
+
+        /// <summary>This PC, the home network, or everybody in it: not the internet.</summary>
+        public static bool IsLocal(IPAddress ip)
+        {
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.IPv6Any)) return true;
+            var b = ip.GetAddressBytes();
+            if (b.Length == 16) return b[0] == 0xFF || (b[0] & 0xFE) == 0xFC || b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
+            return b[0] == 0 || b[0] == 10 || b[0] == 192 && b[1] == 168 || b[0] == 172 && (b[1] & 0xF0) == 16 || b[0] == 169 && b[1] == 254 || b[0] >= 224 && b[0] <= 239 || b[0] == 255;
+        }
+
+        /// <summary>Bytes per server on the internet, most sent first. Beyond max they are added up in one line.</summary>
+        public static NetTotal[] Internet(RecRow[] rows, int max)
+        {
+            var d = new Dictionary<string, NetTotal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in rows)
+            {
+                if (r.Op != "net-send" && r.Op != "net-receive" || IsLocal(r.Target)) continue;
+                string name = !string.IsNullOrEmpty(r.Detail) ? r.Detail : r.Target.Replace(" (UDP)", "") + " (no name)";
+                NetTotal t; if (!d.TryGetValue(name, out t)) d[name] = t = new NetTotal { Name = name };
+                if (r.Op == "net-send") t.Sent += r.Bytes; else t.Got += r.Bytes;
+            }
+            var l = new List<NetTotal>(d.Values);
+            l.Sort((x, y) => { int c = y.Sent.CompareTo(x.Sent); return c != 0 ? c : y.Got.CompareTo(x.Got); });
+            if (l.Count > max)
+            {
+                var rest = new NetTotal { Name = (l.Count - max + 1) + " other addresses" };
+                for (int i = max - 1; i < l.Count; i++) { rest.Sent += l[i].Sent; rest.Got += l[i].Got; }
+                l.RemoveRange(max - 1, l.Count - max + 1); l.Add(rest);
+            }
+            return l.ToArray();
+        }
+
+        public static bool Has(RecRow[] rows, string op, string target) { foreach (var r in rows) if (r.Op == op && string.Equals(r.Target, target, StringComparison.OrdinalIgnoreCase)) return true; return false; }
+
+        /// <summary>Program files the tree wrote that still exist, whatever their name: a Windows program shows itself by its first bytes.</summary>
+        /// <param name="cut">not every file could be looked at</param>
+        public static List<RecRow> ProgramFiles(RecRow[] rows, int max, int ms, out bool cut)
+        {
+            var l = new List<RecRow>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var sw = Stopwatch.StartNew(); cut = false;
             foreach (var r in rows)
             {
                 if (r.Op != "file-create" && r.Op != "file-write" && r.Op != "file-rename") continue;
-                if (l.Count >= max) break;
+                if (l.Count >= max || sw.ElapsedMilliseconds > ms) { cut = true; break; }
                 if (!seen.Add(r.Target)) continue;
                 try
                 {
@@ -431,10 +735,13 @@ namespace SpyCut.Core
         static void Str(StringBuilder b, string name, string v)
         {
             if (v == null) return;
-            b.Append(",\"").Append(name).Append("\":\"");
+            b.Append(",\"").Append(name).Append("\":\""); Escape(b, v); b.Append('"');
+        }
+
+        internal static void Escape(StringBuilder b, string v)
+        {
             foreach (char c in v)
-                if (c == '"' || c == '\\') b.Append('\\').Append(c); else if (c < 0x20 || c == 0x7F || char.IsSurrogate(c)) b.Append("\\u").Append(((int)c).ToString("x4")); else b.Append(c);
-            b.Append('"');
+                if (c == '"' || c == '\\') b.Append('\\').Append(c); else if (c < 0x20 || c == 0x7F || c == 0x2028 || c == 0x2029 || char.IsSurrogate(c)) b.Append("\\u").Append(((int)c).ToString("x4")); else b.Append(c);
         }
 
         static string T(DateTime d) { return d.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture); }
@@ -450,7 +757,7 @@ namespace SpyCut.Core
                 b.Append("{\"type\":\"process\",\"id\":").Append(p.Index).Append(",\"parent\":").Append(p.Parent).Append(",\"pid\":").Append(p.Pid);
                 Str(b, "start", T(p.StartUtc)); if (p.EndUtc.HasValue) { Str(b, "end", T(p.EndUtc.Value)); b.Append(",\"exitCode\":").Append(p.ExitCode); }
                 b.Append(",\"elevated\":").Append(p.Elevated ? "true" : "false");
-                Str(b, "image", filter(p.Image)); Str(b, "commandLine", filter(p.CommandLine)); Str(b, "via", p.Via);
+                Str(b, "image", filter(p.Image)); Str(b, "commandLine", filter(p.CommandLine)); Str(b, "via", p.Via); if (p.Left) b.Append(",\"followed\":false");
                 w.WriteLine(b.Append('}').ToString());
             }
             foreach (var r in Rows())
@@ -470,11 +777,14 @@ namespace SpyCut.Core
     {
         readonly List<KeyValuePair<Regex, string>> _names = new List<KeyValuePair<Regex, string>>();
         readonly Dictionary<string, string> _files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        readonly List<string> _keep = new List<string>();
-        Regex _personal;
+        readonly HashSet<string> _keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Regex _personal = new Regex("(" + Server + @")[\\/]+([^""<>|*?\r\n]+)", O);
+        const string Server = @"(?<![\p{L}\p{N}:\\/])\\\\(?![?.]\\)[^\\/:*?""<>|\s]+|\\\\\?\\UNC\\[^\\/:*?""<>|\s]+|\\Device\\(?:Mup|LanmanRedirector)\\(?:;[^\\]*\\)*[^\\/:*?""<>|\s]+";
         const RegexOptions O = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
         static readonly Regex Sid = new Regex(@"S-1-(?:5-21|12-1)(?:-\d+){3,}", O), Mail = new Regex(@"[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}", O),
             Mac = new Regex(@"\b(?:[0-9A-F]{2}[-:]){5}[0-9A-F]{2}\b", O),
+            ServerName = new Regex(@"((?<![\p{L}\p{N}:\\/])\\\\(?![?.]\\)|\\\\\?\\UNC\\|\\Device\\(?:Mup|LanmanRedirector)\\(?:;[^\\]*\\)*)[^\\/:*?""<>|\s]+", O),
+            Login = new Regex(@"(?<=://)[^/\s@""]+@", O),
             PrivateIp = new Regex(@"(?<![\d.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})(?![\d.])|\[?\bf(?:e80|[cd][0-9a-f]{2}):[0-9a-f:%]+\]?", O);
 
         /// <summary>A whole word (a user or computer name), replaced wherever it stands. Longer ones have to be added first.</summary>
@@ -487,21 +797,52 @@ namespace SpyCut.Core
         /// <summary>Folders with the user's own files, as full paths. File names in there are replaced, except those the program itself made.</summary>
         public void Personal(string[] folders)
         {
-            var l = new List<string>(); foreach (var f in folders) if (!string.IsNullOrEmpty(f)) l.Add(Regex.Escape(f.TrimEnd('\\')));
-            if (l.Count > 0) _personal = new Regex("(" + string.Join("|", l.ToArray()) + @")\\([^""<>|*?\r\n]+)", O);
+            var l = new List<string>();
+            foreach (var f in folders)
+            {
+                if (string.IsNullOrEmpty(f)) continue;
+                var parts = f.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries); if (parts.Length < 2) continue;      // never a whole drive
+                for (int i = 0; i < parts.Length; i++) parts[i] = Regex.Escape(parts[i]).Replace(@"\ ", "(?: |%20)");
+                l.Add(string.Join(@"[\\/]+", parts));                          // C:/Users/..., and backslashes doubled by another program
+            }
+            l.Add(Server);                                                     // whatever lies on a server of yours
+            _personal = new Regex("(" + string.Join("|", l.ToArray()) + @")[\\/]+([^""<>|*?\r\n]+)", O);
         }
 
-        public void Keep(string path) { if (!string.IsNullOrEmpty(path)) _keep.Add(path); }
+        static string Plain(string path) { return Regex.Replace(path.Replace('/', '\\'), @"(?<!^)\\{2,}", @"\"); }
+        public void Keep(string path) { if (!string.IsNullOrEmpty(path)) _keep.Add(Plain(path)); }
+
+        /// <summary>Keeps the names of files in your folders that the program itself created. From events.jsonl.</summary>
+        public void KeepCreated(string events)
+        {
+            const string mark = "\"op\":\"file-create\",\"target\":";
+            using (var r = new StreamReader(events))
+                for (string line; (line = r.ReadLine()) != null; )
+                {
+                    int at = line.IndexOf(mark, StringComparison.Ordinal); if (at < 0) continue;          // a quote inside a text is escaped, so this is no text
+                    var m = JsonText.Match(line, at + mark.Length); if (!m.Success) continue;
+                    string s = Regex.Unescape(m.Value.Substring(1, m.Length - 2)); if (_personal.IsMatch(s)) Keep(s);
+                }
+        }
 
         string PersonalFile(Match m)
         {
-            foreach (var k in _keep) if (m.Value.StartsWith(k, StringComparison.OrdinalIgnoreCase)) return m.Value;
+            // A name that is kept has to end there. What follows on a command line is looked at by itself.
+            string v = m.Value; int first = m.Groups[2].Index - m.Index;
+            for (int i = v.Length, tries = 0; i > first && tries < 200; i--)
+            {
+                if (i < v.Length && !char.IsWhiteSpace(v[i]) && ",;')".IndexOf(v[i]) < 0) continue;
+                tries++;
+                if (i < v.Length && char.IsWhiteSpace(v[i]) && v.LastIndexOf('.', i - 1) <= v.LastIndexOfAny(new[] { '\\', '/' }, i - 1)) continue;      // "Report" is not "Report 2025.pdf"
+                if (_keep.Contains(Plain(v.Substring(0, i)))) return v.Substring(0, i) + (i < v.Length ? _personal.Replace(v.Substring(i), PersonalFile) : "");
+            }
             string rest = m.Groups[2].Value, n, ext = "";
-            int dot = rest.LastIndexOf('.'); if (dot > rest.LastIndexOf('\\') && rest.Length - dot <= 6 && rest.IndexOf(' ', dot) < 0) ext = rest.Substring(dot);
+            int dot = rest.LastIndexOf('.'); if (dot > rest.LastIndexOfAny(new[] { '\\', '/' }) && rest.Length - dot <= 6 && rest.IndexOf(' ', dot) < 0) ext = rest.Substring(dot);
             if (!_files.TryGetValue(rest, out n)) _files[rest] = n = "<private file " + (_files.Count + 1) + ">" + ext;
             return m.Groups[1].Value + "\\" + n;
         }
 
+        static readonly Regex Origin = new Regex(@"^(From:\s+[^?#]+)[?#].*$", RegexOptions.CultureInvariant);          // download links often carry a login or an account
         static readonly Regex JsonText = new Regex("\"(?:[^\"\\\\]|\\\\.)*\"", RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         /// <summary>Copies a text file line by line, redacted. In JSON every string is taken out of its quotes first, because a backslash is doubled there.</summary>
@@ -509,17 +850,18 @@ namespace SpyCut.Core
         {
             using (var r = new StreamReader(from))
                 for (string line; (line = r.ReadLine()) != null; )
-                    to.WriteLine(!json ? x.Apply(line) : JsonText.Replace(line, m =>
+                    to.WriteLine(!json ? x.Apply(Origin.Replace(line, "$1 (the rest of the address was removed)")) : JsonText.Replace(line, m =>
                     {
                         string raw = m.Value.Substring(1, m.Length - 2), s = Regex.Unescape(raw), t = x.Apply(s);
-                        return s == t ? m.Value : "\"" + t.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+                        if (s == t) return m.Value;
+                        var b = new StringBuilder("\""); Recorder.Escape(b, t); return b.Append('"').ToString();
                     }));
         }
 
         public string Apply(string s)
         {
             if (string.IsNullOrEmpty(s)) return s;
-            if (_personal != null && s.IndexOf('\\') >= 0) s = _personal.Replace(s, PersonalFile);
+            if (s.IndexOf('\\') >= 0 || s.IndexOf('/') >= 0) { s = _personal.Replace(s, PersonalFile); s = ServerName.Replace(s, "$1<server>"); s = Login.Replace(s, "<login>@"); }
             if (s.IndexOf("S-1-", StringComparison.OrdinalIgnoreCase) >= 0) s = Sid.Replace(s, "<sid>");
             if (s.IndexOf('@') >= 0) s = Mail.Replace(s, "<e-mail>");
             s = Mac.Replace(s, "<mac>"); s = PrivateIp.Replace(s, "<private-ip>");
@@ -671,9 +1013,10 @@ namespace SpyCut.Core
         public int MaxMinutes = 60, QuietMinutes = 5, WaitMinutes = 5;
         public long MinFreeBytes = 5L * 1024 * 1024 * 1024;
         public DateTime ArmedUtc, EndUtc;
-        public volatile string Reason;                         // why it ended: stopped | time | quiet | flood | disk | never-started | lost; null = running
-        public long Lost;
-        Thread _clock;
+        public volatile string Reason;                         // why it ended: stopped | time | quiet | flood | disk | never-started | too-brief | lost; null = running
+        public long Lost;                                      // events; -1 = Windows did not say
+        public bool Settled;                                   // everything up to the end had arrived when it was closed
+        Thread _clock, _look;
         readonly ManualResetEvent _stop = new ManualResetEvent(false);
 
         public RecordSession(string target, string sessionName) { Recorder = new Recorder(target); Trace = new RecordTrace(Recorder, string.IsNullOrEmpty(sessionName) ? RecordTrace.DefaultSessionName : sessionName); }
@@ -689,6 +1032,9 @@ namespace SpyCut.Core
             ArmedUtc = DateTime.UtcNow;
             _clock = new Thread(Clock) { IsBackground = true, Name = "SpyCut.Recording" };
             _clock.Start();
+            // Files that ran are looked at at once: signature and hash take time, and the events must not wait for them.
+            _look = new Thread(() => { while (Reason == null && !_stop.WaitOne(20)) try { while (Reason == null && Recorder.LookNext()) { } } catch { } }) { IsBackground = true, Name = "SpyCut.RecordLook" };
+            _look.Start();
             return true;
         }
 
@@ -705,6 +1051,11 @@ namespace SpyCut.Core
                         // Not GetCreationUtc alone: an ended process somebody still holds a handle to would seem alive.
                         var live = new HashSet<int>(); foreach (var p in Proc.ListAll()) live.Add(p.Pid);
                         if (live.Count > 0) Recorder.MarkGone(pid => live.Contains(pid) ? Proc.GetCreationUtc(pid) : null, DateTime.UtcNow);
+                    }
+                    if (i % 50 == 0 && Recorder.Root == null && Recorder.Unread > 0)
+                    {
+                        Recorder.Unread = 0;
+                        if (Recorder.WasStarted(ArmedUtc.AddSeconds(-1), DateTime.UtcNow) && Recorder.Root == null) { End("too-brief"); return; }
                     }
                     string why = Due(DateTime.UtcNow, i % 50 == 0 ? FreeBytes() : long.MaxValue);
                     if (why != null) { End(why); return; }
@@ -733,8 +1084,8 @@ namespace SpyCut.Core
         void End(string why)
         {
             if (Reason != null) return;
-            if (why != "lost") Trace.Settle(2000);
-            Lost = Math.Max(0, Trace.Lost());
+            Settled = why != "lost" && Trace.Settle(5000);
+            Lost = Trace.Lost();
             EndUtc = DateTime.UtcNow;
             Trace.Stop();
             Reason = why;
@@ -743,8 +1094,9 @@ namespace SpyCut.Core
         public void Stop()
         {
             _stop.Set();
-            if (_clock != null && _clock != Thread.CurrentThread) _clock.Join(8000);
+            if (_clock != null && _clock != Thread.CurrentThread) _clock.Join(12000);
             End("stopped");
+            if (_look != null) _look.Join(5000);
         }
 
         public void Dispose() { Stop(); }

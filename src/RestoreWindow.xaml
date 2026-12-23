@@ -253,6 +253,10 @@
             <TextBlock x:Name="RecText" Style="{DynamicResource D}" FontSize="14.5" LineHeight="21" Foreground="{DynamicResource Text}" Margin="0,8,0,0"/>
             <TextBlock x:Name="RecFacts" Style="{DynamicResource D}" Margin="0,10,0,0"/>
             <StackPanel x:Name="RecFindings" Margin="0,10,0,0"/>
+            <StackPanel x:Name="RecGapBox" Visibility="Collapsed">
+              <TextBlock Style="{DynamicResource H2}" Foreground="{DynamicResource Warn}" Margin="0,26,0,6" Text="MISSING IN THIS RECORDING"/>
+              <StackPanel x:Name="RecGaps"/>
+            </StackPanel>
             <TextBlock Style="{DynamicResource H2}" Margin="0,26,0,6" Text="WHAT A RECORDING CANNOT SHOW"/>
             <StackPanel x:Name="RecLimits"/>
           </StackPanel></ScrollViewer>

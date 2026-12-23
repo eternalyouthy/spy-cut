@@ -37,7 +37,7 @@ namespace SpyCut.Core
 
     public sealed class LaunchFlags
     {
-        public bool Child, Debug, Headless, Extension, NoSandbox, Hidden, NamedProfile;
+        public bool Child, Debug, Headless, Extension, NoSandbox, Hidden, NamedProfile, Prints;      // Prints: makes a PDF or a picture of a page
         public string DataDir;                            // as given; null = not given
         public List<string> Names = new List<string>();
         public bool Any { get { return Debug || Headless || Extension || NoSandbox || Hidden; } }
@@ -63,7 +63,7 @@ namespace SpyCut.Core
 
     public sealed class RunningBrowser
     {
-        public int Pid; public string Image, AppId, AppName, AppKey, DataDir; public DateTime CreatedUtc;
+        public int Pid; public string Image, AppId, AppName, AppKey, DataDir, Sid; public DateTime CreatedUtc;
         public ProfilePlace Place; public bool Chromium, Reported; public DateTime? ClosedUtc;
     }
 
@@ -108,6 +108,8 @@ namespace SpyCut.Core
         }
 
         static string Leaf(string image) { try { return string.IsNullOrEmpty(image) ? "" : Path.GetFileName(image); } catch { return ""; } }
+        public static bool IsGeckoName(string image) { return Array.IndexOf(GeckoNames, Leaf(image).ToLowerInvariant()) >= 0; }
+        public static bool IsKnownName(string image) { return Array.IndexOf(ChromiumNames, Leaf(image).ToLowerInvariant()) >= 0 || IsGeckoName(image); }
         public bool IsBrowserName(string image) { string n = Leaf(image); lock (_lock) return _chromium.Contains(n) || _gecko.Contains(n); }
         bool IsGecko(string image) { string n = Leaf(image); lock (_lock) return _gecko.Contains(n); }
 
@@ -150,6 +152,7 @@ namespace SpyCut.Core
                         f.Debug = true; f.Names.Add("--" + name); break;
                     case "headless": f.Headless = true; f.Names.Add("--headless"); break;
                     case "load-extension": case "disable-extensions-except": f.Extension = true; f.Names.Add("--" + name); break;
+                    case "print-to-pdf": case "screenshot": f.Prints = true; f.Names.Add("--" + name); break;
                     case "no-sandbox": f.NoSandbox = true; f.Names.Add("--no-sandbox"); break;
                     case "window-position":
                         foreach (var n in (value ?? "").Split(',')) { int v; if (int.TryParse(n.Trim(), out v) && v <= -2000) { if (!f.Hidden) f.Names.Add("--window-position (off the screen)"); f.Hidden = true; } }
@@ -175,6 +178,7 @@ namespace SpyCut.Core
             return l.ToArray();
         }
 
+        /// <summary>The keys of a profile folder; none if it has no such file; null if that cannot be told (no rights, too large, a drive only the user sees).</summary>
         string[] KeysOf(string dir)
         {
             string file = Path.Combine(dir, "Local State");
@@ -183,7 +187,8 @@ namespace SpyCut.Core
                 try
                 {
                     var fi = new FileInfo(file);
-                    if (!fi.Exists || fi.Length > MaxStateBytes) return new string[0];
+                    if (!fi.Exists) return Missing(file) ? new string[0] : null;
+                    if (fi.Length > MaxStateBytes) return null;
                     Cached c;
                     lock (_lock) if (_keys.TryGetValue(file, out c) && c.Length == fi.Length && c.Ticks == fi.LastWriteTimeUtc.Ticks) return c.Keys;
                     string text;
@@ -193,8 +198,17 @@ namespace SpyCut.Core
                     lock (_lock) { if (_keys.Count > 256) _keys.Clear(); _keys[file] = new Cached { Length = fi.Length, Ticks = fi.LastWriteTimeUtc.Ticks, Keys = k }; }
                     return k;
                 }
-                catch (Exception ex) { if (attempt >= 3) { LastError = ex.Message; return new string[0]; } Thread.Sleep(25); }     // being written right now
+                catch (Exception ex) { if (attempt >= 3) { LastError = ex.Message; return null; } Thread.Sleep(25); }     // being written right now
             }
+        }
+
+        /// <summary>Is it certain that there is no such file? FileInfo.Exists says "no" to a refusal, too.</summary>
+        static bool Missing(string file)
+        {
+            try { if (!Directory.Exists(Path.GetPathRoot(file))) return false; File.GetAttributes(file); return false; }
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
+            catch { return false; }
         }
 
         BrowserApp[] Apps() { lock (_lock) return _apps.ToArray(); }
@@ -230,13 +244,19 @@ namespace SpyCut.Core
                 foreach (var r in a.Roots)
                     if (FileStamp.SameFile(Path.Combine(r, "Local State"), state)) { owner = a; plain = false; return ProfilePlace.Alias; }
             var mine = KeysOf(dir);
+            if (mine == null) return ProfilePlace.Unknown;
+            bool sure = true;
             if (mine.Length > 0)
                 foreach (var a in apps)
                 {
                     if (a.Engine == "gecko") continue;
-                    foreach (var r in a.Roots) foreach (var k in KeysOf(r)) if (Array.IndexOf(mine, k) >= 0) { owner = a; plain = false; return ProfilePlace.Copy; }
+                    foreach (var r in a.Roots)
+                    {
+                        var theirs = KeysOf(r); if (theirs == null) { sure = false; continue; }
+                        foreach (var k in theirs) if (Array.IndexOf(mine, k) >= 0) { owner = a; plain = false; return ProfilePlace.Copy; }
+                    }
                 }
-            return ProfilePlace.Throwaway;
+            return sure ? ProfilePlace.Throwaway : ProfilePlace.Unknown;
         }
 
         // ---------------------------------------------------------------- the rules (pure)
@@ -258,6 +278,8 @@ namespace SpyCut.Core
                         return developer ? FindingLevel.Low : FindingLevel.High;
                     }
                     if (!f.Headless && !f.Extension) return FindingLevel.None;
+                    // Many small tools, often unsigned, turn a page into a PDF this way. It hands out no cookie and no password.
+                    if (f.Prints && !f.Extension) return developer ? FindingLevel.None : FindingLevel.Low;
                     return bad ? FindingLevel.High : developer ? FindingLevel.None : FindingLevel.Low;
                 default: return FindingLevel.None;
             }
@@ -289,6 +311,7 @@ namespace SpyCut.Core
 
         SigInfo Signature(string image, TargetFilter filter)
         {
+            if (!Policy.IsLocalPath(image)) return null;
             try
             {
                 var cache = filter != null ? filter.Cache : new SigCache();
@@ -323,7 +346,7 @@ namespace SpyCut.Core
             if (string.IsNullOrEmpty(image)) return LauncherKind.Unknown;
             bool tool = Policy.RunsAnything(image, null);
             if (!lookAtSignature) return tool ? LauncherKind.Tool : LauncherKind.Normal;
-            if (!File.Exists(image)) return tool ? LauncherKind.Tool : LauncherKind.Unknown;
+            if (!Policy.IsLocalPath(image) || !File.Exists(image)) return tool ? LauncherKind.Tool : LauncherKind.Unknown;
             if (Acl.IsUserWritable(image))
             {
                 var s = Signature(image, filter);
@@ -364,8 +387,9 @@ namespace SpyCut.Core
             var self = SelfOf(img, e.SubjectSid, filter);
             string dir; BrowserApp owner; bool plain;
             var place = Locate(self, f, gecko, out dir, out owner, out plain);
-            var run = Track(e.NewProcessId, img, self ?? owner, place, dir, !gecko, e.TimeUtc);
-            if (place == ProfilePlace.Unknown && f.Any && !dir.StartsWith(@"\\", StringComparison.Ordinal) && !dir.StartsWith("//", StringComparison.Ordinal))
+            var run = Track(e.NewProcessId, img, self ?? owner, place, dir, !gecko, e.TimeUtc, e.SubjectSid);
+            // Relative to a folder nobody told us: wait for a helper process. A full path that cannot be read is judged as it is.
+            if (place == ProfilePlace.Unknown && f.Any && !dir.StartsWith(@"\\", StringComparison.Ordinal) && !dir.StartsWith("//", StringComparison.Ordinal) && SessionCopyWatch.Norm(dir) == null)
             {
                 lock (_lock)
                 {
@@ -380,7 +404,7 @@ namespace SpyCut.Core
             // Google Chrome refuses a debugging switch on its default folder since version 136 (remote_debugging_server.cc);
             // the other Chromium browsers are built without that check.
             bool honoured = !(self != null && self.AppId == "chrome" && place == ProfilePlace.Real && plain);
-            bool running = place == ProfilePlace.Real && self != null && !gecko && OtherRunning(self.AppId, e.NewProcessId);
+            bool running = place == ProfilePlace.Real && self != null && !gecko && OtherRunning(self.AppId, e.SubjectSid, e.NewProcessId);
 
             int lpid; string limg;
             Launcher(e, self, map, filter, out lpid, out limg);
@@ -434,17 +458,18 @@ namespace SpyCut.Core
         }
 
         // ---------------------------------------------------------------- running browsers
-        RunningBrowser Track(int pid, string img, BrowserApp app, ProfilePlace place, string dir, bool chromium, DateTime createdUtc)
+        RunningBrowser Track(int pid, string img, BrowserApp app, ProfilePlace place, string dir, bool chromium, DateTime createdUtc, string sid)
         {
-            var r = new RunningBrowser { Pid = pid, Image = img, AppId = app != null ? app.AppId : null, AppKey = app != null ? app.Key : null, AppName = app != null ? app.Name : Leaf(img), Place = place, DataDir = dir, Chromium = chromium, CreatedUtc = createdUtc };
+            var r = new RunningBrowser { Pid = pid, Sid = sid, Image = img, AppId = app != null ? app.AppId : null, AppKey = app != null ? app.Key : null, AppName = app != null ? app.Name : Leaf(img), Place = place, DataDir = dir, Chromium = chromium, CreatedUtc = createdUtc };
             lock (_lock) { if (_running.Count > 1000) _running.Clear(); _running[pid] = r; }
             return r;
         }
 
-        bool OtherRunning(string appId, int notPid)
+        /// <summary>Does the same user have this browser open already? Another user's browser takes over nothing.</summary>
+        bool OtherRunning(string appId, string sid, int notPid)
         {
             Refresh();
-            lock (_lock) foreach (var r in _running.Values) if (r.Pid != notPid && r.AppId == appId && r.Place == ProfilePlace.Real) return true;
+            lock (_lock) foreach (var r in _running.Values) if (r.Pid != notPid && r.AppId == appId && r.Place == ProfilePlace.Real && string.Equals(r.Sid, sid, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 
@@ -460,10 +485,10 @@ namespace SpyCut.Core
                 bool gecko = IsGecko(img);
                 var f = Parse(Proc.GetCommandLine(p.Pid), gecko);
                 if (f.Child) continue;
-                var self = SelfOf(img, Proc.UserSidOf(p.Pid), filter);
+                string sid = Proc.UserSidOf(p.Pid); var self = SelfOf(img, sid, filter);
                 string dir; BrowserApp owner; bool plain;
                 var place = Locate(self, f, gecko, out dir, out owner, out plain);
-                Track(p.Pid, img, self ?? owner, place, dir, !gecko, Proc.GetCreationUtc(p.Pid) ?? DateTime.UtcNow);
+                Track(p.Pid, img, self ?? owner, place, dir, !gecko, Proc.GetCreationUtc(p.Pid) ?? DateTime.UtcNow, sid);
                 n++;
             }
             return n;
@@ -596,8 +621,9 @@ namespace SpyCut.Core
             if (known != null && Signature(caller, filter) != null && IsOwnProgram(caller, filter)) return null;       // the browser itself after it was moved
             if (IsTrustedReader(caller, appId, filter)) return null;
             int pid = NewestOf(caller, utc, map);
-            bool genuine = !string.IsNullOrEmpty(reporter) && string.Equals(Leaf(reporter), "elevation_service.exe", StringComparison.OrdinalIgnoreCase) && !Acl.IsUserWritable(reporter);
-            var kind = KindOf(caller, true, filter);
+            bool genuine = !string.IsNullOrEmpty(reporter) && string.Equals(Leaf(reporter), "elevation_service.exe", StringComparison.OrdinalIgnoreCase) && Policy.IsLocalPath(reporter) && !Acl.IsUserWritable(reporter);
+            // A made-up event may name anything, a server included: then the name is only text, and nothing is opened.
+            var kind = genuine ? KindOf(caller, true, filter) : LauncherKind.Unknown;
             var level = !genuine ? FindingLevel.Quiet : learning && kind == LauncherKind.Normal ? FindingLevel.Low : FindingLevel.High;
             string name = app != null ? app.Name : source;
             Interlocked.Increment(ref Findings);

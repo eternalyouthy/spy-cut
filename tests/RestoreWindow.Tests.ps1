@@ -271,6 +271,19 @@ Describe 'Files of the window' {
     }
 }
 
+Describe 'Restore window: what counts as seen' {
+    It 'is what the user has in front of them, not a reload in the background' {
+        $d = New-Data; $d | Add-Member -NotePropertyName ReadUtc -NotePropertyValue ([datetime]'2026-01-01') -Force
+        $ui = New-Ui $d; $ui.Backend.Seen = { param($a) $calls.Add("Seen $($a.Utc.Year)") }; $calls.Clear()
+        & (Get-Module RestoreWindow) { Invoke-Reload }                       # the test window is never shown, so never active
+        @($calls) -join '|' | Should Be 'Load'
+        & (Get-Module RestoreWindow) { Update-Seen }
+        @($calls) -join '|' | Should Be 'Load|Seen 2026'
+        & (Get-Module RestoreWindow) { Update-Seen }
+        @($calls) -join '|' | Should Be 'Load|Seen 2026'                      # nothing new: not again
+    }
+}
+
 Describe 'Restore window: recording a program' {
     function New-RecUi([string[]]$Answers = @()) {
         $ui = New-Ui (New-Data @{ LockActive = $false; Recorded = $false; LockIds = @(); Alerts = @() })
@@ -301,7 +314,16 @@ Describe 'Restore window: recording a program' {
         (El $ui 'RecResult').Visibility | Should Be 'Visible'
         $t = @(Texts (El $ui 'RecFindings')) -join '|'; $t | Should Match 'bad thing'; $t | Should Match 'and 4 more'
         (El $ui 'RecFacts').Text | Should Match '\{Binding x\}'
+        (El $ui 'RecGapBox').Visibility | Should Be 'Collapsed'
         Click $ui 'RecBack'; (El $ui 'RecIdle').Visibility | Should Be 'Visible'; (El $ui 'RecPast').Visibility | Should Be 'Visible'
+    }
+    It 'shows what is missing, and keeps the words of the program on their own line' {
+        $ui = New-RecUi; $ctx.Record.name = "a`nb.exe"; $ctx.Record.signature = 'unknown'; $ctx.Record.reason = 'too-brief'; $ctx.Record.findings[0].details = @("x`ny"); $ctx.Record.findings[0].count = 1
+        $ctx.Record | Add-Member -NotePropertyName gaps -NotePropertyValue @('first gap', 'second gap')
+        Click $ui 'RecChoose'; (El $ui 'RecOk').IsChecked = $true; Click $ui 'RecStart'; Click $ui 'RecStop'
+        (El $ui 'RecResult').Visibility | Should Be 'Visible'
+        (El $ui 'RecGapBox').Visibility | Should Be 'Visible'; (El $ui 'RecGaps').Children.Count | Should Be 2
+        (El $ui 'RecFacts').Text | Should Match 'a\?b\.exe, signature not known'; (@(Texts (El $ui 'RecFindings')) -join '|') | Should Match 'x\?y'
     }
     It 'waits for the user''s own start if asked to' {
         $ui = New-RecUi; Click $ui 'RecChoose'; (El $ui 'RecOk').IsChecked = $true; Click $ui 'RecWait'

@@ -44,9 +44,31 @@ function Stop-STTray {
     return $n
 }
 
+function Clear-STTrayPromotion {
+    <# Takes back the "always show" switch the icon set for itself. -Settings: an open NotifyIconSettings key. Returns how many. #>
+    param([Parameter(Mandatory)][Microsoft.Win32.RegistryKey]$Settings, [string]$Exe = (Get-STTrayExe))
+    $n = 0
+    foreach ($name in $Settings.GetSubKeyNames()) {
+        $k = $Settings.OpenSubKey($name); if (-not $k) { continue }
+        $mine = [string]::Equals([string]$k.GetValue('ExecutablePath'), $Exe, [StringComparison]::OrdinalIgnoreCase) -and $null -ne $k.GetValue('IsPromoted'); $k.Close()
+        if ($mine) { $k = $Settings.OpenSubKey($name, $true); $k.DeleteValue('IsPromoted', $false); $k.Close(); $n++ }
+    }
+    return $n
+}
+
+function Remove-STTraySettings {
+    <# Uninstall: the switch above, in the account of every user of this PC. #>
+    foreach ($u in @(Get-STUserProfiles)) {
+        [void](Invoke-STWithUserHive -User $u -Action { param($hive)
+            $all = [Microsoft.Win32.Registry]::Users.OpenSubKey("$hive\Control Panel\NotifyIconSettings", $true)
+            if ($all) { try { Clear-STTrayPromotion -Settings $all } finally { $all.Close() } } })
+    }
+}
+
 function Set-STAlertsSeen {
-    <# The user has opened the window: alerts up to now no longer turn the icon red. #>
-    try { Save-STJson -InputObject ([pscustomobject]@{ utc = [datetime]::UtcNow.ToString('o') }) -Path (Get-STSeenPath) } catch { Write-STLog WARN "seen.json not written: $_" }
+    <# The user has the window in front of them: alerts up to -Utc (when what it shows was read) no longer turn the icon red. #>
+    param([datetime]$Utc = [datetime]::UtcNow)
+    try { Save-STJson -InputObject ([pscustomobject]@{ utc = $Utc.ToUniversalTime().ToString('o') }) -Path (Get-STSeenPath) } catch { Write-STLog WARN "seen.json not written: $_" }
 }
 
 function Get-STTrayStatus {
@@ -69,7 +91,8 @@ function Get-STNewestAlertUtc {
     $dir = (Get-STPaths).Reports
     $top = if ([IO.Directory]::Exists($dir)) { @([IO.Directory]::GetFiles($dir, 'SpyCut_ALERT_*.txt') | Sort-Object -Descending | Select-Object -First 1)[0] } else { $null }
     if ($top -ne $script:TopReport) {
-        $a = @(Get-STAlertHistory -Max 20 | Where-Object { $_.severity -in 'high', 'tamper' } | Select-Object -First 1)
+        # Notes of low severity must not push a serious alert out of sight: look further back only if there are that many.
+        foreach ($max in 20, 500) { $h = @(Get-STAlertHistory -Max $max); $a = @($h | Where-Object { $_.severity -in 'high', 'tamper' } | Select-Object -First 1); if ($a.Count -or $h.Count -lt $max) { break } }
         $script:NewestAlert = if ($a.Count) { (New-Object IO.FileInfo ([IO.Path]::Combine($dir, "$($a[0].id).txt"))).CreationTimeUtc } else { $null }
         $script:TopReport = $top
     }
@@ -109,4 +132,4 @@ function Invoke-STTrayRound {
     } catch { Write-STLog WARN "status icon: $_" }
 }
 
-Export-ModuleMember -Function Get-STTrayExe, Get-STTrayStatusPath, New-STTrayExe, Stop-STTray, Set-STAlertsSeen, Get-STTrayStatus, Update-STTrayStatus, Invoke-STTrayRound
+Export-ModuleMember -Function Get-STTrayExe, Get-STTrayStatusPath, New-STTrayExe, Stop-STTray, Clear-STTrayPromotion, Remove-STTraySettings, Set-STAlertsSeen, Get-STTrayStatus, Update-STTrayStatus, Invoke-STTrayRound

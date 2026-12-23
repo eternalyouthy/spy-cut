@@ -22,7 +22,8 @@ function Initialize-STRestoreActions {
 
 # ------------------------------------------------------------------ reading
 function Get-STRestoreData {
-    <# Everything the window shows, read now. #>
+    <# Everything the window shows, read now (ReadUtc: when). #>
+    $now = [datetime]::UtcNow
     $paths = Get-STPaths
     $state = $null
     try { $state = Read-STJson $paths.State } catch { Write-STLog WARN "restore window: state.json unreadable: $_" }
@@ -41,7 +42,7 @@ function Get-STRestoreData {
     try { $d.Sensors = Read-STSensorStatus } catch { Write-STLog WARN "restore window: sensor status not read: $_" }
     try { $c = Read-STJson $paths.Config; $d.Mode = [string](Get-Prop $c 'mode'); $d.Version = [string](Get-Prop $c 'version') } catch { Write-STLog WARN "restore window: config.json unreadable: $_" }
     $d.Learning = Read-STLearning
-    Set-STAlertsSeen
+    $d | Add-Member -NotePropertyName ReadUtc -NotePropertyValue $now
     if ($d.Learning) { $d.Progress = Get-STLearningProgress $d.Learning }
     return $d
 }

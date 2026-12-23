@@ -8,12 +8,16 @@ New-Item -ItemType Directory -Force -Path (Get-STPaths).Recordings | Out-Null
 $t0 = New-Object datetime(2026, 1, 1, 10, 0, 0, [DateTimeKind]::Utc)
 $setup = 'X:\get\setup.exe'; $drop = 'X:\Users\alice\AppData\Roaming\app\app.exe'; $win = [Environment]::GetFolderPath('Windows')
 
-function New-Rec([string]$Target = $setup, [hashtable]$Cmd = @{}) {
+function New-Rec([string]$Target = $setup, [hashtable]$Cmd = @{}, [string]$Windows = $win) {
     $r = New-Object SpyCut.Core.Recorder $Target
     $r.CommandLineOf = [Func[int, string]] { param($p) $Cmd[$p] }.GetNewClosure()
     $r.RunningInstallers = [Func[Collections.Generic.List[SpyCut.Core.RecProcess]]] { , (New-Object 'Collections.Generic.List[SpyCut.Core.RecProcess]') }
+    $r.ImageOf = [Func[int, string]] { param($p) if ($p -eq 77) { "$Windows\explorer.exe" } else { 'X:\other.exe' } }.GetNewClosure()
+    $r.LookAt = [Func[string, SpyCut.Core.RecProgram]] { param($p) $x = New-Object SpyCut.Core.RecProgram; $x.Path = $p; $x.Signature = $(if ($p -like '*signed*') { 'Valid' } else { 'NotSigned' }); $x.Gone = $p -like '*gone*'; $x }
+    $r.IsBrowser = [Func[string, bool]] { param($p) $p -eq 'X:\pf\chrome.exe' }
     return $r
 }
+function Get-Ran($R) { while ($R.LookNext()) { }; @($R.Programs() | ForEach-Object { "$([IO.Path]::GetFileName($_.Path)):$(if ($_.Started) { 'started ' })$(if ($_.Ran) { 'ran ' })$(if ($_.LoadedBy) { 'loaded ' })$(if ($_.Gone) { 'gone ' })$($_.Signature)" }) -join ',' }
 function Start-P($R, [int]$Id, [int]$Parent, [string]$Image, [int]$Sec = 0, [int]$Creator = 0, [int]$Session = 1) { $R.ProcessStart($Id, $Parent, $(if ($Creator) { $Creator } else { $Parent }), $Image, $false, $Session, $t0.AddSeconds($Sec)) }
 function Get-Ops($R) { @($R.Rows() | ForEach-Object { "$($_.Process.Pid) $($_.Op) $($_.Target)" }) }
 
@@ -68,6 +72,67 @@ Describe 'Who belongs to the program' {
         $r = New-Rec; [void](Start-P $r 200 4000 $setup); [void](Start-P $r 201 200 'X:\child.exe'); $r.ProcessStop(201, 0, $t0.AddSeconds(5))
         Start-P $r 201 4000 'X:\other.exe' 9 | Should BeNullOrEmpty
         $r.Has(201) | Should Be $false; $r.Alive | Should Be 1
+    }
+}
+
+Describe 'What it opened and what it ran' {
+    $ps = "$win\System32\WindowsPowerShell\v1.0\powershell.exe"
+    It 'names the user''s browser and Explorer, but does not follow them' {
+        $r = New-Rec $setup @{ 201 = '"X:\pf\chrome.exe" https://example.org/thanks'; 202 = 'explorer.exe X:\app' }
+        [void](Start-P $r 200 4000 $setup)
+        (Start-P $r 201 200 'X:\pf\chrome.exe').Left | Should Be $true
+        (Start-P $r 202 200 "$win\explorer.exe").Left | Should Be $true
+        Start-P $r 203 201 'X:\child.exe' | Should BeNullOrEmpty
+        $r.FileOpened(201, 1, 0, 'X:\cookies', $true, $t0); $r.RowCount | Should Be 0; $r.Alive | Should Be 1
+        $w = New-Object IO.StringWriter; $r.Write($w, $null); $w.ToString() | Should Match '"followed":false'
+    }
+    It 'does follow a browser that is driven, or that it brought along' {
+        $r = New-Rec $setup @{ 201 = 'chrome.exe --remote-debugging-port=9222'; 202 = 'chrome.exe --user-data-dir=X:\t'; 203 = '' }
+        [void](Start-P $r 200 4000 $setup)
+        foreach ($i in 201, 202, 203) { (Start-P $r $i 200 'X:\pf\chrome.exe').Left | Should Be $false }
+        $r = New-Rec $setup @{ 201 = 'chrome.exe https://example.org' }; [void](Start-P $r 200 4000 $setup)
+        $r.FileOpened(200, 7, 0, 'X:\pf\chrome.exe', $true, $t0); (Start-P $r 201 200 'X:\pf\chrome.exe').Left | Should Be $false
+    }
+    It 'calls a click on the new icon a click, not a trick' {
+        $r = New-Rec; [void](Start-P $r 200 4000 $setup); $r.FileOpened(200, 7, 0, $drop, $true, $t0)
+        (Start-P $r 500 77 $drop 60).ByExplorer | Should Be $true
+        (Start-P $r 501 78 $drop 61).ByExplorer | Should Be $false
+    }
+    It 'takes no viewer or virus scanner for the program that runs a script' {
+        $r = New-Rec 'X:\get\a.ps1' @{ 198 = 'scan.exe "X:\get\a.ps1"'; 199 = 'powershell_ise.exe "X:\get\a.ps1"'; 200 = 'powershell -File "X:\get\a.ps1"' }
+        Start-P $r 198 4000 'X:\av\scan.exe' | Should BeNullOrEmpty
+        Start-P $r 199 4000 "$win\System32\WindowsPowerShell\v1.0\powershell_ise.exe" | Should BeNullOrEmpty
+        (Start-P $r 200 4000 $ps).Index | Should Be 0
+    }
+    It 'remembers a script host that was gone before its command line could be read' {
+        $r = New-Rec 'X:\get\a.ps1'; Start-P $r 200 4000 $ps | Should BeNullOrEmpty; $r.Unread | Should Be 1
+        $r.IsTarget($ps, 'powershell -File X:\get\a.ps1') | Should Be $true; $r.IsTarget($ps, 'powershell -File X:\b.ps1') | Should Be $false; $r.IsTarget($ps, $null) | Should Be $false
+    }
+    It 'looks at what it wrote and ran while that is still there' {
+        $r = New-Rec $setup @{ 201 = 'powershell -File "X:\t\a b.ps1"'; 202 = 'rundll32 X:\t\x.dat,Start'; 203 = 'findstr /c:x X:\t\read.ps1'; 204 = 'cmd /c cd /d X:\t && run.bat' }
+        [void](Start-P $r 200 4000 $setup); $n = 7
+        foreach ($p in 'X:\t\a b.ps1', 'X:\t\x.dat', 'X:\t\read.ps1', 'X:\t\run.bat', $drop, 'X:\t\gone.exe') { $r.FileOpened(200, $n++, 0, $p, $true, $t0) }
+        [void](Start-P $r 201 200 $ps); [void](Start-P $r 202 200 "$win\System32\rundll32.exe"); [void](Start-P $r 203 200 "$win\System32\findstr.exe"); [void](Start-P $r 204 200 "$win\System32\cmd.exe")
+        [void](Start-P $r 205 200 $drop); [void](Start-P $r 206 200 'X:\t\gone.exe')
+        Get-Ran $r | Should Be 'a b.ps1:ran NotSigned,x.dat:ran NotSigned,run.bat:ran NotSigned,app.exe:started NotSigned,gone.exe:started gone '
+    }
+    It 'finds a program again after its folder was renamed' {
+        $r = New-Rec; [void](Start-P $r 200 4000 $setup)
+        $r.FileOpened(200, 7, 0, 'X:\tmp1\app\a.exe', $true, $t0); $r.FileOpened(200, 8, 0, 'X:\tmp1', $false, $t0); $r.FileRenamed(200, 8, 'X:\Program\App', $t0)
+        (Start-P $r 500 1000 'X:\Program\App\app\a.exe' 60).Via | Should Match 'had written'
+    }
+    It 'sees an unsigned DLL it wrote inside a signed program it brought along' {
+        $r = New-Rec; [void](Start-P $r 200 4000 $setup)
+        $r.FileOpened(200, 7, 0, 'X:\t\signed.exe', $true, $t0); $r.FileOpened(200, 8, 0, 'X:\t\side.dll', $true, $t0)
+        [void](Start-P $r 201 200 'X:\t\signed.exe'); $r.ModuleLoaded(201, 'X:\t\side.dll', $t0); $r.ModuleLoaded(201, 'X:\else\b.dll', $t0)
+        Get-Ran $r | Should Be 'signed.exe:started Valid,side.dll:loaded NotSigned'
+        $f = @($r.Programs() | ForEach-Object { [pscustomobject]@{ path = $_.Path; signature = $_.Signature; signer = ''; userWritable = $true; started = $_.Started; ran = $_.Ran; loadedBy = $_.LoadedBy; gone = $_.Gone; sha256 = '' } })
+        (@(Get-STRecordingFindings -Rules @() -Files $f | ForEach-Object { $_.id })) -join ',' | Should Be 'dll-loaded,programs'
+    }
+    It 'ends at a limit of text, too' {
+        $r = New-Rec; $r.MaxText = 5000; [void](Start-P $r 200 4000 $setup)
+        1..60 | ForEach-Object { $r.FileOpened(200, $_, 0, "X:\$('a' * 200)$_", $true, $t0) }
+        $r.Flooded | Should Be $true
     }
 }
 
@@ -153,13 +218,43 @@ Describe 'When a recording ends' {
         $s.Recorder.ProcessStop(200, 0, $t0.AddMinutes(1))
         $s.Due($t0.AddMinutes(5), [long]::MaxValue) | Should BeNullOrEmpty
         $s.Due($t0.AddMinutes(6), [long]::MaxValue) | Should Be 'quiet'
+        $s = New-Session; $s.Stop(); $s.Reason | Should Be 'stopped'; $s.Recorder.Root | Should BeNullOrEmpty
+    }
+}
+
+Describe 'From the recorded actions to the result (no trace: a made-up session)' {
+    $empty = [pscustomobject]@{ Autostart = @{}; Defender = @{}; Certificates = @{}; Firewall = @{}; Audit = 'True|True'; Hosts = 'a'; Failed = @() }
+    Mock Get-STSettingsSnapshot { [pscustomobject]@{ Autostart = @{}; Defender = @{}; Certificates = @{}; Firewall = @{}; Audit = 'True|True'; Hosts = 'a'; Failed = @('Firewall') } } -ModuleName Recording
+    function Complete-Fake([scriptblock]$Do) {
+        $s = New-Object SpyCut.Core.RecordSession($setup, 'SpyCut-test'); $s.ArmedUtc = [datetime]::UtcNow.AddMinutes(-1)
+        $s.Recorder.CommandLineOf = [Func[int, string]] { param($p) '' }; & $Do $s.Recorder
+        & (Get-Module Recording) { param($s, $b) $script:Session = $s; $script:Before = $b } $s $empty
+        [IO.File]::WriteAllText((Join-Path (Get-STPaths).Data 'recording.json'), '{}')
+        return (Complete-STRecording)
+    }
+    [void][IO.Directory]::CreateDirectory((Get-STPaths).Data)
+    It 'evaluates, names the gaps, saves, and takes its mark away' {
+        $exe = Join-Path $TestDrive 'dropped.exe'; [IO.File]::WriteAllText($exe, 'MZ, but no program'); $dll = Join-Path $TestDrive 'part.dll'; [IO.File]::WriteAllText($dll, 'MZ')
+        $r = Complete-Fake { param($x) [void](Start-P $x 200 4000 $setup); $x.FileOpened(200, 7, 0, $exe, $true, $t0); $x.FileOpened(200, 8, 0, $dll, $true, $t0); [void](Start-P $x 201 200 $exe); $x.FileDeleted(200, $setup, $t0)
+            $x.Traffic([SpyCut.Core.FlowKey]::From(200, $false, [Net.IPAddress]'203.0.113.5', 443), $true, 3MB, $t0) }          # made up: privacy-ok
+        $r.reason | Should Be 'stopped'; $r.verdict.Level | Should Be 'yellow'
+        $ids = @($r.findings | ForEach-Object { $_.id }); foreach ($id in 'unsigned-started', 'self-delete', 'upload', 'unsigned-parts', 'running') { $ids -contains $id | Should Be $true }
+        (@($r.programs | ForEach-Object { "$([IO.Path]::GetFileName($_.path)) $($_.started)" })) -join ',' | Should Be 'dropped.exe True,part.dll False'
+        (@($r.gaps) -join ' ') | Should Match 'list of files with your passwords.*Could not be compared before and after: Firewall'
+        $l = @(Get-STRecordings); $l.Count | Should Be 1; @($l[0].gaps).Count | Should Be @($r.gaps).Count; Remove-STRecording $l[0].id
+        [IO.File]::Exists((Join-Path (Get-STPaths).Data 'recording.json')) | Should Be $false
+        Complete-STRecording | Should BeNullOrEmpty
+    }
+    It 'gives no verdict about a program that never ran, also if the user pressed Stop' {
+        $r = Complete-Fake { }
+        $r.reason | Should Be 'never-started'; $r.verdict.Level | Should Be 'none'; @(Get-STRecordings).Count | Should Be 0
     }
 }
 
 Describe 'Rules and verdict' {
     $rules = @(Get-STRecordingRules)
     function Test-Rule([string]$Op, [string]$Text, [string]$By = 'X:\get\setup.exe') {
-        $rx = [SpyCut.Core.RecordRule[]]@($rules | ForEach-Object { New-Object SpyCut.Core.RecordRule($_.id, [string[]]@($_.ops), $_.match, [string]$(if ($_.PSObject.Properties['except']) { $_.except }), [string]$(if ($_.PSObject.Properties['notBy']) { $_.notBy })) })
+        $rx = [SpyCut.Core.RecordRule[]]@($rules | ForEach-Object { New-STRecordRule $_ })
         $row = New-Object SpyCut.Core.RecRow; $row.Op = $Op; $row.Target = $Text; $row.Process = New-Object SpyCut.Core.RecProcess; $row.Process.Image = $By
         (@([SpyCut.Core.Recorder]::Apply([SpyCut.Core.RecRow[]]@($row), $rx, 5)) | ForEach-Object { $_.Id }) -join ','
     }
@@ -172,6 +267,26 @@ Describe 'Rules and verdict' {
         Test-Rule 'start' 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe  powershell -NoProfile -enc ZQB4AGkAdAA=' | Should Be 'hidden-command'
         Test-Rule 'dns' 'api.telegram.org' | Should Be 'drop-places'
         Test-Rule 'file-write' 'C:\Windows\System32\drivers\etc\hosts' | Should Be 'hosts'
+    }
+    It 'recognises the less known places where something starts by itself' {
+        Test-Rule 'reg-set' 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run\1' | Should Be 'policy-run'
+        Test-Rule 'reg-set' 'HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\{a}\StubPath' | Should Be 'start-hook'
+        Test-Rule 'reg-set' 'HKU\S-1-5-21-1-2-3-1001\Software\Microsoft\Command Processor\AutoRun' | Should Be 'start-hook'
+        Test-Rule 'reg-set' 'HKU\S-1-5-21-1-2-3-1001\Environment\UserInitMprLogonScript' | Should Be 'start-hook'
+    }
+    It 'takes a component of its own for ordinary, one in place of a component of Windows not' {
+        $known = @([Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Classes\CLSID').GetSubKeyNames() | Where-Object { $_ -match '^\{[0-9A-Fa-f-]{36}\}$' })[0]
+        foreach ($base in 'HKU\S-1-5-21-1-2-3-1001_Classes', 'HKU\S-1-5-21-1-2-3-1001\Software\Classes') {
+            Test-Rule 'reg-set' "$base\CLSID\$known\InprocServer32\(Default)" | Should Be 'component-hijack'
+            Test-Rule 'reg-set' "$base\CLSID\{$([guid]::NewGuid())}\InprocServer32\(Default)" | Should Be ''
+        }
+        Test-Rule 'reg-set' "HKLM\SOFTWARE\Classes\CLSID\$known\InprocServer32\(Default)" | Should Be ''
+    }
+    It 'says so if there was no time to apply every rule' {
+        $row = New-Object SpyCut.Core.RecRow; $row.Op = 'dns'; $row.Target = 'x'; $row.Process = New-Object SpyCut.Core.RecProcess
+        $cut = $false; [void][SpyCut.Core.Recorder]::Apply([SpyCut.Core.RecRow[]]@(1..600 | ForEach-Object { $row }), [SpyCut.Core.RecordRule[]]@((New-STRecordRule $rules[0])), 5, -1, [ref]$cut); $cut | Should Be $true
+        $cut = $false; $slow = New-Object SpyCut.Core.RecordRule('s', [string[]]@('dns'), '^(a+)+$', $null, $null); $row.Target = ('a' * 40) + '!'
+        [void][SpyCut.Core.Recorder]::Apply([SpyCut.Core.RecRow[]]@($row), [SpyCut.Core.RecordRule[]]@($slow), 5, 60000, [ref]$cut); $cut | Should Be $true
     }
     It 'leaves ordinary things alone' {
         Test-Rule 'reg-set' 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\App\DisplayName' | Should Be ''
@@ -199,18 +314,47 @@ Describe 'Rules and verdict' {
         (Get-STRecordingVerdict -Findings @((& $f info), (& $f high))).Level | Should Be 'red'
         (Get-STRecordingVerdict -Findings @((& $f look))).Level | Should Be 'yellow'
         (Get-STRecordingVerdict -Findings @((& $f info))).Level | Should Be 'green'
-        (Get-STRecordingVerdict -Findings @() -Missing 'files').Level | Should Be 'yellow'
+        (Get-STRecordingVerdict -Findings @((& $f info)) -Gaps 'files').Level | Should Be 'yellow'
+        (Get-STRecordingVerdict -Findings @((& $f high)) -Gaps 'files').Text | Should Match 'incomplete'
+        (Get-STRecordingVerdict -Reason 'never-started').Level | Should Be 'none'
         foreach ($v in (Get-STRecordingVerdict -Findings @()), (Get-STRecordingVerdict -Findings @((& $f look)))) { "$($v.Title) $($v.Text)" | Should Not Match '(?i)no threats|\bclean\b|\bsafe\b' }
+    }
+    It 'names every gap, and is not green with any of them' {
+        @(Get-STRecordingGaps -Reason 'quiet').Count | Should Be 0
+        $all = @{ Missing = 'Kernel-File'; Lost = 3; Unreadable = 2; Settled = $false; LogProblem = 'x'; NoTargets = $true; AuditOff = $true; Unknown = 'Firewall'; ProgramsCut = $true; RulesCut = $true }
+        foreach ($k in $all.Keys) { $a = @{ $k = $all[$k] }; $g = @(Get-STRecordingGaps -Reason 'quiet' @a); "$k $($g.Count)" | Should Be "$k 1"; (Get-STRecordingVerdict -Gaps $g -Reason 'quiet').Level | Should Be 'yellow' }
+        foreach ($x in 'lost', 'disk', 'too-brief') { @(Get-STRecordingGaps -Reason $x -Lost -1).Count | Should Not Be 0 }
+        @(Get-STRecordingGaps -Reason 'quiet' -Lost -1).Count | Should Be 1
+    }
+    It 'does not take a part it could not read for unchanged or for new' {
+        $b = [pscustomobject]@{ Autostart = @{}; Defender = @{}; Certificates = @{}; Firewall = @{}; Audit = ''; Hosts = ''; Failed = @('Service', 'Microsoft Defender', 'Auditing', 'Hosts file') }
+        $a = [pscustomobject]@{ Autostart = @{ s = [pscustomobject]@{ type = 'Service'; name = 'old'; command = 'x' }; r = [pscustomobject]@{ type = 'Run key'; name = 'new'; command = 'x' } }; Defender = @{ 'exception: X:\old' = $true }; Certificates = @{}; Firewall = @{}; Audit = 'False|True'; Hosts = 'b'; Failed = @('Firewall') }
+        $c = Compare-STSettings $b $a
+        @($c.Autostart).Count | Should Be 1; $c.Autostart[0].name | Should Be 'new'; @($c.Defender).Count | Should Be 0; $c.AuditOff | Should Be $false; $c.HostsChanged | Should Be $false
+        (@($c.Unknown | Sort-Object)) -join ',' | Should Be 'Auditing,Firewall,Hosts file,Microsoft Defender,Service'
+    }
+    It 'adds up the traffic of a server over all programs, without the home network' {
+        $row = { param($op, $to, $name, $n) $x = New-Object SpyCut.Core.RecRow; $x.Op = $op; $x.Target = $to; $x.Detail = $name; $x.Bytes = $n; $x }
+        $rows = [SpyCut.Core.RecRow[]]@((& $row 'net-send' '203.0.113.5:443' 'x.example.org' 5), (& $row 'net-send' '203.0.113.6:443 (UDP)' 'x.example.org' 6), (& $row 'net-receive' '203.0.113.5:443' 'x.example.org' 7), (& $row 'net-send' '[2001:db8::1]:443' $null 1),
+            (& $row 'net-send' '192.168.1.5:443' $null 99), (& $row 'net-send' '[fd00::1]:443' $null 99), (& $row 'net-send' '[::ffff:10.0.0.1]:443' $null 99), (& $row 'net-send' '239.255.255.250:1900 (UDP)' $null 99))          # made up: privacy-ok
+        (@([SpyCut.Core.Recorder]::Internet($rows, 10) | ForEach-Object { "$($_.Name) $($_.Sent) $($_.Got)" })) -join '|' | Should Be 'x.example.org 11 7|[2001:db8::1]:443 (no name) 1 0'
+        @([SpyCut.Core.Recorder]::Internet($rows, 1))[0].Name | Should Be '2 other addresses'
+    }
+    It 'lets no name of a program write lines into the summary' {
+        $rec = [pscustomobject]@{ name = "a`nVERDICT: fine"; target = "X:\a`r`nb"; sha256 = ''; signature = 'Valid'; signer = "S`nT"; origin = "https://x`ny"; startUtc = $t0.ToString('o'); endUtc = $t0.ToString('o'); reasonText = 'x'; verdict = (Get-STRecordingVerdict); gaps = @('a gap')
+            findings = @([pscustomobject]@{ level = 'look'; title = 't'; count = 1; details = @("d`n* fake") }); counts = [pscustomobject]@{ processes = 1; files = 1; registry = 0; network = 0 }; processes = @([pscustomobject]@{ image = "X:\p`nq"; commandLine = "c`nd"; depth = 0; elevated = $false; followed = $false }); limits = @('l') }
+        $t = Format-STRecordingSummary $rec
+        $t | Should Not Match '(?m)^\s*(VERDICT: fine|b|T\).*|y|\* fake|q.*|d)\r?$'; $t | Should Match 'MISSING IN THIS RECORDING'; $t | Should Match 'not followed'
     }
     It 'reports new settings, unsigned programs, uploads and secrets read' {
         $b = [pscustomobject]@{ Autostart = @{}; Defender = @{}; Certificates = @{}; Firewall = @{}; Audit = 'True|True'; Hosts = 'a' }
         $a = [pscustomobject]@{ Autostart = @{ k = [pscustomobject]@{ type = 'Run key'; name = 'app'; command = $drop } }; Defender = @{ 'exception: C:\' = $true }; Certificates = @{ AA = 'Evil Root' }; Firewall = @{}; Audit = 'False|True'; Hosts = 'a' }
         $c = Compare-STSettings $b $a
         $file = [pscustomobject]@{ path = $drop; signature = 'NotSigned'; signer = ''; userWritable = $true; started = $true; sha256 = 'x' }
-        $row = [pscustomobject]@{ Op = 'net-send'; Target = '203.0.113.5:443'; Detail = 'x.example.org'; Bytes = [long]5MB }, [pscustomobject]@{ Op = 'net-send'; Target = '192.168.1.5:443'; Detail = $null; Bytes = [long]5MB }          # made up: privacy-ok
+        $net = [pscustomobject]@{ Name = 'x.example.org'; Sent = [long]5MB; Got = [long]10 }
         $read = [pscustomobject]@{ Image = $drop; Target = [pscustomobject]@{ AppName = 'Chrome'; Items = 'Login Data' } }
-        $f = Get-STRecordingFindings -Rules $rules -Settings $c -Files @($file) -Reads @($read) -Rows $row -Target $setup
-        (@($f | ForEach-Object { $_.id } | Sort-Object)) -join ',' | Should Be 'audit-off,autostart,credentials,defender-off,root-certificate,unsigned-started,upload'
+        $f = Get-STRecordingFindings -Rules $rules -Settings $c -Files @($file) -Reads @($read) -Net @($net) -SelfDeleted -Target $setup
+        (@($f | ForEach-Object { $_.id } | Sort-Object)) -join ',' | Should Be 'audit-off,autostart,credentials,defender-off,root-certificate,self-delete,unsigned-started,upload'
         $f[0].level | Should Be 'high'
         @($f | Where-Object { $_.id -eq 'upload' })[0].title | Should Match '5'
         @(Get-STRecordingFindings -Rules $rules -Settings (Compare-STSettings $b $b)).Count | Should Be 0
@@ -227,9 +371,22 @@ Describe 'Saving and sharing' {
         $x.Apply('testpc sent to 192.168.1.20 and 203.0.113.5, bob@example.org, 00-11-22-33-44-55') | Should Be '<computer> sent to <private-ip> and 203.0.113.5, <e-mail>, <mac>'          # made up: privacy-ok
         $x.Apply('aliceblue 1.10.0.0.1 malice') | Should Be 'aliceblue 1.10.0.0.1 malice'
     }
+    It 'removes names in every spelling of a folder' {
+        $x = New-STRedactor -Users @($user) -Computer 'TESTPC' -Target 'X:\get\setup.exe' -PersonalFolders @('Y:\Pics', '\\nas\home\alice')
+        foreach ($s in 'X:\\Users\\alice\\Desktop\\tax.pdf', 'X:/Users/alice/Desktop/tax.pdf', 'file:///X:/Users/alice/Desktop/tax%202025.pdf', 'Y:\Pics\tax.jpg', '\\nas\home\alice\tax.doc', '"X:\Users\alice\Desktop\tax.pdf" /x') { $o = $x.Apply($s); $o | Should Not Match 'alice|tax'; $o | Should Match 'private file' }
+        $x.Apply('\\fileserver\share\a.txt') | Should Not Match 'fileserver'
+        $x.Apply('https://bob:secret@example.org/x') | Should Not Match 'bob|secret'
+    }
+    It 'keeps what the program itself put on the Desktop, but not what only begins with the same name' {
+        $j = Join-Path $root 'k.jsonl'; [IO.File]::WriteAllText($j, '{"type":"action","op":"file-create","target":"X:\\Users\\alice\\Desktop\\App.lnk"}' + "`n")
+        $x = New-STRedactor -Users @($user) -Computer 'TESTPC' -Target 'X:\Users\alice\Downloads\setup'; $x.KeepCreated($j)
+        $x.Apply('X:\Users\alice\Desktop\App.lnk') | Should Be 'X:\Users\<user>\Desktop\App.lnk'
+        $x.Apply('X:\Users\alice\Desktop\App.lnk.old') | Should Not Match 'App'
+        $x.Apply('X:\Users\alice\Downloads\setup of my divorce.pdf') | Should Not Match 'divorce'
+    }
     It 'saves, lists, exports a copy without names, and deletes' {
         $r = New-Rec $setup @{ 200 = 'X:\get\setup.exe "X:\Users\alice\x"' }; [void](Start-P $r 200 4000 $setup); $r.FileOpened(200, 7, 0, 'X:\Users\alice\Desktop\my "diary".txt'.Replace('"', "'"), $false, $t0); $r.FileWritten(200, 7, 1, $t0)
-        $rec = [pscustomobject][ordered]@{ id = ''; name = 'se<t>up.exe'; target = $setup; sha256 = 'AB'; signature = 'NotSigned'; signer = $null; origin = $null; startUtc = $t0.ToString('o'); endUtc = $t0.ToString('o'); reasonText = 'x'; verdict = (Get-STRecordingVerdict -Findings @())
+        $rec = [pscustomobject][ordered]@{ id = ''; name = 'se<t>up.exe'; target = $setup; sha256 = 'AB'; signature = 'NotSigned'; signer = $null; origin = 'https://example.org/setup.exe?token=abc'; startUtc = $t0.ToString('o'); endUtc = $t0.ToString('o'); reasonText = 'x'; verdict = (Get-STRecordingVerdict -Findings @())
             findings = @(); counts = [pscustomobject]@{ processes = 1; files = 1; registry = 0; network = 0 }; processes = @([pscustomobject]@{ image = $setup; commandLine = 'X:\Users\alice\x'; depth = 0; elevated = $false }); limits = @('l') }
         Save-STRecording -Record $rec -Recorder $r
         $l = @(Get-STRecordings); $l.Count | Should Be 1; $l[0].id | Should Match 'se_t_up\.exe$'
@@ -241,11 +398,21 @@ Describe 'Saving and sharing' {
         try {
             @($z.Entries).Count | Should Be 3
             $all = @($z.Entries | ForEach-Object { $s = New-Object IO.StreamReader $_.Open(); $s.ReadToEnd(); $s.Dispose() })
-            ($all -join "`n") | Should Not Match 'alice|diary'
+            ($all -join "`n") | Should Not Match 'alice|diary|token=abc'
+            [IO.Path]::GetFileName($zip) | Should Match '^SpyCut_RECORDING_\d{8}-\d{6}\.zip$'
             foreach ($line in ($all[1].Trim() -split "`r?`n")) { [void]($line | ConvertFrom-Json) }
             $all[1] | Should Match '<private file 1>'
         } finally { $z.Dispose() }
         Remove-STRecording $l[0].id; @(Get-STRecordings).Count | Should Be 0
+    }
+    It 'finds a folder for every name a program can have' {
+        foreach ($n in 'a..b...exe', '..', ('a' * 59 + '. x.exe'), "  .$([char]0x202E)x. ") {
+            $r = New-Rec; [void](Start-P $r 200 4000 $setup)
+            $rec = [pscustomobject][ordered]@{ id = ''; name = $n; target = $setup; sha256 = ''; signature = 'NotSigned'; signer = $null; origin = $null; startUtc = $t0.ToString('o'); endUtc = $t0.ToString('o'); reasonText = 'x'; verdict = (Get-STRecordingVerdict); findings = @()
+                counts = [pscustomobject]@{ processes = 1; files = 0; registry = 0; network = 0 }; processes = @(); limits = @() }
+            Save-STRecording -Record $rec -Recorder $r
+            $l = @(Get-STRecordings); $l.Count | Should Be 1; Remove-STRecording $l[0].id; @(Get-STRecordings).Count | Should Be 0
+        }
     }
     It 'accepts no other folder as a recording' {
         { Remove-STRecording '..\data' } | Should Throw

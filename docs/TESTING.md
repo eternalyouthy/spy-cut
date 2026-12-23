@@ -235,6 +235,9 @@ Playwright or Puppeteer script; use two Chrome profiles.
 5. Restart Windows while recording: Windows shows "SpyCut is saving the recording", then restarts; the recording is in the list.
 6. Close the window while recording: it asks. **Save a copy to share**: no name of yours in the ZIP.
 7. In Armed mode, record a simulator that reads passwords (section 2): it is stopped, the network is cut, the Network page shows it, and the verdict is red.
+8. An installer that opens a web page at the end: the browser is listed as "not followed", and nothing you do in it afterwards is in `events.jsonl`. Start the app from its new icon: "opened from the desktop", not yellow.
+9. A `.ps1` that contains only `exit`, several times: either it is recorded, or the window says that it had ended before SpyCut could follow it. Never "was not started".
+10. Record, minimize the window, trigger an alert (section 2): the icon next to the clock stays red until the window is in front again.
 
 ## 4. Exfiltration race
 

@@ -1,5 +1,5 @@
 {
-  "_comment": "What counts as suspicious in a recording of a program (Recording.psm1). level: high = malware does this, installers hardly ever; look = both do. ops: see docs/RECORDING.md. match: regular expression, compared with the target (for \"start\": program and command line). except: not if this fits. notBy: not if this program did it.",
+  "_comment": "What counts as suspicious in a recording of a program (Recording.psm1). level: high = malware does this, installers hardly ever; look = both do. ops: see docs/RECORDING.md. match: regular expression, compared with the target (for \"start\": program and command line). except: not if this fits. notBy: not if this program did it. when: replaces-component = only if the whole PC has a component of that number already.",
   "schemaVersion": 1,
   "rules": [
     {
@@ -38,6 +38,34 @@
       ],
       "match": "\\\\Windows NT\\\\CurrentVersion\\\\(Winlogon\\\\(Shell|Userinit|Taskman)|Windows\\\\(AppInit_DLLs|LoadAppInit_DLLs|Load|Run))$|\\\\Control\\\\Lsa\\\\(Authentication Packages|Security Packages|Notification Packages)$|\\\\Session Manager\\\\(BootExecute|AppCertDlls\\\\.+)$",
       "title": "Hooked itself into the start of Windows or of every program"
+    },
+    {
+      "id": "policy-run",
+      "level": "high",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Policies\\\\Explorer\\\\Run\\\\[^\\\\]+$",
+      "title": "Starts with Windows from a place that Task Manager does not show"
+    },
+    {
+      "id": "start-hook",
+      "level": "look",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "\\\\Active Setup\\\\Installed Components\\\\[^\\\\]+\\\\StubPath$|\\\\Command Processor\\\\AutoRun$|\\\\Environment\\\\UserInitMprLogonScript$",
+      "title": "Runs by itself when somebody signs in or opens a command window"
+    },
+    {
+      "id": "component-hijack",
+      "level": "look",
+      "ops": [
+        "reg-set"
+      ],
+      "match": "^HKU\\\\[^\\\\]+(_Classes|\\\\Software\\\\Classes)\\\\(WOW6432Node\\\\)?CLSID\\\\\\{[^\\\\]+\\\\(InprocServer32|LocalServer32)\\\\\\(Default\\)$",
+      "when": "replaces-component",
+      "title": "Put itself in place of a component that other programs load"
     },
     {
       "id": "program-hijack",

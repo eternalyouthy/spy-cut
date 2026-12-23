@@ -50,6 +50,8 @@ function Get-STLowKey {
     $img = if ($d -and $d.Image) { $d.Image } else { $Item.Event.ProcessName }
     $app = if ($d -and $d.Target) { $d.Target.AppName } else { '' }
     $kind = if ([string]$Item.Type -like 'browser-*') { "|$($Item.Type)" } else { '' }
+    # A quiet finding (anybody can forge event 257) must not use up the day's one message box of a serious one.
+    if ($kind -and $d -and $d.Browser -and [string]$d.Browser.Level -eq 'Quiet') { $kind += '|quiet' }
     return "low|$(([string]$img).ToLowerInvariant())|$app$kind"
 }
 
@@ -583,9 +585,12 @@ function Get-STLeakText {
 function Get-STAutostartEntries {
     <#
         Every autostart entry of this PC, read-only: Run/RunOnce (machine + loaded user hives), services, Startup
-        folders, scheduled tasks, WMI command-line consumers. SpyCut's own tasks are left out.
+        folders, scheduled tasks, WMI command-line and script consumers. SpyCut's own tasks are left out.
         { type; location; name; command; file } - file: the file itself for a Startup folder entry, else $null.
+        -Failed: receives the types whose list could not be read, so that a comparison does not take "unknown" for "none".
     #>
+    param([Collections.Generic.List[string]]$Failed)
+    $unread = { param($Type) if ($null -ne $Failed -and -not $Failed.Contains($Type)) { $Failed.Add($Type) } }
     $out = New-Object System.Collections.Generic.List[object]
     # SpyCut's own tasks (and the field-test tool's) run scripts from these admin-only folders: never "remove them".
     $own = @()
@@ -596,9 +601,9 @@ function Get-STAutostartEntries {
         $out.Add([pscustomobject][ordered]@{ type = $Type; location = $Where; name = $Entry; command = $Cmd; file = $(if ($File) { $File } else { $null }) })
     }
 
-    $runKeys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    $runKeys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run'
     $hives = @(@{ Root = [Microsoft.Win32.Registry]::LocalMachine; Label = 'HKLM' })
-    try { foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { if ($sid -match '^S-1-(5-21|12-1)-[\d-]+$') { $hives += @{ Root = [Microsoft.Win32.Registry]::Users.OpenSubKey($sid); Label = "HKU\$sid" } } } } catch { }
+    try { foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) { if ($sid -match '^S-1-(5-21|12-1)-[\d-]+$') { $hives += @{ Root = [Microsoft.Win32.Registry]::Users.OpenSubKey($sid); Label = "HKU\$sid" } } } } catch { & $unread 'Run key' }
     try {
         foreach ($h in $hives) {
             if (-not $h.Root) { continue }
@@ -607,7 +612,7 @@ function Get-STAutostartEntries {
                     $k = $h.Root.OpenSubKey($rk); if (-not $k) { continue }
                     foreach ($v in $k.GetValueNames()) { Add 'Run key' "$($h.Label)\$rk" $v ([string]$k.GetValue($v)) }
                     $k.Close()
-                } catch { }
+                } catch { & $unread 'Run key' }
             }
         }
     } finally { foreach ($h in $hives) { if ($h.Label -ne 'HKLM' -and $h.Root) { try { $h.Root.Close() } catch { } } } }
@@ -619,18 +624,19 @@ function Get-STAutostartEntries {
             Add 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c
         }
         $svc.Close()
-    } catch { }
+    } catch { & $unread 'Service' }
     $startups = @([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonStartup))
     try {
         foreach ($u in Get-STUserProfiles) {
             $ad = if ($u.HiveLoaded) { (Get-STUserFolders -User $u).AppData } else { Join-Path $u.ProfilePath 'AppData\Roaming' }
             $startups += Join-Path $ad 'Microsoft\Windows\Start Menu\Programs\Startup'
         }
-    } catch { }
+    } catch { & $unread 'Startup folder' }
     $shell = $null; try { $shell = New-Object -ComObject WScript.Shell } catch { }
     foreach ($dir in ($startups | Where-Object { $_ } | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
-        foreach ($f in Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue) {
+        $files = @(); try { $files = @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction Stop) } catch { & $unread 'Startup folder' }
+        foreach ($f in $files) {
             $text = $null
             if ($f.Extension -ieq '.lnk' -and $shell) { try { $l = $shell.CreateShortcut($f.FullName); $text = "$($l.TargetPath) $($l.Arguments)" } catch { } }
             elseif ($f.Length -lt 64KB) { try { $text = [IO.File]::ReadAllText($f.FullName) } catch { } }
@@ -649,15 +655,18 @@ function Get-STAutostartEntries {
                         if ($a.Type -ne 0) { continue }
                         Add 'Scheduled task' $fo.Path $t.Path "$($a.Path) $($a.Arguments)"
                     }
-                } catch { }
+                } catch { }          # a task that is being deleted
             }
         }
-    } catch { }
+    } catch { & $unread 'Scheduled task' }
     try {
         foreach ($c in @(Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer -ErrorAction Stop)) {
             Add 'WMI subscription' 'root\subscription' $c.Name "$($c.ExecutablePath) $($c.CommandLineTemplate)"
         }
-    } catch { }
+        foreach ($c in @(Get-CimInstance -Namespace root\subscription -ClassName ActiveScriptEventConsumer -ErrorAction Stop)) {
+            Add 'WMI subscription' 'root\subscription' $c.Name "$($c.ScriptFileName) $($c.ScriptText)"
+        }
+    } catch { & $unread 'WMI subscription' }
     return $out.ToArray()
 }
 
@@ -693,16 +702,15 @@ function Test-STSharedImage {
 function Get-STCommandLineFiles {
     <#
         Existing files named by absolute local path on a command line (the script an interpreter ran).
-        The command line is untrusted: it is only split into tokens and each token tested with
-        File.Exists; nothing is executed or expanded. UNC paths are skipped (no network access).
+        The command line is untrusted: it is only split into words (Policy.PathsOn) and each tested with
+        File.Exists; nothing is executed or expanded. UNC paths are skipped (no network access), and a
+        relative name is not found: the folder it was meant from is not known any more.
     #>
     param([string]$CommandLine, [string]$Image)
     $out = @()
     if (-not $CommandLine) { return $out }
-    foreach ($m in [regex]::Matches($CommandLine, '"([^"]+)"|(\S+)')) {
-        $t = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
-        $t = $t -replace '^[-/][A-Za-z]+:(?=[A-Za-z]:\\)', ''          # -File:C:\x.ps1, /script:C:\x.js
-        if ($t.Length -lt 4 -or $t -notmatch '^[A-Za-z]:\\' -or $t.IndexOfAny([IO.Path]::GetInvalidPathChars()) -ge 0) { continue }
+    foreach ($t in [SpyCut.Core.Policy]::PathsOn($CommandLine)) {
+        if ($t.IndexOfAny([IO.Path]::GetInvalidPathChars()) -ge 0) { continue }
         if ($Image -and $t -ieq $Image) { continue }
         try { if ([IO.File]::Exists($t) -and $out -notcontains $t) { $out += $t } } catch { }
     }
@@ -746,7 +754,8 @@ function Invoke-STIncidentFileFacts {
     $p = $Incident.process; $img = $p.image
     $errs = @()
     try {
-        if ($img -and [IO.File]::Exists($img)) {
+        if ($img -and -not [SpyCut.Core.Policy]::IsLocalPath($img)) { $p.signature = 'not checked (not on a drive of this PC)' }      # a name out of an event: never reach for a server
+        elseif ($img -and [IO.File]::Exists($img)) {
             $fi = New-Object IO.FileInfo $img
             $p.size = $fi.Length; $p.fileCreatedUtc = $fi.CreationTimeUtc.ToString('o')
             $r = [SpyCut.Core.Authenticode]::Verify($img)

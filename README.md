@@ -314,7 +314,7 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   uninstall.
 * **Status icon** `app\bin\SpyCut.Tray.exe`, compiled locally from `src\Tray\Tray.cs`. The watcher starts it with the rights of each logged-on user. It reads
   `%ProgramData%\SpyCut\status.json` (a light and a sentence, readable by all users) and on Windows 11 sets `IsPromoted` for its own icon under
-  `HKCU\Control Panel\NotifyIconSettings`, so that it stays visible.
+  `HKCU\Control Panel\NotifyIconSettings`, so that it stays visible (uninstalling removes it).
 * **Scheduled tasks** in the folder `\SpyCut`, all running as SYSTEM:
   * `Watcher`: at boot, restarted on failure;
   * `Watchdog`: every 5 minutes;
@@ -497,7 +497,8 @@ hosts file. At the end you get a verdict and the reasons for it, from fixed rule
 
 * **It ends** when you press Stop, 5 minutes after the program and all it started are gone, or after 15, 30 or 60 minutes. If the installer restarts the PC, SpyCut saves first.
   A power cut loses the recording.
-* **Only this program**, not the whole PC, and never contents of files or traffic. Repeated actions are counted in one line, so it stays small: a program that wrote 20,000
+* **If something is missing** (Windows dropped events, a log was overwritten), the result says what, and is not green.
+* **Only this program**, not the whole PC, and never contents of files or traffic. If it opens your browser or a folder window, that is noted, but what you do in there is not recorded. Repeated actions are counted in one line, so it stays small: a program that wrote 20,000
   files gave 5 MB and cost 0.4 s of processor time (Windows Sandbox).
 * **It stays on your PC**, in `%ProgramData%\SpyCut\recordings` (administrators only), until you delete it. **Save a copy to share** puts a ZIP into your `SpyCut reports` folder, in
   which user and computer names, account numbers, private addresses, e-mail addresses and the names of your own files are replaced. Look through it before you publish it.

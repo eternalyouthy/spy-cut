@@ -307,12 +307,17 @@ try {
 
 # 6a. the window ended without closing its recording (killed): the trace would go on for nobody
 try {
-    $m = $null
+    # Not the mutex of the window: any program can create one of that name (D70). The mark is in a folder only administrators can write to.
     if ([SpyCut.Core.RecordTrace]::Query([SpyCut.Core.RecordTrace]::DefaultSessionName) -eq 0) {
-        if ([Threading.Mutex]::TryOpenExisting('Global\SpyCut.RestoreUI', [ref]$m)) { $m.Dispose() }
-        else { [void][SpyCut.Core.RecordTrace]::StopSession([SpyCut.Core.RecordTrace]::DefaultSessionName); Note 'an abandoned recording was stopped' }
+        $mark = Join-Path $paths.Data 'recording.json'; $by = $null
+        try { $by = Read-STJson $mark } catch { }
+        if (-not (Test-STInstallerAlive $by)) {
+            [void][SpyCut.Core.RecordTrace]::StopSession([SpyCut.Core.RecordTrace]::DefaultSessionName)
+            try { [IO.File]::Delete($mark) } catch { }
+            Note 'an abandoned recording was stopped'
+        }
     }
-} catch [UnauthorizedAccessException] { } catch { Note "recording check failed: $_" }
+} catch { Note "recording check failed: $_" }
 
 # 7. do the signs of this run and the last half hour add up? (the alerts of the liveness check have asked already)
 try { if (-not $tampered) { [void](Send-STTamperLockdown -Config $cfg) } } catch { Note "tamper check failed: $_" }

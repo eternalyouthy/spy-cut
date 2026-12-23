@@ -73,6 +73,11 @@ Describe 'What a start of a browser means (pure)' {
         Judge Real '--headless' | Should Be 'Low'
         Judge Real '--load-extension=X:\e' Suspicious | Should Be 'High'
         Judge Real '--no-sandbox' Suspicious | Should Be 'None'
+        Judge Real '--headless --print-to-pdf=X:\a.pdf' Suspicious | Should Be 'Low'             # a small tool that makes a PDF
+        Judge Real '--headless --screenshot' Suspicious | Should Be 'Low'
+        Judge Real '--headless --print-to-pdf=X:\a.pdf --remote-debugging-port=1' Suspicious | Should Be 'High'
+        Judge Real '--headless --print-to-pdf=X:\a.pdf --load-extension=X:\e' Suspicious | Should Be 'High'
+        Judge Copy '--headless --print-to-pdf=X:\a.pdf' | Should Be 'High'
     }
     It 'rates who connects to the debugging port' {
         [string]$W::JudgeClient($K::Suspicious, $true) | Should Be 'High'
@@ -107,6 +112,19 @@ Describe 'Whose profile a browser opens (synthetic profiles)' {
         Place "--user-data-dir=$(Join-Path $TestDrive 'nothing here')".Replace(' here', '') | Should Match '^Throwaway'
         Place '--user-data-dir=sub\folder' | Should Match '^Unknown'
         Place '--user-data-dir=\\server\share\p' | Should Match '^Unknown'                        # never opened
+    }
+    It 'does not take a profile it cannot read for a throwaway' {
+        $locked = New-Profile (Join-Path $TestDrive 'Temp\locked') (New-Key 1)
+        $h = [IO.File]::Open((Join-Path $locked 'Local State'), 'Open', 'Read', 'None')
+        try { Place "`"--user-data-dir=$locked`"" | Should Match '^Unknown' } finally { $h.Dispose() }
+        Place "`"--user-data-dir=$locked`"" | Should Match '^Copy'
+        $big = New-Profile (Join-Path $TestDrive 'Temp\big') (New-Key 1); $s = [IO.File]::OpenWrite((Join-Path $big 'Local State')); $s.SetLength(200MB); $s.Dispose()
+        Place "`"--user-data-dir=$big`"" | Should Match '^Unknown'
+        $free = @('Q', 'R', 'V', 'W', 'Y' | Where-Object { -not [IO.Directory]::Exists("${_}:\") })[0]
+        Place "--user-data-dir=${free}:\p" | Should Match '^Unknown'                                     # a drive only that user sees
+        $h = [IO.File]::Open((Join-Path $real 'Local State'), 'Open', 'Read', 'None'); (Get-Item -LiteralPath (Join-Path $real 'Local State')).LastWriteTimeUtc | Out-Null
+        try { $w2 = New-Object SpyCut.Core.BrowserWatch; $w2.AddApp('chrome', $sid, 'Google Chrome', 'chromium', @($real), @('chrome.exe')); $d = $null; $o = $null; $pl = $false
+            [string]$w2.Locate($app, $W::Parse("chrome.exe `"--user-data-dir=$own`"", $false), $false, [ref]$d, [ref]$o, [ref]$pl) | Should Be 'Unknown' } finally { $h.Dispose() }
     }
     It 'sees through another spelling, a junction, and another browser on the same profile' {
         Place "`"--user-data-dir=$real\Default\..`"" | Should Be 'Real|False'
@@ -221,6 +239,29 @@ Describe 'A browser start through the pump, the responder and the report (Test m
         $f.Text | Should Match 'made up'
         $w.KeyRefused('Brave-Browser', 'something else', $null, [datetime]::UtcNow, $false, $null, $filter) | Should Be $null
     }
+    It 'opens nothing on a server because an event names it' {
+        $w = $pump.Browsers; $sw = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($p in '\\192.0.2.1\share\a.exe', '\\?\UNC\192.0.2.1\share\a.exe', '//192.0.2.1/share/a.exe') {          # made up: privacy-ok
+            [string]$w.KindOf($p, $true, $filter) | Should Be 'Unknown'
+            [string]$w.KeyRefused('Brave-Browser', "Failed to authenticate caller process: $p", $p, [datetime]::UtcNow, $false, $null, $filter).Level | Should Be 'Quiet'
+        }
+        $sw.ElapsedMilliseconds | Should BeLessThan 2000
+        foreach ($p in '\\?\C:\a.exe', '\\server\a.exe', 'a.exe', '\a.exe', 'C:a.exe', '', $null) { [SpyCut.Core.Policy]::IsLocalPath($p) | Should Be $false }
+        [SpyCut.Core.Policy]::IsLocalPath('C:\a.exe') | Should Be $true
+    }
+    It 'knows whose browser is open: another user''s takes over nothing' {
+        $w = New-Object SpyCut.Core.BrowserWatch; $w.SystemRoot = $win; $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'; $real2 = New-Profile (Join-Path $TestDrive 'B2\User Data') (New-Key 7)
+        $w.AddApp('brave', $sid, 'Brave (alice)', 'chromium', @($real), @('chrome.exe')); $w.AddApp('brave', $other, 'Brave (bob)', 'chromium', @($real2), @('chrome.exe'))
+        $b = Start-Process -FilePath $chrome -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru; $c = Start-Process -FilePath $chrome -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 300
+            $go = { param($p, $s, $cmd) $e = New-Object SpyCut.Core.RawEvent; $e.NewProcessId = $p; $e.NewProcessName = $chrome; $e.CommandLine = "chrome.exe $cmd"; $e.TimeUtc = [datetime]::UtcNow; $e.SubjectSid = $s; $e.ParentProcessName = "$win\explorer.exe"; $w.CheckLaunch($e, $null, $filter) }
+            & $go $b.Id $other '' | Should Be $null
+            [string](& $go $c.Id $sid '--remote-debugging-port=9222').Level | Should Be 'High'          # bob's browser is open, alice's is not
+            & $go $b.Id $sid '' | Should Be $null
+            [string](& $go $c.Id $sid '--remote-debugging-port=9222').Level | Should Be 'Low'
+        } finally { foreach ($q in $b, $c) { try { $q.Kill() } catch { } } }
+    }
     It 'notes a browser that was closed just before the read' {
         $w = New-Object SpyCut.Core.BrowserWatch; $w.SystemRoot = $win; [void](Set-STBrowserApps -Watch $w -Config $cfg)
         $b = Start-Process -FilePath $chrome -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
@@ -251,6 +292,12 @@ Describe 'Reports about browsers' {
         $i = Add-STIncidentItem -Item (New-Low 'X:\ud\Default\Login Data' 501) -Mode Test
         Test-STBrowserBoxDue $i | Should Be $true
         Format-STIncidentText $i | Should Match 'importing from Chrome'
+    }
+    It 'does not let a finding anybody can forge use up the message box of a real one' {
+        $mk = { param($Level, $Id) $i = New-Low 'X:\ud\Local State' $Id; $i.Type = 'browser-key'; $i.Decision.Browser = New-Object SpyCut.Core.BrowserFinding; $i.Decision.Browser.Level = $Level; $i }
+        $key = { param($i) & (Get-Module Response) { param($x) Get-STLowKey $x } $i }
+        $q = & $key (& $mk 'Quiet' 601); $l = & $key (& $mk 'Low' 602)
+        $q | Should Not Be $l; $q | Should Be (& $key (& $mk 'Quiet' 603))
     }
     It 'offers the launcher, never the browser, as a false positive' {
         $id = 'SpyCut_ALERT_20260101-100000'

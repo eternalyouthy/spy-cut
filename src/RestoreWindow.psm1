@@ -13,7 +13,7 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
-foreach ($m in 'Common', 'Restore', 'Learning', 'ReviewDialog', 'RestoreActions') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }
+foreach ($m in 'Common', 'Response', 'Restore', 'Learning', 'ReviewDialog', 'RestoreActions') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }
 
 class STAlertRow { [int]$Index; [string]$When; [string]$Level; [string]$Verdict; [string]$Title }
 class STRecordRow { [int]$Index; [string]$Name; [string]$When; [string]$Level; [string]$Verdict; [string]$Title }
@@ -22,7 +22,7 @@ class STFileRow { [string]$Name; [string]$Path; [string]$Signature; [string]$Sha
 $script:W = $null                       # the window being shown
 $script:LearnDays = 3, 7, 14            # the only lengths offered
 # What the window asks for -> the function that does it (RestoreActions.psm1, Learning.psm1).
-$script:Work = @{ Load = 'Get-STRestoreData'; Restore = 'Invoke-STWindowRestore'; Keep = 'Invoke-STKeepOffline'; Case = 'Get-STFalsePositiveCase'; Trust = 'Invoke-STFalsePositive'
+$script:Work = @{ Load = 'Get-STRestoreData'; Seen = 'Set-STAlertsSeen'; Restore = 'Invoke-STWindowRestore'; Keep = 'Invoke-STKeepOffline'; Case = 'Get-STFalsePositiveCase'; Trust = 'Invoke-STFalsePositive'
                   Days = 'Set-STLearningDays'; Rows = 'Get-STLearningReview'; Review = 'Invoke-STReviewDecision'; Open = 'Open-STReport'; Theme = 'Save-STWindowTheme'; Link = 'Open-STLink'
                   RecordList = 'Get-STRecordings'; RecordStart = 'Start-STRecording'; RecordEnd = 'Complete-STRecording'; RecordShare = 'Export-STRecording'; RecordOpen = 'Open-STRecordingSummary'; RecordShow = 'Start-STByExplorer'; RecordDelete = 'Remove-STRecording' }
 # Shown before every recording and after it (Recording.psm1 writes its own list into the summary).
@@ -55,7 +55,7 @@ function New-STRestoreWindow {
         Alert = $null; DefaultAlert = -1; Opened = $false; Review = $null; Filling = $false
         Working = $false; Busy = $false; CloseAfter = $false; Sheet = $null; Reply = 'no'; Frame = $null; Poll = $null; Job = $null
         Shell = $null; Starting = $null; Local = $false; FocusBefore = $null
-        RecFile = $null; Rec = $null; RecTimer = $null; RecGuard = $null; RecShown = $null; RecEnding = $false; Recordings = $null; Newest = ''
+        RecFile = $null; Rec = $null; RecTimer = $null; RecGuard = $null; RecShown = $null; RecEnding = $false; Recordings = $null; Newest = ''; Unseen = $false
     }
     if ($Start) { Start-Background }
     $w = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RestoreWindow.xaml')))
@@ -110,9 +110,10 @@ function Show-STRestoreWindow {
     <# Shows the window, then puts the data in it (the window is there at once; reading takes a moment). Returns when it is closed. #>
     $w = $script:W.Window
     $w.Topmost = $true          # once in front of whatever is open
-    $w.add_ContentRendered({ Invoke-Safely { Invoke-Reload; $script:W.Window.Topmost = $false; [void]$script:W.Window.Activate()
+    $w.add_ContentRendered({ Invoke-Safely { Invoke-Reload -Seen; $script:W.Window.Topmost = $false; [void]$script:W.Window.Activate()
         # after the activation is through: Windows gives the focus to the first tab otherwise
         [void]$script:W.Window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ if (-not $script:W.Working) { Set-FirstFocus } }) } })
+    $w.add_Activated({ Update-Seen })
     try { [void]$w.ShowDialog() } finally { if ($script:W.RecTimer) { $script:W.RecTimer.Stop() }; if ($script:W.Rec) { $script:W.Rec.Dispose() }; if ($script:W.Shell) { try { $script:W.Shell.Dispose() } catch { } } }
 }
 
@@ -532,6 +533,7 @@ function Start-Background {
             Import-Module (Join-Path $Src 'Learning.psm1') -DisableNameChecking
             Import-Module (Join-Path $Src 'RestoreActions.psm1') -DisableNameChecking
             Import-Module (Join-Path $Src 'Recording.psm1') -DisableNameChecking
+            Import-Module (Join-Path $Src 'Tray.psm1') -DisableNameChecking
             Initialize-STRestoreActions -InstallRoot $Root
             Get-STRestoreData }).AddArgument($PSScriptRoot).AddArgument($script:W.InstallRoot)
         $script:W.Starting = [pscustomobject]@{ Shell = $ps; Async = $ps.BeginInvoke() }
@@ -568,7 +570,7 @@ function Invoke-Work {
             try { $first = Receive-Pipeline $s.Shell $s.Async; if ($Name -eq 'Load') { return $first } } catch { Write-STLog WARN "restore window: background runspace not usable: $($_.Exception.Message)"; $script:W.Shell = $null }
         }
         if ($Here -or -not $script:W.Shell) {
-            if (-not $script:W.Local) { foreach ($m in 'RestoreActions', 'Recording') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }; Initialize-STRestoreActions -InstallRoot $script:W.InstallRoot; $script:W.Local = $true }
+            if (-not $script:W.Local) { foreach ($m in 'RestoreActions', 'Recording', 'Tray') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }; Initialize-STRestoreActions -InstallRoot $script:W.InstallRoot; $script:W.Local = $true }
             return (& $script:Work[$Name] @With)
         }
         $ps = [PowerShell]::Create(); $ps.Runspace = $script:W.Shell
@@ -591,7 +593,27 @@ function Invoke-Safely([scriptblock]$Action) {
     if ($script:W.CloseAfter) { $script:W.Window.Close() }
 }
 
-function Invoke-Reload([string]$Text) { Update-STWindowData (@(Invoke-Work 'Load' -Text $Text)[0]) }
+function Invoke-Reload([string]$Text, [switch]$Seen) {
+    # Only what the user can have looked at counts as seen: not a reload behind other windows.
+    $see = [bool]($Seen -or $script:W.Window.IsActive)
+    $script:W.Newest = Get-NewestAlert; $script:W.Unseen = $true
+    Update-STWindowData (@(Invoke-Work 'Load' -Text $Text)[0])
+    if ($see) { Confirm-Seen }
+}
+
+function Confirm-Seen {
+    <# The icon next to the clock need not be red any more for the alerts this window shows. #>
+    $script:W.Unseen = $false
+    $utc = Get-Prop $script:W.Data 'ReadUtc'
+    if ($utc) { [void](Invoke-Work 'Seen' @{ Utc = $utc }) }
+}
+
+function Update-Seen {
+    <# The window came to the front: show what is new, and take it for seen. #>
+    if ($script:W.Working -or $script:W.Sheet -or -not $script:W.Data) { return }
+    if ((Get-NewestAlert) -ne $script:W.Newest) { Invoke-Safely { Invoke-Reload -Seen } }
+    elseif ($script:W.Unseen) { Invoke-Safely { Confirm-Seen } }
+}
 function Get-AlertId { if ($script:W.Alert) { return [string]$script:W.Alert.id }; return '' }
 
 # ------------------------------------------------------------------ actions
@@ -769,7 +791,7 @@ function Start-Record([switch]$Wait) {
     $t.add_Tick({ param($s, $e) $s.Tag = $s.Tag + 1; Step-Record ([int]$s.Tag) }); $t.Start(); $script:W.RecTimer = $t
 }
 
-function Get-NewestAlert { try { return [string](@([IO.Directory]::GetFiles((Get-STPaths).Reports, '*.json') | Sort-Object -Descending)[0]) } catch { return '' } }
+function Get-NewestAlert { try { return [string](@([IO.Directory]::GetFiles((Get-STPaths).Reports, 'SpyCut_ALERT_*.txt') | Sort-Object -Descending)[0]) } catch { return '' } }
 
 function Step-Record([int]$N) {
     <# Twice a second while recording. #>
@@ -783,7 +805,7 @@ function Step-Record([int]$N) {
     (Get-El 'RecLamp').Opacity = if ($N % 2) { 1 } else { 0.35 }
     if ($N % 6 -eq 0 -and -not $script:W.Working) {          # the tripwire may strike meanwhile: the other pages have to show it
         $new = Get-NewestAlert
-        if ($new -ne $script:W.Newest) { $script:W.Newest = $new; Invoke-Safely { Invoke-Reload } }
+        if ($new -ne $script:W.Newest) { Invoke-Safely { Invoke-Reload } }
     }
 }
 
@@ -827,20 +849,24 @@ function Show-Record($Record) {
     $script:W.RecShown = $Record; $v = $Record.verdict
     Set-Colour (Get-El 'RecDot') ([Windows.Shapes.Shape]::FillProperty) $(switch ([string]$v.Level) { 'red' { 'Err' } 'green' { 'Ok' } default { 'Warn' } })
     (Get-El 'RecTitle').Text = [string]$v.Title; (Get-El 'RecText').Text = [string]$v.Text
-    $sig = if ($Record.signature -eq 'Valid') { "signed by $(ConvertTo-STDisplayText $Record.signer 80)" } else { 'not signed' }
-    (Get-El 'RecFacts').Text = "$(ConvertTo-STDisplayText $Record.name 100), $sig. Recorded $(Format-Local $Record.startUtc) for $(Format-Clock ([datetime]::Parse([string]$Record.endUtc, $null, 'RoundtripKind') - [datetime]::Parse([string]$Record.startUtc, $null, 'RoundtripKind')).TotalSeconds) min. $(ConvertTo-STDisplayText $Record.reasonText 300)"
+    # What the recorded program chose stays on one line each: it must not be able to write findings of its own.
+    $sig = switch ([string]$Record.signature) { 'Valid' { "signed by $(Format-STOneLine ([string]$Record.signer) 80)" } 'NotSigned' { 'not signed' } 'unknown' { 'signature not known (the file is gone)' } default { 'not validly signed' } }
+    (Get-El 'RecFacts').Text = "$(Format-STOneLine ([string]$Record.name) 100), $sig. Recorded $(Format-Local $Record.startUtc) for $(Format-Clock ([datetime]::Parse([string]$Record.endUtc, $null, 'RoundtripKind') - [datetime]::Parse([string]$Record.startUtc, $null, 'RoundtripKind')).TotalSeconds) min. $(ConvertTo-STDisplayText $Record.reasonText 300)"
     $box = Get-El 'RecFindings'; $box.Children.Clear()
     foreach ($g in @(@('high', 'WHAT MALWARE DOES', 'Err'), @('look', 'HAVE A LOOK', 'Warn'), @('info', 'FOR INFORMATION', 'Muted'))) {
         $f = @($Record.findings | Where-Object { $_ -and $_.level -eq $g[0] }); if (-not $f.Count) { continue }
         $h = New-Object Windows.Controls.TextBlock; Set-Look $h 'H2'; $h.Text = $g[1]; $h.Margin = New-Object Windows.Thickness 0, 20, 0, 0; Set-Colour $h ([Windows.Controls.TextBlock]::ForegroundProperty) $g[2]; [void]$box.Children.Add($h)
         foreach ($x in $f) {
-            $t = New-Object Windows.Controls.TextBlock; Set-Look $t 'T'; $t.Text = ConvertTo-STDisplayText $x.title 200; $t.Margin = New-Object Windows.Thickness 0, 10, 0, 0; [void]$box.Children.Add($t)
-            $lines = @($x.details | Where-Object { $_ } | Select-Object -First 5 | ForEach-Object { ConvertTo-STDisplayText $_ 220 })
+            $t = New-Object Windows.Controls.TextBlock; Set-Look $t 'T'; $t.Text = Format-STOneLine ([string]$x.title) 200; $t.Margin = New-Object Windows.Thickness 0, 10, 0, 0; [void]$box.Children.Add($t)
+            $lines = @($x.details | Where-Object { $_ } | Select-Object -First 5 | ForEach-Object { Format-STOneLine ([string]$_) 220 })
             if (-not $lines.Count) { continue }
             if ($x.count -gt $lines.Count) { $lines += "... and $($x.count - $lines.Count) more, see the full summary" }
             $d = New-Object Windows.Controls.TextBlock; Set-Look $d 'D'; $d.Margin = New-Object Windows.Thickness 0, 3, 0, 0; $d.LineHeight = 19; $d.Text = $lines -join "`n"; [void]$box.Children.Add($d)
         }
     }
+    $gap = Get-El 'RecGaps'; $gap.Children.Clear(); $gaps = @(Get-Prop $Record 'gaps' @() | Where-Object { $_ })
+    foreach ($x in $gaps) { [void]$gap.Children.Add((New-Bullet (Format-STOneLine ([string]$x) 600))) }
+    Set-Shown (Get-El 'RecGapBox') ([bool]$gaps.Count)
     $lim = Get-El 'RecLimits'; $lim.Children.Clear(); foreach ($x in @($Record.limits)) { [void]$lim.Children.Add((New-Bullet (ConvertTo-STDisplayText $x 400))) }
     Set-RecordView 'Result'
 }
@@ -853,7 +879,7 @@ function Invoke-RecordShare {
 }
 
 function Invoke-RecordDelete {
-    $a = Read-Sheet @{ Kind = 'Ask'; Title = 'Delete this recording?'; Text = 'It cannot be brought back. The program itself stays installed.'; Yes = 'Delete'; No = 'Cancel' }
+    $a = Read-Sheet @{ Kind = 'Ask'; Title = 'Delete this recording?'; Text = 'It cannot be brought back. The program itself stays installed. If you saved a copy to share, that one stays in the folder "SpyCut reports" until you delete it.'; Yes = 'Delete'; No = 'Cancel' }
     if ($a -ne 'yes') { return }
     [void](Invoke-Work 'RecordDelete' @{ Id = [string]$script:W.RecShown.id }); $script:W.RecShown = $null
     Set-RecordView 'Idle'; Update-RecordList

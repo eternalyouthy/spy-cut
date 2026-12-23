@@ -1596,8 +1596,8 @@ first. Other Chromium builds do not have that check. The watcher therefore judge
 | Profile | How it is recognised | Response |
 |---|---|---|
 | a copy of the user's | its `Local State` holds the same encryption key | full, with any suspicious switch or an unsigned launcher; a plain start is only counted |
-| the real one | the folder SpyCut found at install, also through a junction or another name | debugging: full if this browser obeys the switch or the launcher is unsigned, otherwise a report. `--headless` or `--load-extension` alone: full for an unsigned launcher, otherwise a report |
-| not checkable (a network folder) | its files are never opened | debugging: full for an unsigned launcher, otherwise a report |
+| the real one | the folder SpyCut found at install, also through a junction or another name | debugging: full if this browser obeys the switch or the launcher is unsigned, otherwise a report. `--headless` or `--load-extension` alone: full for an unsigned launcher, otherwise a report; only a report if the page is just printed (D70) |
+| not checkable | a network folder (its files are never opened), or a `Local State` that cannot be read (D70) | debugging: full for an unsigned launcher, otherwise a report |
 | a throwaway | a key of its own, or none | counted only |
 
 * **The key decides, not the folder.** The plan was to treat every debugged profile outside the real folder as serious. But a profile with a
@@ -1628,7 +1628,7 @@ Known gaps: debugging switched on inside a running browser without a TCP port (a
 
 A script host (PowerShell, `wscript`, `python`, `node`, ...) is signed and stays. The script it ran is what must not run again. The first file on its
 command line that exists, has a script file type and lies in a user-writable folder is moved to quarantine, with the same rules as a program. The command line is
-only read, never run. A script can be given back in the Restore window; that does **not** make the host trusted, because then every script would be.
+only read, never run. Known gap: a script named without its folder is not found, because the folder it was started from is not known any more. A script can be given back in the Restore window; that does **not** make the host trusted, because then every script would be.
 
 `install.ps1 -DeveloperMode` (off by default, kept on updates, off with `-DeveloperMode:$false`) is for people who
 debug their own browser profile at work: that becomes a report at most, and a port or a signed tool connecting to it is not mentioned. A copied profile and unsigned programs are answered in this mode, too.
@@ -1644,7 +1644,7 @@ when passwords or cookies are read as well. A box about nothing teaches people t
 opens the window after an alert.
 
 * **Green / yellow / red.** Green needs a working self-test (D62), not only a running process. Yellow: test mode, learning finished, sensors not verified yet. Red: network off, an
-  alert nobody has looked at (opening the window counts as looking), or SpyCut not working.
+  alert nobody has looked at (having the window in front counts as looking), or SpyCut not working.
 * **Silence is red.** The icon outlives the watcher on purpose. If its status does not change for 150 s it turns red by itself. A missing or damaged status is never green.
 * **It has no rights.** It runs as the user, reads one file and starts the same window as the Desktop shortcut; Windows asks for administrator rights as before. Restoring
   the network from the icon without that prompt was rejected: malware running as the user could click it, too.
@@ -1680,6 +1680,40 @@ a program leaves behind: dropped files, autostart entries, exceptions in Defende
 
 Known gaps: Store packages (`.msix`) are installed by a service and not followed; nor are drivers, injected code and other services. A malicious administrator can stop the session: the
 recording then ends as "ended by something else" and is not green.
+
+## D70: What a review of 1.1 and 1.2 beta changed
+
+A review of D64 - D69 found places where SpyCut said less than it knew, or trusted a text it should not. The rules that came out of it:
+
+**Recording**
+
+* **A gap is said, and is never green.** The verdict knew only a session that ended early. Now lost or unreadable events, a Security log that was overwritten or could not be read, auditing
+  that is off, a setting that could not be compared, and checks cut short for time each give a sentence under "Missing in this recording". "Could not be read" is never taken for "nothing there".
+* **What it wrote and ran is looked at while it runs.** Signature and hash were read at the end, when a dropper has long deleted its file. The same goes for scripts, packages and DLLs
+  it hands to a tool of Windows, and for an unsigned DLL inside a signed program it brought along. What was gone before SpyCut could look is a finding by itself.
+* **The user's browser and Explorer are named, not followed.** An installer that opens a "thank you" page made everything the user did in the browser afterwards part of the recording. A browser
+  is still followed if the program brought it along, starts it with switches thieves use or on another profile, or if its command line is not known.
+* **A click on the new icon is not "started by something else".** Explorer as the parent is information, a task or a service stays a point to look at.
+* **A program can be too short.** A script that ends within milliseconds was reported as "not started". The Security log knows better; then only the settings are compared, and the verdict is yellow.
+* **More places where something starts by itself:** `Policies\Explorer\Run`, Active Setup, `AutoRun` of the command window, logon scripts, WMI script consumers, and a component registered for one user in
+  place of one of Windows. The last one counts only if Windows has a component of that number, because every second program registers its own.
+* **The shared copy** knows moved folders (OneDrive, another drive, a server), short names (`ALICEB~1`), slashes and doubled backslashes. A name is kept only if it matches to its end.
+* **Text of the recorded program stays on its own line** in the summary and the window, or it could write findings of its own.
+
+**Sensors, quarantine, icon**
+
+* **A name in an event is never a reason to reach for a server.** Anybody can write event 257 with `\\server\...` in it. SpyCut runs as SYSTEM; opening that path would log on there with the account of the PC.
+  Only paths on a drive of this PC are opened, and the program named in an event that is not genuine is not opened at all.
+* **"Cannot be read" is not "a throwaway profile".** A locked, huge or unreachable `Local State` is judged like a network folder.
+* **"This browser is open already" counts per user.** The open browser of one user does not make the switch of another user harmless.
+* **`--headless` with `--print-to-pdf` or `--screenshot`** is a report, also for an unsigned launcher: small tools print pages like that, and no cookie leaves the browser. With
+  a debugging or extension switch it stays the full response. Accepted risk: a thief can read a page of a logged-on site from the picture; the report names it.
+* **A forged finding does not silence a real one.** Quiet and loud findings have separate 24-hour windows.
+* **The icon stays red until somebody has seen the alert.** A reload behind other windows counted as looking. Now the window has to be in front.
+* **Names of mutexes prove nothing**, any program can create them. The icon asks whether it really runs already, and the watchdog reads who is recording from a file only administrators can write.
+* **Uninstalling gives back the "always show" switch** of the icon, in every user's account.
+
+Not changed: relative script names (see D66). Resolving them would need the working folder of a process that is already gone, and guessing could put the wrong file in quarantine.
 
 ## Open items
 
