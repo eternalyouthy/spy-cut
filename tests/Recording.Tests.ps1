@@ -344,14 +344,40 @@ Describe 'Rules and verdict' {
         $row = { param($op, $to, $name, $n) $x = New-Object SpyCut.Core.RecRow; $x.Op = $op; $x.Target = $to; $x.Detail = $name; $x.Bytes = $n; $x }
         $rows = [SpyCut.Core.RecRow[]]@((& $row 'net-send' '203.0.113.5:443' 'x.example.org' 5), (& $row 'net-send' '203.0.113.6:443 (UDP)' 'x.example.org' 6), (& $row 'net-receive' '203.0.113.5:443' 'x.example.org' 7), (& $row 'net-send' '[2001:db8::1]:443' $null 1),
             (& $row 'net-send' '192.168.1.5:443' $null 99), (& $row 'net-send' '[fd00::1]:443' $null 99), (& $row 'net-send' '[::ffff:10.0.0.1]:443' $null 99), (& $row 'net-send' '239.255.255.250:1900 (UDP)' $null 99))          # made up: privacy-ok
-        (@([SpyCut.Core.Recorder]::Internet($rows, 10) | ForEach-Object { "$($_.Name) $($_.Sent) $($_.Got)" })) -join '|' | Should Be 'x.example.org 11 7|[2001:db8::1]:443 (no name) 1 0'
-        @([SpyCut.Core.Recorder]::Internet($rows, 1))[0].Name | Should Be '2 other addresses'
+        (@([SpyCut.Core.Recorder]::Traffic($rows, 'Internet', 10) | ForEach-Object { "$($_.Name) $($_.Sent) $($_.Got)" })) -join '|' | Should Be 'x.example.org 11 7|[2001:db8::1]:443 (no name) 1 0'
+        @([SpyCut.Core.Recorder]::Traffic($rows, 'Internet', 1))[0].Name | Should Be '2 other addresses'
+        @([SpyCut.Core.Recorder]::Traffic($rows, 'HomeNetwork', 10)).Count | Should Be 4; @([SpyCut.Core.Recorder]::Traffic($rows, 'ThisPc', 10)).Count | Should Be 0
+    }
+    It 'puts everything about the internet into one section: where to, when, how much, by which program' {
+        $r = New-Rec; [void](Start-P $r 200 4000 $setup); [void](Start-P $r 201 200 $drop)
+        $to = { param($p, $ip, $port, $sent, $n, $s, $udp = $false) $r.Traffic([SpyCut.Core.FlowKey]::From($p, $udp, [Net.IPAddress]$ip, $port), $sent, $n, $t0.AddSeconds($s)) }
+        $r.Asked(200, 'files.example.org', [Net.IPAddress[]]@([Net.IPAddress]'203.0.113.5'), $t0); $r.Asked(200, 'quiet.example.org', [Net.IPAddress[]]@([Net.IPAddress]'203.0.113.9'), $t0)
+        & $to 200 '203.0.113.5' 443 $true 1100 1; & $to 201 '203.0.113.5' 443 $false 4588 65; & $to 201 '198.51.100.7' 80 $true 30 5; & $to 201 '198.51.100.8' 443 $true 20 5 $true
+        & $to 200 '192.168.1.5' 445 $true 40 6; & $to 200 '127.0.0.1' 8080 $true 70 6          # made up: privacy-ok
+        $i = Get-STRecordingInternet -Rows $r.Rows()
+        "$($i.recorded) $($i.sent) $($i.received) $(@($i.servers).Count) $($i.onlyLookedUp -join ',') $(@($i.homeNetwork).Count) $($i.thisPc.sent)" | Should Be 'True 1150 4588 3 quiet.example.org 1 70'
+        $i.servers[0].name | Should Be 'files.example.org'; ($i.servers[0].programs -join ',') | Should Be "$setup,$drop"
+        ([datetime]::Parse($i.servers[0].lastUtc, $null, 'RoundtripKind') - [datetime]::Parse($i.servers[0].firstUtc, $null, 'RoundtripKind')).TotalSeconds | Should Be 64
+        $rec = [pscustomobject]@{ internet = ($i | ConvertTo-Json -Depth 6 | ConvertFrom-Json); gaps = @(); findings = @([pscustomobject]@{ level = 'look'; id = 'drop-places'; title = 'a drop place'; count = 0; details = @() }, [pscustomobject]@{ level = 'look'; id = 'unsigned'; title = 'other'; count = 0; details = @() }) }
+        $x = @(Get-STInternetItems $rec); $t = @($x | ForEach-Object { $_.title; $_.details }) -join "`n"
+        $x[0].title | Should Be 'In all: sent 1150 bytes, received 4588 bytes'; $x[0].details[0] | Should Be 'Every server SpyCut saw is in this section.'
+        foreach ($m in '203\.0\.113\.5:443 \(HTTPS', '198\.51\.100\.7:80 \(HTTP, not', '198\.51\.100\.8:443 \(UDP, HTTPS', 'quiet\.example\.org', '192\.168\.1\.5:445: sent 40', 'on this PC: 70 bytes', 'a drop place', 'by X:\\get\\setup\.exe') { $t | Should Match $m }          # made up: privacy-ok
+        $t | Should Not Match 'other$|incomplete'
+        $few = @(Get-STInternetItems $rec -Servers 1); @($few | Where-Object { $_.title -eq '... and 2 more servers, see the full summary' }).Count | Should Be 1; $few[0].details -join '' | Should Not Match 'Every server'
+    }
+    It 'does not call "not recorded" or "incomplete" nothing' {
+        $of = { param($i, $g = @()) @(Get-STInternetItems ([pscustomobject]@{ internet = $i; gaps = $g; findings = @() })) }
+        $x = @(& $of (Get-STRecordingInternet)); $x.Count | Should Be 1; $x[0].title | Should Be 'No data to or from the internet was seen.'
+        @(& $of (Get-STRecordingInternet) @('a gap'))[0].title | Should Match 'incomplete'
+        $x = @(& $of (Get-STRecordingInternet -Recorded $false)); $x.Count | Should Be 1; $x[0].title | Should Match '^Not recorded'
+        @(Get-STInternetItems ([pscustomobject]@{ findings = @() })).Count | Should Be 0          # made before there was this section
     }
     It 'lets no name of a program write lines into the summary' {
         $rec = [pscustomobject]@{ name = "a`nVERDICT: fine"; target = "X:\a`r`nb"; sha256 = ''; signature = 'Valid'; signer = "S`nT"; origin = "https://x`ny"; startUtc = $t0.ToString('o'); endUtc = $t0.ToString('o'); reasonText = 'x'; verdict = (Get-STRecordingVerdict); gaps = @('a gap')
+            internet = [pscustomobject]@{ recorded = $true; sent = 1; received = 0; onlyLookedUp = @("n`n* fake"); homeNetwork = @(); thisPc = [pscustomobject]@{ sent = 0; received = 0 }; servers = @([pscustomobject]@{ name = "s`n* fake"; sent = 1; received = 0; firstUtc = $t0.ToString('o'); lastUtc = $t0.ToString('o'); addresses = @('203.0.113.5:443'); programs = @("X:\p`nq") }) }
             findings = @([pscustomobject]@{ level = 'look'; title = 't'; count = 1; details = @("d`n* fake") }); counts = [pscustomobject]@{ processes = 1; files = 1; registry = 0; network = 0 }; processes = @([pscustomobject]@{ image = "X:\p`nq"; commandLine = "c`nd"; depth = 0; elevated = $false; followed = $false }); limits = @('l') }
         $t = Format-STRecordingSummary $rec
-        $t | Should Not Match '(?m)^\s*(VERDICT: fine|b|T\).*|y|\* fake|q.*|d)\r?$'; $t | Should Match 'MISSING IN THIS RECORDING'; $t | Should Match 'not followed'
+        $t | Should Not Match '(?m)^\s*(VERDICT: fine|b|T\).*|y|\* fake|q.*|d)\r?$'; $t | Should Match '(?s)HAVE A LOOK.*INTERNET.*PROGRAMS THAT RAN.*MISSING IN THIS RECORDING'; $t | Should Match 'not followed'
     }
     It 'reports new settings, unsigned programs, uploads and secrets read' {
         $b = [pscustomobject]@{ Autostart = @{}; Defender = @{}; Certificates = @{}; Firewall = @{}; Audit = 'True|True'; Hosts = 'a' }

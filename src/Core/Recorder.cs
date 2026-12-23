@@ -64,7 +64,31 @@ namespace SpyCut.Core
         public bool Open { get { return UserWritable && Signature != "Valid"; } }
     }
 
-    public sealed class NetTotal { public string Name; public long Sent, Got; }
+    public enum NetPlace { Internet, HomeNetwork, ThisPc }
+
+    /// <summary>What went to and came from one server. A line that adds up many has no addresses and no programs.</summary>
+    public sealed class NetTotal
+    {
+        public string Name;
+        public long Sent, Got;
+        public DateTime First, Last;
+        public List<string> Addresses = new List<string>(), Programs = new List<string>();        // in the order they were first seen
+
+        internal void Add(RecRow r)
+        {
+            if (r.Op == "net-send") Sent += r.Bytes; else Got += r.Bytes;
+            Span(r.First, r.Last);
+            if (!Addresses.Contains(r.Target)) Addresses.Add(r.Target);
+            string by = r.Process == null ? null : r.Process.Image;
+            if (by != null && !Programs.Contains(by)) Programs.Add(by);
+        }
+
+        internal void Span(DateTime first, DateTime last)
+        {
+            if (First == default(DateTime) || first < First) First = first;
+            if (last > Last) Last = last;
+        }
+    }
 
     /// <summary>A pattern from recording-rules.json: which rows it means.</summary>
     public sealed class RecordRule
@@ -672,10 +696,11 @@ namespace SpyCut.Core
             return l;
         }
 
-        static bool IsLocal(string endpoint)
+        static NetPlace PlaceOf(string endpoint)
         {
             string a = endpoint.Replace(" (UDP)", ""); int colon = a.LastIndexOf(':'); if (colon > 0) a = a.Substring(0, colon);
-            IPAddress ip; return IPAddress.TryParse(a.Trim('[', ']'), out ip) && IsLocal(ip);
+            IPAddress ip; if (!IPAddress.TryParse(a.Trim('[', ']'), out ip) || !IsLocal(ip)) return NetPlace.Internet;
+            return IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip) ? NetPlace.ThisPc : NetPlace.HomeNetwork;
         }
 
         /// <summary>This PC, the home network, or everybody in it: not the internet.</summary>
@@ -688,25 +713,34 @@ namespace SpyCut.Core
             return b[0] == 0 || b[0] == 10 || b[0] == 192 && b[1] == 168 || b[0] == 172 && (b[1] & 0xF0) == 16 || b[0] == 169 && b[1] == 254 || b[0] >= 224 && b[0] <= 239 || b[0] == 255;
         }
 
-        /// <summary>Bytes per server on the internet, most sent first. Beyond max they are added up in one line.</summary>
-        public static NetTotal[] Internet(RecRow[] rows, int max)
+        /// <summary>Bytes per server in one place, most sent first. Beyond max they are added up in one line.</summary>
+        public static NetTotal[] Traffic(RecRow[] rows, NetPlace place, int max)
         {
             var d = new Dictionary<string, NetTotal>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in rows)
             {
-                if (r.Op != "net-send" && r.Op != "net-receive" || IsLocal(r.Target)) continue;
+                if (r.Op != "net-send" && r.Op != "net-receive" || PlaceOf(r.Target) != place) continue;
                 string name = !string.IsNullOrEmpty(r.Detail) ? r.Detail : r.Target.Replace(" (UDP)", "") + " (no name)";
                 NetTotal t; if (!d.TryGetValue(name, out t)) d[name] = t = new NetTotal { Name = name };
-                if (r.Op == "net-send") t.Sent += r.Bytes; else t.Got += r.Bytes;
+                t.Add(r);
             }
             var l = new List<NetTotal>(d.Values);
             l.Sort((x, y) => { int c = y.Sent.CompareTo(x.Sent); return c != 0 ? c : y.Got.CompareTo(x.Got); });
             if (l.Count > max)
             {
                 var rest = new NetTotal { Name = (l.Count - max + 1) + " other addresses" };
-                for (int i = max - 1; i < l.Count; i++) { rest.Sent += l[i].Sent; rest.Got += l[i].Got; }
+                for (int i = max - 1; i < l.Count; i++) { rest.Sent += l[i].Sent; rest.Got += l[i].Got; rest.Span(l[i].First, l[i].Last); }
                 l.RemoveRange(max - 1, l.Count - max + 1); l.Add(rest);
             }
+            return l.ToArray();
+        }
+
+        /// <summary>Names that were looked up although no data went to or came from an address of that name, in the order of asking.</summary>
+        public static string[] OnlyLookedUp(RecRow[] rows)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var l = new List<string>();
+            foreach (var r in rows) if ((r.Op == "net-send" || r.Op == "net-receive") && !string.IsNullOrEmpty(r.Detail)) used.Add(r.Detail);
+            foreach (var r in rows) if (r.Op == "dns" && used.Add(r.Target)) l.Add(r.Target);
             return l.ToArray();
         }
 

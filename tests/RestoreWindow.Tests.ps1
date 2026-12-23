@@ -284,6 +284,15 @@ Describe 'Restore window: what counts as seen' {
     }
 }
 
+Describe 'Restore window: its icon on the taskbar' {
+    It 'names itself to Windows before the window exists, or the taskbar shows the icon of PowerShell' {
+        $src = [IO.File]::ReadAllText((Join-Path $repo 'src\Restore.ps1'))
+        $src.IndexOf('[SpyCut.Core.Taskbar]::SetAppId(') | Should BeGreaterThan 0
+        $src.IndexOf('[SpyCut.Core.Taskbar]::SetAppId(') | Should BeLessThan $src.IndexOf('(New-STRestoreWindow ')
+        [SpyCut.Core.Taskbar]::SetAppId('SpyCut.Test') | Should Be $true; [SpyCut.Core.Taskbar]::AppId() | Should Be 'SpyCut.Test'
+    }
+}
+
 Describe 'Restore window: recording a program' {
     function New-RecUi([string[]]$Answers = @()) {
         $ui = New-Ui (New-Data @{ LockActive = $false; Recorded = $false; LockIds = @(); Alerts = @() })
@@ -324,6 +333,15 @@ Describe 'Restore window: recording a program' {
         (El $ui 'RecResult').Visibility | Should Be 'Visible'
         (El $ui 'RecGapBox').Visibility | Should Be 'Visible'; (El $ui 'RecGaps').Children.Count | Should Be 2
         (El $ui 'RecFacts').Text | Should Match 'a\?b\.exe, signature not known'; (@(Texts (El $ui 'RecFindings')) -join '|') | Should Match 'x\?y'
+    }
+    It 'has one section for the internet, and none for a recording made before there was one' {
+        $ui = New-RecUi; & (Get-Module RestoreWindow) { param($r) Show-Record $r } $ctx.Record
+        (@(Texts (El $ui 'RecFindings')) -join '|') | Should Not Match 'INTERNET'
+        $srv = @(1..7 | ForEach-Object { [pscustomobject]@{ name = "s$_.example.org"; sent = 10; received = 0; firstUtc = $T0.ToString('o'); lastUtc = $T0.ToString('o'); addresses = @('203.0.113.5:443'); programs = @("X:\p`n.exe") } })
+        $ctx.Record | Add-Member -NotePropertyName internet -NotePropertyValue ([pscustomobject]@{ recorded = $true; sent = 70; received = 0; servers = $srv; onlyLookedUp = @(); homeNetwork = @(); thisPc = [pscustomobject]@{ sent = 0; received = 0 } })
+        & (Get-Module RestoreWindow) { param($r) Show-Record $r } $ctx.Record
+        $t = @(Texts (El $ui 'RecFindings')) -join '|'
+        $t | Should Match 'INTERNET\|In all: sent 70 bytes'; $t | Should Match 's5\.example\.org'; $t | Should Not Match 's6\.'; $t | Should Match 'and 2 more servers'; $t | Should Match 'by X:\\p\?\.exe'
     }
     It 'waits for the user''s own start if asked to' {
         $ui = New-RecUi; Click $ui 'RecChoose'; (El $ui 'RecOk').IsChecked = $true; Click $ui 'RecWait'

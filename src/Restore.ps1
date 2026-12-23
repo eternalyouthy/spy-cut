@@ -110,6 +110,7 @@ Write-STLog INFO "restore window opened by $who"
 # ------------------------------------------------------------------ the window (RestoreWindow.psm1)
 try {
     try {
+        [void][SpyCut.Core.Taskbar]::SetAppId('SpyCut.Restore')          # else the taskbar shows the icon of PowerShell
         $theme = Read-STWindowTheme
         [void](New-STRestoreWindow -Theme $theme -Emergency $emergency -Icon $paths.Icon -Start)
         Show-STRestoreWindow

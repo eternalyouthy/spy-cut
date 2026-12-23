@@ -81,7 +81,7 @@ function Get-STRecordingFindings {
     <#
         Everything worth saying, most serious first: { level: high | look | info; id; title; count; details }.
         -Files: written files that can run or did, each { path; signature; signer; userWritable; started; ran; loadedBy; gone; sha256 }.
-        -Net: bytes per server on the internet, { Name; Sent; Got }.
+        -Net: bytes per server on the internet, { Name; Sent; Got }. Only an upload is a finding; the rest is in the section INTERNET.
     #>
     param([object[]]$Rules, [object[]]$Hits = @(), $Settings, [object[]]$Files = @(), [object[]]$Reads = @(), [object[]]$Net = @(), [switch]$SelfDeleted, [object[]]$Processes = @(), [string]$Target, [string]$Reason)
     $out = New-Object Collections.Generic.List[object]
@@ -127,11 +127,7 @@ function Get-STRecordingFindings {
 
     $sent = [long]0; $got = [long]0
     foreach ($n in @($Net)) { $sent += $n.Sent; $got += $n.Got }
-    if (@($Net).Count) {
-        $lines = @($Net | ForEach-Object { "$($_.Name): sent $(Format-STBytes $_.Sent), received $(Format-STBytes $_.Got)" })
-        if ($sent -gt 1MB -and $sent -gt $got) { $out.Add((New-STFinding look 'upload' "Sent more than it received: $(Format-STBytes $sent) to the internet" $lines)) }
-        else { $out.Add((New-STFinding info 'network' "Sent $(Format-STBytes $sent) to the internet and received $(Format-STBytes $got)" $lines)) }
-    }
+    if ($sent -gt 1MB -and $sent -gt $got) { $out.Add((New-STFinding look 'upload' "Sent more than it received: $(Format-STBytes $sent) to the internet" @($Net | ForEach-Object { "$($_.Name): sent $(Format-STBytes $_.Sent), received $(Format-STBytes $_.Got)" }))) }
     $dll = @($rest | Where-Object { $bad -notcontains $_ })
     if ($dll.Count) { $out.Add((New-STFinding info 'unsigned-parts' "Wrote $($dll.Count) unsigned program part(s) (DLLs) into folders any program can change" @($dll | ForEach-Object { $_.path }))) }
     $good = @($Files | Where-Object { -not ($_.userWritable -and $_.signature -ne 'Valid') })
@@ -144,6 +140,58 @@ function Get-STRecordingFindings {
     if ($still.Count) { $out.Add((New-STFinding info 'running' 'Still running when the recording ended' @($still | ForEach-Object { $_.Image }))) }
     $rank = @{ high = 0; look = 1; info = 2 }
     return @(0, 1, 2 | ForEach-Object { $n = $_; $out | Where-Object { $rank[$_.level] -eq $n } })
+}
+
+function Get-STRecordingInternet {
+    <#
+        Everything about the network in one place, for summary.json. Pure. { recorded; sent; received; servers; onlyLookedUp; homeNetwork; thisPc }.
+        A server: { name; sent; received; firstUtc; lastUtc; addresses; programs }. recorded = $false: not known, which is not "none".
+    #>
+    param([SpyCut.Core.RecRow[]]$Rows = @(), [bool]$Recorded = $true)
+    $list = { param($place) @([SpyCut.Core.Recorder]::Traffic($Rows, $place, 200) | ForEach-Object {
+        [pscustomobject][ordered]@{ name = $_.Name; sent = $_.Sent; received = $_.Got; firstUtc = $_.First.ToString('o'); lastUtc = $_.Last.ToString('o'); addresses = $_.Addresses.ToArray(); programs = $_.Programs.ToArray() } }) }
+    $sum = { param($of, $what) $n = [long]0; foreach ($x in $of) { $n += $x.$what }; $n }
+    $net = @(& $list 'Internet'); $home_ = @(& $list 'HomeNetwork'); $pc = @(& $list 'ThisPc')
+    return [pscustomobject][ordered]@{
+        recorded = $Recorded; sent = (& $sum $net 'sent'); received = (& $sum $net 'received'); servers = $net
+        onlyLookedUp = @([SpyCut.Core.Recorder]::OnlyLookedUp($Rows) | Select-Object -First 200); homeNetwork = $home_
+        thisPc = [pscustomobject]@{ sent = (& $sum $pc 'sent'); received = (& $sum $pc 'received') } }
+}
+
+$script:Ports = @{ '443' = 'HTTPS, normally encrypted'; '80' = 'HTTP, not encrypted'; '53' = 'DNS'; '853' = 'DNS, encrypted'; '21' = 'FTP, file transfer'; '22' = 'SSH'; '25' = 'sending e-mail'; '465' = 'sending e-mail'; '587' = 'sending e-mail'; '3389' = 'Remote Desktop'; '445' = 'Windows file sharing' }
+
+function Get-STInternetItems {
+    <#
+        The section INTERNET as { title; details; count }, for summary.txt and the window. Nothing for a recording made before there was one.
+        What the program chose (names, paths) is not made safe here: whoever shows it does that. -Servers: at most so many of them.
+    #>
+    param([Parameter(Mandatory)]$Record, [int]$Servers = 200)
+    $i = Get-Prop $Record 'internet'; if ($null -eq $i) { return }
+    $item = { param($t, $d = @()) $d = @($d); [pscustomobject]@{ title = $t; details = $d; count = $d.Count } }
+    $some = { param($of, $n, $what) $of = @($of); $of | Select-Object -First $n; if ($of.Count -gt $n) { "... and $($of.Count - $n) more $what, see events.jsonl" } }
+    $clock = { param($u) ([datetime]::Parse([string]$u, $null, 'RoundtripKind')).ToLocalTime().ToString('HH:mm:ss') }
+    $traffic = { param($x) $a = & $clock $x.firstUtc; $b = & $clock $x.lastUtc; "sent $(Format-STBytes $x.sent), received $(Format-STBytes $x.received), $(if ($a -eq $b) { "at $a" } else { "$a to $b" })" }
+    $address = { param($a) $u = $a -like '* (UDP)'; $k = $script:Ports[(($a -replace ' \(UDP\)$') -split ':')[-1]]; "address $($a -replace ' \(UDP\)$')$(if ($u -and $k) { " (UDP, $k)" } elseif ($u) { ' (UDP)' } elseif ($k) { " ($k)" })" }
+    if (-not $i.recorded) { & $item 'Not recorded: SpyCut cannot say whether the program used the internet'; return }
+    $all = @($i.servers)
+    $holes = if (@(Get-Prop $Record 'gaps' @() | Where-Object { $_ }).Count) { ' The recording is incomplete, so there may have been more.' } else { '' }
+    if (-not $all.Count) { & $item "No data to or from the internet was seen.$holes" }
+    else {
+        & $item "In all: sent $(Format-STBytes $i.sent), received $(Format-STBytes $i.received)" @($(if ($all.Count -le $Servers) { "Every server SpyCut saw is in this section.$holes" }), 'Recorded are the address, the time and the amount, never the content.' | Where-Object { $_ })
+        foreach ($s in @($all | Select-Object -First $Servers)) {
+            $to = @($s.addresses | Where-Object { $_ })
+            & $item ([string]$s.name) @((& $traffic $s); (& $some @($s.programs | Where-Object { $_ } | ForEach-Object { "by $_" }) 5 'programs'); $(if ($to.Count) { & $some @($to | ForEach-Object { & $address $_ }) 5 'addresses' } else { 'each of them is in events.jsonl' }))
+        }
+        if ($all.Count -gt $Servers) { & $item "... and $($all.Count - $Servers) more servers, see the full summary" }
+    }
+    $asked = @($i.onlyLookedUp | Where-Object { $_ })
+    if ($asked.Count) { & $item 'Looked up these names, but no data to or from them was seen' @(& $some $asked 20 'names') }
+    $near = @($i.homeNetwork | Where-Object { $_ })
+    if ($near.Count) { & $item 'In your own network (router, printer, other devices), not the internet' @(& $some @($near | ForEach-Object { "$($_.name -replace ' \(no name\)$'): $(& $traffic $_)" }) 10 'devices') }
+    if ($i.thisPc.sent -or $i.thisPc.received) { & $item "Between programs on this PC: $(Format-STBytes ([math]::Max([long]$i.thisPc.sent, [long]$i.thisPc.received))). That does not leave the PC" }
+    $also = @($Record.findings | Where-Object { $_ -and (Get-Prop $_ 'id') -in 'drop-places', 'own-address', 'proxy', 'upload', 'hosts', 'firewall' } | ForEach-Object { $_.title })
+    if ($also.Count) { & $item 'Also about the network, with details in the other sections' $also }
+    if (@($Record.findings | Where-Object { $_ -and (Get-Prop $_ 'id') -eq 'opened' }).Count) { & $item 'It opened your browser or Windows Explorer: what they sent is not in here' }
 }
 
 function Get-STRecordingGaps {
@@ -194,10 +242,10 @@ function Format-STRecordingSummary {
     if ($r.origin) { $l.Add("From:      $(& $one $r.origin 1000)") }
     $l.Add("Recorded:  $(& $time $r.startUtc) to $(& $time $r.endUtc)"); $l.Add("Ended:     $($r.reasonText)")
     $l.Add("Seen:      $($r.counts.processes) processes, $($r.counts.files) file actions, $($r.counts.registry) registry actions, $($r.counts.network) network actions"); $l.Add('')
-    foreach ($g in @(@('high', 'WHAT MALWARE DOES'), @('look', 'HAVE A LOOK'), @('info', 'FOR INFORMATION'))) {
-        $f = @($r.findings | Where-Object { $_.level -eq $g[0] }); if (-not $f.Count) { continue }
+    foreach ($g in @(@('high', 'WHAT MALWARE DOES'), @('look', 'HAVE A LOOK'), @('internet', 'INTERNET'), @('info', 'FOR INFORMATION'))) {
+        $f = @(if ($g[0] -eq 'internet') { Get-STInternetItems $r } else { $r.findings | Where-Object { $_.level -eq $g[0] } }); if (-not $f.Count) { continue }
         $l.Add($g[1]); $l.Add('-' * 70)
-        foreach ($x in $f) { $l.Add("* $($x.title)"); foreach ($d in @($x.details)) { $l.Add("    $(& $one $d)") }; if ($x.count -gt @($x.details).Count -and @($x.details).Count) { $l.Add("    ... $($x.count) in all") } }
+        foreach ($x in $f) { $l.Add("* $(& $one $x.title)"); foreach ($d in @($x.details)) { $l.Add("    $(& $one $d)") }; if ($x.count -gt @($x.details).Count -and @($x.details).Count) { $l.Add("    ... $($x.count) in all") } }
         $l.Add('')
     }
     $l.Add('PROGRAMS THAT RAN'); $l.Add('-' * 70)
@@ -341,7 +389,8 @@ function Complete-STRecording {
         $wrote = Get-STWrittenPrograms -Recorder $rec -Rows $rows -Seconds $(if ($Quick) { 5 } else { 60 }); $files = @($wrote.Files)
         $procs = @($rec.Processes())
         $gaps = @(Get-STRecordingGaps -Reason $reason -Missing $s.Trace.Missing -Lost $s.Lost -Unreadable $s.Trace.ParseErrors -Settled $s.Settled -LogProblem $rec.LogProblem -NoTargets (-not $set.Filter) -AuditOff ("$($script:Before.Audit) $($after.Audit)" -like '*False*') -Unknown $settings.Unknown -ProgramsCut $wrote.Cut -RulesCut $cut)
-        $findings = @(Get-STRecordingFindings -Rules $rules -Hits $hits -Settings $settings -Files $files -Reads $reads -Net @([SpyCut.Core.Recorder]::Internet($rows, 200)) -SelfDeleted:([SpyCut.Core.Recorder]::Has($rows, 'file-delete', $rec.Target)) -Processes $procs -Target $rec.Target -Reason $reason)
+        $internet = Get-STRecordingInternet -Rows $rows -Recorded ([bool]$root -and @($s.Trace.Missing -split ', ') -notcontains 'network')
+        $findings = @(Get-STRecordingFindings -Rules $rules -Hits $hits -Settings $settings -Files $files -Reads $reads -Net @([SpyCut.Core.Recorder]::Traffic($rows, 'Internet', 200)) -SelfDeleted:([SpyCut.Core.Recorder]::Has($rows, 'file-delete', $rec.Target)) -Processes $procs -Target $rec.Target -Reason $reason)
         $sig = $null; $sha = $null; $origin = $null
         # The user picked this very file, so it may be opened even if it is on a share (nothing else is).
         try { [SpyCut.Core.AnyFile]::AllowElsewhere = $true; if ([IO.File]::Exists($rec.Target)) { $sig = [SpyCut.Core.Authenticode]::Verify($rec.Target); $sha = [SpyCut.Core.Hotlist]::Sha256Of($rec.Target, 4GB) } } catch { } finally { [SpyCut.Core.AnyFile]::AllowElsewhere = $false }
@@ -352,7 +401,7 @@ function Complete-STRecording {
         $r = [pscustomobject][ordered]@{
             schemaVersion = 1; id = ''; name = [IO.Path]::GetFileName($rec.Target); target = $rec.Target; sha256 = $sha; signature = $(if ($sig) { [string]$sig.Status } else { 'unknown' }); signer = $(if ($sig) { [string]$sig.SignerName }); origin = $origin
             startUtc = $(if ($root) { $root.StartUtc } else { $s.ArmedUtc }).ToString('o'); endUtc = $s.EndUtc.ToString('o'); reason = $reason; reasonText = $script:Reasons[$reason]
-            verdict = (Get-STRecordingVerdict -Findings $findings -Reason $reason -Gaps $gaps); findings = $findings; gaps = $gaps
+            verdict = (Get-STRecordingVerdict -Findings $findings -Reason $reason -Gaps $gaps); findings = $findings; internet = $internet; gaps = $gaps
             counts = [pscustomobject]@{ processes = $procs.Count; files = $rec.Files; registry = $rec.Registry; network = $rec.Network; rows = $rows.Count; lost = $s.Lost; unreadable = $s.Trace.ParseErrors; programs = $files.Count }
             programs = @($files | Select-Object -First 400); processes = $list; limits = @($script:Limits); shared = $null }
         if ($root -or $reason -eq 'too-brief') { Save-STRecording -Record $r -Recorder $rec }
@@ -497,5 +546,5 @@ function Export-STRecording {
     return $zipPath
 }
 
-Export-ModuleMember -Function Get-STRecordingRules, New-STRecordRule, Get-STRecordingGaps, Get-STWrittenPrograms, Get-STPersonalFolders, Get-STSettingsSnapshot, Compare-STSettings, Get-STRecordingFindings, Get-STRecordingVerdict, Format-STRecordingSummary, Get-STRecordingReadme, Start-STRecording,
+Export-ModuleMember -Function Get-STRecordingRules, New-STRecordRule, Get-STRecordingGaps, Get-STWrittenPrograms, Get-STPersonalFolders, Get-STSettingsSnapshot, Compare-STSettings, Get-STRecordingFindings, Get-STRecordingInternet, Get-STInternetItems, Get-STRecordingVerdict, Format-STRecordingSummary, Get-STRecordingReadme, Start-STRecording,
     Start-STByExplorer, Open-STRecordingSummary, Complete-STRecording, Stop-STRecording, Save-STRecording, Get-STRecordings, Remove-STRecording, New-STRedactor, Export-STRecording

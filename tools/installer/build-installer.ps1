@@ -59,7 +59,7 @@ try {
     foreach ($m in 'Setup', 'Logo') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
     $icon = Save-STLogoIcon -Path (Join-Path $work 'spycut.ico')
     $version = Get-STVersion
-    # Windows wants four numbers in the file properties: "1.0 beta" -> 1.0.0.0. What people read is the full text.
+    # Windows wants four numbers in the file properties: 1.2.2 -> 1.2.2.0.
     $number = ((@([regex]::Match($version, '^\d+(\.\d+)*').Value -split '\.') + '0', '0', '0', '0') | Select-Object -First 4) -join '.'
     $commit = (git -C $repo rev-parse --short=7 HEAD)
     $info = "$version ($commit$(if ($dirty) { ', modified' }))"

@@ -471,6 +471,22 @@ namespace SpyCut.Core
         }
     }
 
+    /// <summary>The window runs inside powershell.exe. Without a name of its own the taskbar shows it with PowerShell's icon.</summary>
+    public static class Taskbar
+    {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SetCurrentProcessExplicitAppUserModelID(string id);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int GetCurrentProcessExplicitAppUserModelID(out IntPtr id);
+
+        /// <summary>Has to be called before the process shows its first window.</summary>
+        public static bool SetAppId(string id) { return SetCurrentProcessExplicitAppUserModelID(id) == 0; }
+
+        public static string AppId()
+        {
+            IntPtr p; if (GetCurrentProcessExplicitAppUserModelID(out p) != 0) return null;
+            try { return Marshal.PtrToStringUni(p); } finally { Marshal.FreeCoTaskMem(p); }
+        }
+    }
+
     public static class FileLinks
     {
         /// <summary>

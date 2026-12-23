@@ -15,7 +15,7 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.2.1. All planned functions are there, the long tests on real PCs are not finished.**
+> **Status: version 1.2.2. All planned functions are there, the long tests on real PCs are not finished.**
 > A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
 > choose so): **unknown unsigned programs and scripts are killed and the network is cut from the
 > first minute.** To only watch, install with `-Mode Test`.
@@ -224,8 +224,8 @@ The SpyCut logo with a coloured light. A click opens the SpyCut window (Windows 
 | Yellow | Needs you, or is not verified yet: learning is finished, test mode, just started |
 | Red | The network is off, there is a new alert, or **SpyCut is not working** |
 
-It cannot be closed or hidden: if it is ended, it comes back within about 10 seconds, and on Windows 11 it keeps itself on the taskbar (on Windows 10 you may have
-to drag it out from behind the arrow once). If the watcher stops, the icon turns red by itself within 3 minutes. The icon only shows and
+It sits behind the arrow with the other icons. Drag it onto the taskbar if you want to see it all the time; it stays where you put it.
+It cannot be closed: if it is ended, it comes back within about 10 seconds. If the watcher stops, the icon turns red by itself within 3 minutes. The icon only shows and
 opens things: protection does not depend on it, and it cannot restore the network. It uses about 23 MB of memory. Green does not mean that
 nothing was stolen before.
 
@@ -316,8 +316,8 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
 * **Security log size.** Only if you agree at install: raised to 256 MB, restored on
   uninstall.
 * **Status icon** `app\bin\SpyCut.Tray.exe`, compiled locally from `src\Tray\Tray.cs`. The watcher starts it with the rights of each logged-on user. It reads
-  `%ProgramData%\SpyCut\status.json` (a light and a sentence, readable by all users) and on Windows 11 sets `IsPromoted` for its own icon under
-  `HKCU\Control Panel\NotifyIconSettings`, so that it stays visible (uninstalling removes it).
+  `%ProgramData%\SpyCut\status.json` (a light and a sentence, readable by all users) and changes nothing. Updating from 1.1 - 1.2.1 and uninstalling remove
+  the value `IsPromoted` of this icon under `HKCU\Control Panel\NotifyIconSettings`, which those versions had set.
 * **Scheduled tasks** in the folder `\SpyCut`, all running as SYSTEM:
   * `Watcher`: at boot, restarted on failure;
   * `Watchdog`: every 5 minutes;
@@ -498,6 +498,8 @@ would and writes down what it and everything it starts do: files, registry, prog
 bytes). It also compares the PC before and after: what starts with Windows, Microsoft Defender's exceptions, root certificates, firewall exceptions, the
 hosts file. At the end you get a verdict and the reasons for it, from fixed rules ([`src/recording-rules.json`](src/recording-rules.json)).
 
+* **Everything about the internet is in one section:** each server with name and address, how much was sent and received, when, and by which program; names that were only looked
+  up; your own network. If nothing was seen, it says so. What was sent is not recorded: it is nearly always encrypted, and reading it would mean breaking the encryption of the whole PC.
 * **It ends** when you press Stop, 5 minutes after the program and all it started are gone, or after 15, 30 or 60 minutes. If the installer restarts the PC, SpyCut saves first.
   A power cut loses the recording.
 * **If something is missing** (Windows dropped events, a log was overwritten), the result says what, and is not green.

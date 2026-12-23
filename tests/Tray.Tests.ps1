@@ -114,6 +114,11 @@ Describe 'Keeping the icon there' {
             [SpyCut.Tray.Program]::OtherOne((Join-Path $TestDrive (Split-Path -Leaf $exe))) | Should Be $false          # the same name in another folder
         } finally { $p.Kill(); [void]$p.WaitForExit(5000) }
     }
+    It 'stays where Windows or the user puts it' {
+        [IO.File]::ReadAllText((Join-Path $repo 'src\Tray\Tray.cs')) | Should Not Match 'IsPromoted|NotifyIconSettings|Registry'
+        foreach ($v in '1.1 beta', '1.2 beta', '1.2', '1.2.1') { Test-STIconWasForced $v | Should Be $true }          # updating from these gives the place back once
+        foreach ($v in '1.0 beta', '1.2.2', '1.3', '2.0.0', '', 'x') { Test-STIconWasForced $v | Should Be $false }
+    }
     It 'gives back the switch it set, and touches no other icon' {
         $k = "Software\SpyCut-test-$([guid]::NewGuid().ToString('N'))"; $all = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($k)
         try {

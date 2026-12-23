@@ -45,7 +45,7 @@ function Stop-STTray {
 }
 
 function Clear-STTrayPromotion {
-    <# Takes back the "always show" switch the icon set for itself. -Settings: an open NotifyIconSettings key. Returns how many. #>
+    <# Takes back the "always show" switch that versions before 1.2.2 set for the icon. -Settings: an open NotifyIconSettings key. Returns how many. #>
     param([Parameter(Mandatory)][Microsoft.Win32.RegistryKey]$Settings, [string]$Exe = (Get-STTrayExe))
     $n = 0
     foreach ($name in $Settings.GetSubKeyNames()) {
@@ -56,8 +56,14 @@ function Clear-STTrayPromotion {
     return $n
 }
 
+function Test-STIconWasForced([string]$Version) {
+    <# Up to 1.2.1 the icon pulled itself out from behind the arrow again and again (D74). Later the switch is the user's own. #>
+    $v = $null
+    return [version]::TryParse(($Version -replace '\s.*$'), [ref]$v) -and $v -ge [version]'1.1' -and $v -lt [version]'1.2.2'
+}
+
 function Remove-STTraySettings {
-    <# Uninstall: the switch above, in the account of every user of this PC. #>
+    <# Uninstall, and once when updating from a version that set it: the switch above, in the account of every user of this PC. #>
     foreach ($u in @(Get-STUserProfiles)) {
         [void](Invoke-STWithUserHive -User $u -Action { param($hive)
             $all = [Microsoft.Win32.Registry]::Users.OpenSubKey("$hive\Control Panel\NotifyIconSettings", $true)
@@ -132,4 +138,4 @@ function Invoke-STTrayRound {
     } catch { Write-STLog WARN "status icon: $_" }
 }
 
-Export-ModuleMember -Function Get-STTrayExe, Get-STTrayStatusPath, New-STTrayExe, Stop-STTray, Clear-STTrayPromotion, Remove-STTraySettings, Set-STAlertsSeen, Get-STTrayStatus, Update-STTrayStatus, Invoke-STTrayRound
+Export-ModuleMember -Function Get-STTrayExe, Get-STTrayStatusPath, New-STTrayExe, Stop-STTray, Clear-STTrayPromotion, Test-STIconWasForced, Remove-STTraySettings, Set-STAlertsSeen, Get-STTrayStatus, Update-STTrayStatus, Invoke-STTrayRound

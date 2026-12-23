@@ -234,6 +234,7 @@ if (-not $Mode -and -not $previous -and -not $NonInteractive) {
 }
 if (-not $Mode) { $Mode = if ($previous -and $previous.PSObject.Properties['mode']) { [string]$previous.mode } else { 'Learn' } }
 Write-STLog INFO "install started (version $(Get-STVersion), mode $Mode)"
+if ($previous -and (Test-STIconWasForced ([string]$previous.version))) { try { Remove-STTraySettings } catch { Write-STLog WARN "status icon: place not given back: $_" } }
 
 Write-Step 'Copying code'
 Copy-STAppFiles -RepoRoot $repo -AppDir $paths.App

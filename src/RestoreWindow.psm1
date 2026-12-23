@@ -847,6 +847,7 @@ function Invoke-RecordClose {
 }
 
 function Show-Record($Record) {
+    if (-not (Get-Command Get-STInternetItems -ErrorAction Ignore)) { Import-Module (Join-Path $PSScriptRoot 'Recording.psm1') -DisableNameChecking }          # an old recording was read in the background
     $script:W.RecShown = $Record; $v = $Record.verdict
     Set-Colour (Get-El 'RecDot') ([Windows.Shapes.Shape]::FillProperty) $(switch ([string]$v.Level) { 'red' { 'Err' } 'green' { 'Ok' } default { 'Warn' } })
     (Get-El 'RecTitle').Text = [string]$v.Title; (Get-El 'RecText').Text = [string]$v.Text
@@ -854,8 +855,8 @@ function Show-Record($Record) {
     $sig = switch ([string]$Record.signature) { 'Valid' { "signed by $(Format-STOneLine ([string]$Record.signer) 80)" } 'NotSigned' { 'not signed' } 'unknown' { 'signature not known (the file is gone)' } default { 'not validly signed' } }
     (Get-El 'RecFacts').Text = "$(Format-STOneLine ([string]$Record.name) 100), $sig. Recorded $(Format-Local $Record.startUtc) for $(Format-Clock ([datetime]::Parse([string]$Record.endUtc, $null, 'RoundtripKind') - [datetime]::Parse([string]$Record.startUtc, $null, 'RoundtripKind')).TotalSeconds) min. $(ConvertTo-STDisplayText $Record.reasonText 300)"
     $box = Get-El 'RecFindings'; $box.Children.Clear()
-    foreach ($g in @(@('high', 'WHAT MALWARE DOES', 'Err'), @('look', 'HAVE A LOOK', 'Warn'), @('info', 'FOR INFORMATION', 'Muted'))) {
-        $f = @($Record.findings | Where-Object { $_ -and $_.level -eq $g[0] }); if (-not $f.Count) { continue }
+    foreach ($g in @(@('high', 'WHAT MALWARE DOES', 'Err'), @('look', 'HAVE A LOOK', 'Warn'), @('internet', 'INTERNET', 'Accent'), @('info', 'FOR INFORMATION', 'Muted'))) {
+        $f = @(if ($g[0] -eq 'internet') { Get-STInternetItems $Record -Servers 5 } else { $Record.findings | Where-Object { $_ -and $_.level -eq $g[0] } }); if (-not $f.Count) { continue }
         $h = New-Object Windows.Controls.TextBlock; Set-Look $h 'H2'; $h.Text = $g[1]; $h.Margin = New-Object Windows.Thickness 0, 20, 0, 0; Set-Colour $h ([Windows.Controls.TextBlock]::ForegroundProperty) $g[2]; [void]$box.Children.Add($h)
         foreach ($x in $f) {
             $t = New-Object Windows.Controls.TextBlock; Set-Look $t 'T'; $t.Text = Format-STOneLine ([string]$x.title) 200; $t.Margin = New-Object Windows.Thickness 0, 10, 0, 0; [void]$box.Children.Add($t)

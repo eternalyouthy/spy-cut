@@ -217,9 +217,10 @@ Playwright or Puppeteer script; use two Chrome profiles.
 
 ## 3e. Status icon (manual)
 
-1. After the install the icon is on the taskbar, also after a restart of Windows and of `explorer.exe`.
+1. After the install the icon is behind the arrow with the others. Drag it onto the taskbar: it stays there, also after a restart of Windows. Drag it back: it stays behind the arrow.
+   After an update from 1.1 - 1.2.1 it is behind the arrow from the next logon on.
 2. Hover: what it says fits the state. Left click: UAC, then the window. Right click: **Open SpyCut** and **Reports**, nothing to exit.
-3. End `SpyCut.Tray.exe` in the Task Manager: it is back within about 10 seconds. Turn it off under Settings > Taskbar > Other system tray icons: it is on again.
+3. End `SpyCut.Tray.exe` in the Task Manager: it is back within about 10 seconds.
 4. Run a simulator in Test mode: the icon turns red within seconds, and is no longer red after you opened the window.
 5. Elevated: stop the `Watcher` and disable the `Watchdog` task: red within 3 minutes. Reinstall afterwards.
 6. A second user (fast user switching) has an icon of their own. Uninstall: the icon is gone.
@@ -227,7 +228,7 @@ Playwright or Puppeteer script; use two Chrome profiles.
 ## 3f. Recording (manual, clean VM or Windows Sandbox)
 
 1. **Record** > choose a normal signed installer > tick > **Start and record**. The administrator prompt of the installer looks as usual. Install, start the app, use it, **Stop and show result**.
-   The verdict is not red. Note size of `events.jsonl`, time and lost events (`summary.json`) for the README.
+   The verdict is not red. **INTERNET** lists the servers it contacted, with times and programs. The taskbar button of the window has the SpyCut icon, not PowerShell's. Note size of `events.jsonl`, time and lost events (`summary.json`) for the README.
 2. `tests\sim\New-TestInstaller.ps1` builds a harmless dubious installer: yellow, with the Run key, the scheduled task, the unsigned program and the unreadable PowerShell command. Undo: `-Remove`.
 3. **I will start it myself**: start it from Explorer within 5 minutes. Not started: the window says so.
 4. An `.msi`: the files the Windows Installer service wrote are in it.

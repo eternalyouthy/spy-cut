@@ -3,6 +3,7 @@
 // It only shows and opens things: it runs with the rights of the user, reads one public status file that the watcher
 // writes, and starts the SpyCut window (Windows then asks for administrator rights, as with the Desktop shortcut). It cannot
 // change anything, and protection does not depend on it. It has no "Exit": the watcher starts it again if it is ended.
+// It stays where Windows or the user puts it, normally behind the arrow with the others.
 // The icon outlives the watcher on purpose: if the watcher stops, the icon says so.
 
 using System;
@@ -17,7 +18,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 [assembly: AssemblyTitle("SpyCut")]
 [assembly: AssemblyDescription("SpyCut status icon")]
@@ -200,7 +200,6 @@ namespace SpyCut.Tray
             var s = Status.From(json, _ticks * 2.0);
             if (json != null && s.Stamp != _stamp) { _stamp = s.Stamp; _ticks = 0; s = Status.From(json, 0); }
             if (json == null && _ticks < 5 && _shown != null) return;                    // being replaced right now
-            if (_ticks % 5 == 0) StayVisible();
             if (_shown != null && _shown.Light == s.Light && _shown.Title == s.Title && _shown.Text == s.Text && _shown.Theme == s.Theme) return;
             bool redraw = _shown == null || _shown.Light != s.Light;
             _shown = s;
@@ -215,31 +214,6 @@ namespace SpyCut.Tray
         void Later(object s, ToolStripDropDownClosedEventArgs e) { _menu.Closed -= Later; _menu.Show(_shown); }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
-
-        /// <summary>
-        /// Windows 11 puts new icons behind the arrow. This sets the switch from Settings > Taskbar > Other system tray icons
-        /// for this one icon, and only this one. Windows 10 has no such switch.
-        /// </summary>
-        static void StayVisible()
-        {
-            try
-            {
-                string me = Application.ExecutablePath;
-                using (var all = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings"))
-                {
-                    if (all == null) return;
-                    foreach (var n in all.GetSubKeyNames())
-                        using (var k = all.OpenSubKey(n))
-                        {
-                            if (k == null || !IsMe(k.GetValue("ExecutablePath") as string, me) || Equals(k.GetValue("IsPromoted"), 1)) continue;
-                            using (var w = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings\" + n, true)) if (w != null) w.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
-                        }
-                }
-            }
-            catch { }
-        }
-
-        static bool IsMe(string path, string me) { return string.Equals(path, me, StringComparison.OrdinalIgnoreCase); }
 
         void Open()
         {

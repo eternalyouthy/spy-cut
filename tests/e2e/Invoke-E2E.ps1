@@ -758,6 +758,7 @@ public sealed class E2ESink
             Check (@(($rec.findings | Where-Object { $_.id -eq 'autostart' }).details | Where-Object { $_ -match 'SpyCutTestApp' }).Count -eq 2) 'recording: names the Run key and the scheduled task'
             $s = [long]0; $rows | Where-Object { $_.Op -eq 'net-send' } | ForEach-Object { $s += $_.Bytes }
             Check ($got -eq 50000 -and $s -eq 50000) "recording: $s bytes sent, the listener received $got"
+            Check ($rec.internet.recorded -and ([long]$rec.internet.sent + [long]$rec.internet.thisPc.sent + (@($rec.internet.homeNetwork | ForEach-Object { [long]$_.sent }) | Measure-Object -Sum).Sum) -ge 50000) 'recording: the bytes sent are in the section INTERNET'
             Check ($rec.counts.lost -eq 0 -and $rec.counts.unreadable -eq 0) "recording: no events lost ($($rec.counts.lost)) or unreadable ($($rec.counts.unreadable))"
             Check (@($rec.processes | Where-Object { $_.image -like '*\schtasks.exe' -and $_.commandLine -match 'SpyCutTestApp' }).Count -eq 1) 'recording: command line of a program that ran for milliseconds (Security log)'
             Check (@($rec.processes | Where-Object { $_.depth -eq 0 }).Count -eq 1) 'recording: no programs of others in it'

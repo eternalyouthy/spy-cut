@@ -1090,7 +1090,7 @@ Until then an entry may read every protected app, and the Restore window says so
 
 ## D50 — Resisting starvation: our own priority, the offender's siblings, lag as a tamper signal
 
-*Implemented in 1.0 beta* (`src/Core/Starvation.cs`, `src/Core/Siblings.cs`). As built, where it differs from the plan or adds to it:
+*Implemented in 1.0* (`src/Core/Starvation.cs`, `src/Core/Siblings.cs`). As built, where it differs from the plan or adds to it:
 
 * **Order.** The offender's tree is frozen first, then the siblings are looked for and frozen, then the kill and the lockdown.
   Signatures, hashes and traffic of the siblings are judged only after the network is cut: until then they are merely held.
@@ -1556,7 +1556,7 @@ than the watchdog); recognising the test process by its name or path (both can b
 
 Known gaps: an administrator who studies SpyCut can fake a heartbeat or an announced change. The signature cache and
 `targets.json` are guarded only by the permissions of their folder. After a stop it can take up to 5 minutes until the watchdog
-notices. A changed audit policy or a removed audit entry is undone at once since 1.0 beta (D63). An `emergency-restore.ps1` from before 0.10.0 does not
+notices. A changed audit policy or a removed audit entry is undone at once since 1.0 (D63). An `emergency-restore.ps1` from before 0.10.0 does not
 announce its change of the mode, so the watcher undoes it: use the copy in `%ProgramData%\SpyCut\app`.
 
 ## D63: Tampering with the auditing is undone when it happens
@@ -1589,7 +1589,7 @@ policy), a removed audit entry is found by the watchdog (5 minutes) or the self-
 
 ## D64: A browser on a copy of your profile is a theft, a throwaway profile is not
 
-*Implemented in 1.1 beta* (`src/Core/Browsers.cs`). Current stealers let the real browser decrypt the cookies: they start it with a
+*Implemented in 1.1* (`src/Core/Browsers.cs`). Current stealers let the real browser decrypt the cookies: they start it with a
 debugging port and ask it. Google Chrome refuses debugging on its default profile folder since version 136, so they copy the profile
 first. Other Chromium builds do not have that check. The watcher therefore judges every start of a known browser (event 4688) by the profile it uses:
 
@@ -1640,7 +1640,7 @@ when passwords or cookies are read as well. A box about nothing teaches people t
 
 ## D68: An icon next to the clock that cannot be closed
 
-*Implemented in 1.1 beta* (`src/Tray/Tray.cs`, `src/Tray.psm1`, `src/Core/TrayKeeper.cs`). It shows at a glance whether SpyCut works, and one click
+*Implemented in 1.1* (`src/Tray/Tray.cs`, `src/Tray.psm1`, `src/Core/TrayKeeper.cs`). It shows at a glance whether SpyCut works, and one click
 opens the window after an alert.
 
 * **Green / yellow / red.** Green needs a working self-test (D62), not only a running process. Yellow: test mode, learning finished, sensors not verified yet. Red: network off, an
@@ -1648,8 +1648,8 @@ opens the window after an alert.
 * **Silence is red.** The icon outlives the watcher on purpose. If its status does not change for 150 s it turns red by itself. A missing or damaged status is never green.
 * **It has no rights.** It runs as the user, reads one file and starts the same window as the Desktop shortcut; Windows asks for administrator rights as before. Restoring
   the network from the icon without that prompt was rejected: malware running as the user could click it, too.
-* **No "Exit", no hiding.** The watcher starts it in each session where somebody is logged on, and again within about 10 seconds if it is ended (more slowly if it dies at once each time). On
-  Windows 11 it sets the switch that keeps its own icon on the taskbar, also after the user turned it off. Windows 10 has no such switch. There the icon can land behind the arrow.
+* **No "Exit".** The watcher starts it in each session where somebody is logged on, and again within about 10 seconds if it is ended (more slowly if it dies at once each time). Where it
+  sits is up to the user (changed in D74).
   An ended icon is no sign of tampering, and protection does not depend on it.
 * **The status file is public** to the users of the PC, so it holds a light, a title and a sentence, never a program, file or user name.
 * **A small program instead of a script:** about 23 MB of memory (PowerShell with a window needs several times that). It is compiled at install like the core and not signed. If
@@ -1660,7 +1660,7 @@ reports, message boxes and the Restore window are what counts.
 
 ## D69: Recording what one program does
 
-*Implemented in 1.2 beta* (`src/Core/Recorder.cs`, `src/Recording.psm1`, `src/recording-rules.json`, page **Record** in the window). The tripwire sees one moment, the read. A recording shows what
+*Implemented in 1.2* (`src/Core/Recorder.cs`, `src/Recording.psm1`, `src/recording-rules.json`, page **Record** in the window). The tripwire sees one moment, the read. A recording shows what
 a program leaves behind: dropped files, autostart entries, exceptions in Defender, connections.
 
 * **Our own event tracing session, not Procmon.** Its licence does not allow shipping it, and malware looks for it. ETW does not touch the watched program. The session exists only while
@@ -1681,7 +1681,7 @@ a program leaves behind: dropped files, autostart entries, exceptions in Defende
 Known gaps: Store packages (`.msix`) are installed by a service and not followed; nor are drivers, injected code and other services. A malicious administrator can stop the session: the
 recording then ends as "ended by something else" and is not green.
 
-## D70: What a review of 1.1 and 1.2 beta changed
+## D70: What a review of 1.1 and 1.2 changed
 
 A review of D64 - D69 found places where SpyCut said less than it knew, or trusted a text it should not. The rules that came out of it:
 
@@ -1711,7 +1711,7 @@ A review of D64 - D69 found places where SpyCut said less than it knew, or trust
 * **A forged finding does not silence a real one.** Quiet and loud findings have separate 24-hour windows.
 * **The icon stays red until somebody has seen the alert.** A reload behind other windows counted as looking. Now the window has to be in front.
 * **Names of mutexes prove nothing**, any program can create them. The icon asks whether it really runs already, and the watchdog reads who is recording from a file only administrators can write.
-* **Uninstalling gives back the "always show" switch** of the icon, in every user's account.
+* **Uninstalling gives back the "always show" switch** of the icon, in every user's account (since D74 it is not set any more).
 
 Not changed: relative script names (see D66). Resolving them would need the working folder of a process that is already gone, and guessing could put the wrong file in quarantine.
 
@@ -1808,6 +1808,28 @@ answers on two days. Known stolen certificates are the job of Microsoft Defender
 * **A launcher that cannot be checked gives a report, not a lockdown** (D64, D70). A copied profile with a debugging switch is the full response anyway.
 * **A candidate whose check fails is not learnable** (D56). That is on purpose.
 * **Known gaps:** a symbolic link on this PC may still point to a server; making one needs administrator rights or Developer Mode. The swap check does not see a protected file that was not put back.
+
+## D73: Everything about the internet in one section
+
+*Version 1.2.2.* The summary of a recording had one line with bytes among "For information". Whether more followed further down could not be seen.
+
+* **One section, INTERNET,** in `summary.txt` and in the window: per server the name, address, port, bytes, first and last time and the programs. Then names only looked up, the own network and
+  traffic inside the PC, which used to be left out. It is always there, so "none seen" is an answer. With gaps it says that there may have been more, and "not recorded" is never shown as "none".
+* **Warnings stay where they are** (upload, places thieves send data to) and are named again in the section.
+* **No content.** The addresses and amounts were recorded before; content still is not. It is nearly always encrypted, and decrypting it needs a root certificate of our own, a
+  danger for the whole PC (D61).
+* The words behind a port ("HTTPS, normally encrypted") are what the port is used for, not a finding.
+
+## D74: The icon stays where the user puts it
+
+*Version 1.2.2. Changes D68.* The icon switched itself to "always show" every 10 seconds, so it came out from behind the arrow again after every logon, whatever the user did. That is what
+unwanted programs do. Now it does not touch the setting: Windows puts it behind the arrow, and the user may drag it out. Cost: a red light is not in view at once. Alerts have a message box
+and a report anyway.
+
+An update from 1.1 - 1.2.1 removes the old setting once for every user. Who had dragged the icon out has to do it again: the two cannot be told apart. Explorer reads the setting only when it
+starts, so it counts from the next logon on.
+
+**The window's own icon.** It runs inside `powershell.exe`, and the taskbar showed PowerShell's icon. It now names itself to Windows (`SpyCut.Restore`), and the taskbar takes the icon of the window.
 
 ## Open items
 

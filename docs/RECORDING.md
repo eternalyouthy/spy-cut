@@ -44,6 +44,21 @@ Then one line per action, oldest first. The same action by the same process on t
 Registry paths begin with `HKLM` or `HKU\<account number>`. `?\` in front: the beginning of the path is not known. Reading files or the registry is not recorded, except reads of
 the passwords and sessions SpyCut watches: they are in the summary.
 
+## The internet in `summary.json`
+
+`internet` holds what the section INTERNET shows. Recordings made before version 1.2.2 do not have it.
+
+| Field | Content |
+|---|---|
+| `recorded` | `false`: Windows did not report the network, so nothing is known (this is not "none") |
+| `sent`, `received` | bytes to and from the internet, all servers together |
+| `servers` | per server `name`, `sent`, `received`, `firstUtc`, `lastUtc`, `addresses` (address:port, "(UDP)" if it is not TCP) and `programs`; most sent first. More than 200: the last one adds up the rest and has no addresses |
+| `onlyLookedUp` | names that were looked up without any data to or from them, at most 200 |
+| `homeNetwork` | the same as `servers`, for addresses of the local network |
+| `thisPc` | bytes between programs on this PC |
+
+"HTTPS", "HTTP" and so on in the summary come from the port number: what such a port is normally used for, not what was really spoken.
+
 ## What is missing
 
 `gaps` in `summary.json`, "Missing in this recording" in `summary.txt`: one sentence for everything SpyCut could not see, such as events Windows dropped or a Security log that was overwritten. An
