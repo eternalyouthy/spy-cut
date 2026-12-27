@@ -69,3 +69,8 @@ Invoke-Pester -Path tests
 
 The tests use Pester 3.4 syntax (`Should Be`), so the version that ships with Windows is
 enough.
+
+* Tests that change the system (audit settings, the Security log, the end-to-end test) run only elevated **and** with `SPYCUT_E2E=1`. CI sets this on its throw-away runner.
+  All tests, also the manual ones: [docs/TESTING.md](docs/TESTING.md).
+* To debug the watcher, stop the `Watcher` task and run `Watcher.ps1 -Console` elevated in `%ProgramData%\SpyCut\app\src`.
+* Logo: the sources are in `assets/logo` and `src/LogoGeometry.psd1`, see [docs/LOGO.md](docs/LOGO.md).

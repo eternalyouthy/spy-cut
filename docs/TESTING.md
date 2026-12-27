@@ -7,7 +7,7 @@ Three layers:
    latency measurement. CI runs it on every push on a fresh runner.
 3. **Manual tests** (this page): what needs a real desktop, real apps and a human. Do them in a
    **clean VM** (never on a machine with data you care about). Screenshots and numbers from
-   them go into the README without user names, host names or paths.
+   them go into docs/DETAILS.md without user names, host names or paths.
 
 Run everything with **Microsoft Defender fully on** (real-time, cloud-delivered protection,
 tamper protection). Write down any Defender detection; the design should change rather than
@@ -259,7 +259,7 @@ Then, with no report expected: `git fetch` over SSH, `ssh` to a server, GitHub D
 ## 3f. Recording (manual, clean VM or Windows Sandbox)
 
 1. The red dot at the top right > choose a normal signed installer > tick > **Start and record**. The administrator prompt of the installer looks as usual. Install, start the app, use it, **Stop and show result**.
-   The verdict is not red. **INTERNET** lists the servers it contacted, with times and programs. The taskbar button of the window has the SpyCut icon, not PowerShell's. Note size of `events.jsonl`, time and lost events (`summary.json`) for the README.
+   The verdict is not red. **INTERNET** lists the servers it contacted, with times and programs. The taskbar button of the window has the SpyCut icon, not PowerShell's. Note size of `events.jsonl`, time and lost events (`summary.json`) for docs/DETAILS.md.
 2. `tests\sim\New-TestInstaller.ps1` builds a harmless dubious installer: yellow, with the Run key, the scheduled task, the unsigned program and the unreadable PowerShell command. Undo: `-Remove`.
 3. **I will start it myself**: start it from Explorer within 5 minutes. Not started: the window says so.
 4. An `.msi`: the files the Windows Installer service wrote are in it.
@@ -366,7 +366,7 @@ What it does:
 * **Report**: FAIL items (missed probe, watcher down, audit policy off, dropped events, flush
   stopped, a lockdown in Test mode), items to look at (every detection that is not a probe,
   memory or handle growth, unexpected watcher restarts, ERROR lines, a Security log that
-  holds less than a day), probe latency, and one line of numbers for the README.
+  holds less than a day), probe latency, and one line of numbers for docs/DETAILS.md.
 
 While it runs, use the PC as usual and try to include: the browsers you use (with a browser
 update if one comes), Telegram, Discord, WhatsApp, Steam, password managers, backup and cloud
@@ -375,7 +375,7 @@ surprised you, with the time.
 
 All data stays in `%ProgramData%\SpyCut-FieldTest` (Administrators only). The report contains
 paths and program names from your PC: share it privately, never commit it. Only the numbers
-line goes into the README.
+line goes into docs/DETAILS.md.
 
 `tools/Measure-Soak.ps1` remains for a quick RAM and event-rate measurement on its own.
 
@@ -405,7 +405,7 @@ Show no user name or host name (use a neutral VM account name and host name).
 
 ## Recording results
 
-Fill the measurements table in the README:
+Fill the measurements table in docs/DETAILS.md:
 
 * E2E: median and p95 latency, and the number of trials;
 * exfiltration race: bytes after the read (median and maximum), and the answers for the child
