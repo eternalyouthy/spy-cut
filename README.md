@@ -15,16 +15,19 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.2.2. All planned functions are there, the long tests on real PCs are not finished.**
+> **Status: version 1.2.2. All planned functions are there and in daily use on real PCs.**
+> It runs on the developer's own Windows 11 PC and on those of friends. On the developer's PC, version 1.2.2 has been in
+> normal use for 4 days without a single false alarm; before that, a 48 h field test of an early version found the
+> false alarms that have been fixed since.
+>
 > A first install starts in [learning mode](#learning-mode) (or in Armed mode, if you
 > choose so): **unknown unsigned programs and scripts are killed and the network is cut from the
 > first minute.** To only watch, install with `-Mode Test`.
 > CI runs a full cycle (install, kill, lockdown, report with the leak check, quarantine, restore, learning and its
 > review, uninstall) elevated on a fresh Windows Server runner on every push. There the block rules
-> are swapped for rules that block only a test network, and the parts that need a desktop
-> (message box, Desktop reports, UAC, the Restore window, Remote Desktop, the adapter
-> fallback) do not run. Manual tests on a desktop VM and a 48 h field test on a real PC are
-> still open. See [Roadmap](#roadmap).
+> are swapped for rules that block only a test network, and the parts that need a desktop do not run. Of those, the real
+> network cut, the message box, the reports and the Restore window with its UAC prompt have been used on a real PC. Still
+> to be tested by hand: Remote Desktop, the adapter fallback, a restart during a lockdown. See [Roadmap](#roadmap).
 
 ## What it is, and what it isn't
 
@@ -35,6 +38,7 @@ not replace it.
 
 * mass-market stealers running as the normal user, or as admin without being specifically
   aware of this tool;
+* a trusted app that was taken over: see [A hijacked app gets no further](#a-hijacked-app-gets-no-further);
 * someone at the keyboard, or connected over RDP or remote-access software, browsing your
   credential files.
 
@@ -87,6 +91,30 @@ not replace it.
   * **Restore shortcut:** a program running as you can change any shortcut on your Desktop.
     The UAC prompt is the real gate: only confirm it right after you double-clicked the
     shortcut yourself.
+
+## A hijacked app gets no further
+
+A valid signature is no free pass. Each app may read **its own** data and nobody else's. Discord has no business in your
+browser, your wallets or your Telegram, so if it reads them, it is killed and the network is cut, however genuine its
+signature is.
+
+This matters when the attacker comes in through a program you trust: an unknown hole (zero-day) in a messenger, or malicious
+code patched into Discord's own files. The account of that one app may be lost. But when the attacker goes on from there to
+your browser passwords, your other messengers or your wallets, SpyCut kills the app right after the first protected file it reads.
+
+| Who reads | Whose data | Armed | Learn |
+|---|---|---|---|
+| Discord, Telegram, Steam, a wallet, ... (signed) | another app's | **Killed, network cut** | **Killed, network cut** |
+| A browser | a messenger's or a wallet's | **Killed, network cut** | **Killed, network cut** |
+| A browser | another browser's (Edge imports from Chrome) | Report only | Report only |
+| Any other signed program SpyCut does not know | any protected app's | **Killed, network cut** | Recorded only |
+| Unsigned program or script | any protected app's | **Killed, network cut** | **Killed, network cut** |
+
+Exceptions are Defender, Windows Search, OneDrive in the folders it syncs, a few tools that read one app's data by design (NVIDIA's reads
+Steam's game list), and what you allowed yourself. Signed programs are killed but not quarantined.
+
+The limits: the hijacked app's **own** data is not protected from it. And as with every alert, SpyCut acts right *after* the first
+read, so look at [Did anything leak?](#did-anything-leak) in the report.
 
 ## Prior art
 
@@ -547,8 +575,9 @@ Read these limits before you rely on it:
    offline within 10 s, then resumes it, so updates don't raise false alerts. If the
    signature is wrong or the check times out, it reports. A file-system watcher also
    pre-verifies new versions as soon as an updater writes them.
-4. A validly signed *other* known app reading the data (for example Edge importing from
-   Chrome) is reported with low severity, never as a full alert. Repeated reads by the same
+4. A validly signed known **browser** reading another browser's data (for example Edge importing from
+   Chrome) is reported with low severity, never as a full alert. Any other known app that reads data
+   not its own [is stopped](#a-hijacked-app-gets-no-further). Repeated reads by the same
    program of the same app's data (a browser started again and again with fresh profiles by
    automation) are grouped: one report and one message box per pair and 24 hours; later reads
    only add to that report in `%ProgramData%\SpyCut\reports`.
@@ -623,7 +652,7 @@ not measured yet.
 | 4663 events per minute, normal use | – | `tools/FieldTest.ps1` ([TESTING.md §8](docs/TESTING.md)) |
 | Watcher RAM over 48 h (start → end, growth per hour) and CPU | – | `tools/FieldTest.ps1` |
 | Self-check probes detected in 48 h of normal use (read → detected) | – | `tools/FieldTest.ps1` |
-| False positives in 48 h of normal use | – | `tools/FieldTest.ps1` |
+| False alarms in 4 days of normal use | 0 ³ | reports and Application log |
 | Microsoft Defender (real-time, cloud, tamper protection) | – | [TESTING.md §9](docs/TESTING.md) |
 | Smart App Control | – | [TESTING.md §9](docs/TESTING.md) |
 
@@ -639,6 +668,8 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 
 ² Printed as a notice by every CI run; not yet collected here.
 
+³ Version 1.2.2 on one Windows 11 PC, December 2026: no alert of any kind.
+
 ## Roadmap
 
 | Milestone | Content | State |
@@ -646,13 +677,13 @@ milliseconds, switching the block rules on a few dozen. These runs predate the W
 | 0 | Repo skeleton, privacy leak guard, CI | done |
 | 1 | Discovery, signature cache, `config.json`, install summary | done |
 | 2 | SACL arming, persistent event watcher (C# shim), suspend-verify-resume, watchdog, `-Mode Test` | **done** |
-| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, report per user, alert message box | **done** (CI end-to-end; desktop-only parts not yet tested on a VM) |
-| 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; reboot during a lockdown and real traffic not yet tested on a VM) |
-| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window itself not yet tested on a VM) |
+| 3 | Freeze + kill through held handles, safe ancestor kill, relaunch watch, quarantine, firewall lockdown via pre-created rules, RDP safety, report per user, alert message box | **done** (CI end-to-end; real network cuts, message box and reports on a real PC; Remote Desktop and the adapter fallback not yet tested) |
+| 3b | Lockdown that firewall off / reset does not lift: own WFP filters, every undo blocked again at once and reported | **implemented** (unit tests; CI end-to-end with a TEST-NET-only scope; a restart during a lockdown not yet tested) |
+| 4 | Restore shortcut + UI, false-positive whitelisting, restore from quarantine | **done** (restore logic in CI; the window used on a real PC after real lockdowns) |
 | 5a | [Learning mode](#learning-mode): signed unknown readers are recorded, everything else is still stopped; review; trust limited to one app; length of your choice | **implemented** (unit tests; CI end-to-end; the windows and the reminder not yet tested on a VM) |
 | 5e | Graphical installer (dark and light): install, update, uninstall | **implemented** (unit tests; CI installs and uninstalls with the finished file); [releases](https://github.com/eternalyouthy/spy-cut/releases) built by GitHub Actions |
 | 5b | ["Did anything leak?"](#did-anything-leak): bytes sent after the read, where to, and a conclusion in the report | **implemented** (unit tests; the count checked against a local listener in Windows Sandbox; in the CI end-to-end test) |
-| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | functions **done**; field test, measurements and demo GIF open |
+| 5 | [Alerts when SpyCut itself is stopped](#if-spycut-itself-was-stopped) (**done**), resistance to an overloaded PC and to helpers of the thief (**done**), full test suite, measurements table, demo GIF, `v1.0` | functions **done**; in daily use on real PCs; some measurements and the demo GIF open |
 | v1.1 | Browser started on a copied profile or for debugging, browser listening on TCP, Chrome event 257, quarantine of script payloads, Sysmon, status icon | **implemented** (unit tests; a real Chrome with a made-up profile; not yet tested on a VM) |
 | v1.2 | [Recording](#recording-what-does-this-program-really-do): what one installer and everything it started did | **implemented** (unit tests; a made-up installer recorded in Windows Sandbox and in the CI end-to-end test; not yet tried with real installers) |
 
