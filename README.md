@@ -528,7 +528,7 @@ change. This makes the generic ways loud, not every way impossible. The signatur
 ### Autostart: what starts by itself?
 
 Malware that wants to stay has to start again after a restart. The page **Autostart** lists what starts by itself on this PC: sign-in entries, Startup folders, services, scheduled tasks,
-Store apps and WMI subscriptions. Every entry is in one of five lists, the newest on top. Each list can be folded:
+Store apps and WMI subscriptions. Every entry is in one of five lists, the newest on top. Each list can be folded; **Signed** and **SpyCut** are folded at first, and a search opens all:
 
 | List | What is in it |
 |---|---|

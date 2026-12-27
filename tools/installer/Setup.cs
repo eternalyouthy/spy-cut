@@ -288,7 +288,15 @@ namespace SpyCut.Setup
                 Get<TextBlock>("RunText").Text = "Please wait until this is finished, then close the window.";
             };
             Window.Closed += delegate { if (payload != null) payload.Dispose(); };
-            Window.SourceInitialized += delegate { Native.RoundCorners(new WindowInteropHelper(Window).Handle); };
+            // the frame around what has the focus: only for somebody who goes through the window with Tab
+            Window.PreviewKeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Tab) Window.Resources["FocusRing"] = Window.Resources["Accent"]; };
+            Window.PreviewMouseDown += delegate { Window.Resources.Remove("FocusRing"); };
+            Window.Deactivated += delegate { Window.Resources.Remove("FocusRing"); };
+            Window.SourceInitialized += delegate
+            {
+                IntPtr h = new WindowInteropHelper(Window).Handle; Native.RoundCorners(h);
+                HwndSource.FromHwnd(h).AddHook(SpyCut.Core.MaxWindow.Hook);          // a double click on the title maximizes
+            };
         }
 
         // ------------------------------------------------------------ look

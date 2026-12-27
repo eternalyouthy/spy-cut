@@ -54,7 +54,7 @@
             <RadioButton x:Name="ThemeLight" Style="{DynamicResource Segment}" GroupName="theme" AutomationProperties.Name="Light theme"><TextBlock Text="Light" FontSize="12.5"/></RadioButton>
           </UniformGrid>
         </Border>
-        <RadioButton x:Name="NavRecord" DockPanel.Dock="Right" Style="{DynamicResource RecordDot}" Margin="0,0,14,0" VerticalAlignment="Center" AutomationProperties.Name="Record a program" ToolTip="Record what a program does"><Ellipse x:Name="NavRecordDot" Width="10" Height="10" Fill="#F03A3E"/></RadioButton>
+        <RadioButton x:Name="NavRecord" DockPanel.Dock="Right" Style="{DynamicResource RecordDot}" Margin="0,0,14,0" VerticalAlignment="Center" AutomationProperties.Name="Record a program" ToolTip="Record what a program does"><Ellipse x:Name="NavRecordDot" Width="9" Height="9" Fill="#F03A3E"/></RadioButton>
         <Button x:Name="AboutBtn" Style="{DynamicResource Brand}" Padding="10,5,12,5" Margin="0,0,20,0" VerticalAlignment="Center" AutomationProperties.Name="About SpyCut" ToolTip="About SpyCut"><StackPanel Orientation="Horizontal"><Viewbox Width="26" Height="26" Margin="0,0,10,0"><Canvas Width="64" Height="64">
           <Path Fill="{DynamicResource LogoTop}" Data="M55,19.5 L55,13 L32,5 L9,13 L9,30 C9,34.259 9.806,38.034 11.258,41.371 Z"/>
           <Path Fill="#0090FF" Data="M55,25.5 L55,30 C55,45 45,54 32,59 C24.535,56.129 18.059,51.939 13.898,46.051 Z"/>
@@ -250,12 +250,12 @@
             <StackPanel x:Name="AutoKnown"><TextBlock x:Name="AutoKnownText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListKnown" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="Not signed, but you know it"/></StackPanel>
           </StackPanel>
           <DockPanel Margin="0,22,0,0" LastChildFill="False">
-            <ToggleButton x:Name="AutoFoldSigned" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="True" AutomationProperties.Name="Signed"><StackPanel Orientation="Horizontal"><TextBlock Text="Signed"/><TextBlock x:Name="AutoCountSigned" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
+            <ToggleButton x:Name="AutoFoldSigned" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="False" AutomationProperties.Name="Signed"><StackPanel Orientation="Horizontal"><TextBlock Text="Signed"/><TextBlock x:Name="AutoCountSigned" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
             <Button x:Name="AutoWindows" DockPanel.Dock="Right" Style="{DynamicResource BtnLink}" Height="32"/>
           </DockPanel>
           <StackPanel x:Name="AutoSigned"><TextBlock x:Name="AutoSignedText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListSigned" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="Signed"/></StackPanel>
           <StackPanel x:Name="AutoBlockOwn" Margin="0,22,0,0">
-            <ToggleButton x:Name="AutoFoldOwn" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="True" AutomationProperties.Name="SpyCut"><StackPanel Orientation="Horizontal"><TextBlock Text="SpyCut"/><TextBlock x:Name="AutoCountOwn" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
+            <ToggleButton x:Name="AutoFoldOwn" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="False" AutomationProperties.Name="SpyCut"><StackPanel Orientation="Horizontal"><TextBlock Text="SpyCut"/><TextBlock x:Name="AutoCountOwn" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
             <StackPanel x:Name="AutoOwn"><TextBlock x:Name="AutoOwnText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListOwn" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="SpyCut"/></StackPanel>
           </StackPanel>
           <TextBlock x:Name="AutoFoot" Style="{DynamicResource D}" FontSize="12.5" Margin="16,22,0,0"/>
@@ -423,7 +423,7 @@
     <Image x:Name="Fade" Grid.RowSpan="2" IsHitTestVisible="False" Visibility="Collapsed" Stretch="Fill"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
       <Button x:Name="MinBtn" Style="{DynamicResource Caption}" Height="52" AutomationProperties.Name="Minimize"><Path Data="M0,0 L10,0" Stroke="{DynamicResource Muted}" StrokeThickness="1.2"/></Button>
-      <Button x:Name="MaxBtn" Style="{DynamicResource Caption}" Height="52" AutomationProperties.Name="Maximize"><Path Data="M0,0 L9,0 L9,9 L0,9 Z" Stroke="{DynamicResource Muted}" StrokeThickness="1.2"/></Button>
+      <Button x:Name="MaxBtn" Style="{DynamicResource Caption}" Height="52" AutomationProperties.Name="Maximize"><Path x:Name="MaxMark" Data="M0,0 L9,0 L9,9 L0,9 Z" Stroke="{DynamicResource Muted}" StrokeThickness="1.2"/></Button>
       <Button x:Name="CloseBtn" Style="{DynamicResource Caption}" Height="52" AutomationProperties.Name="Close"><Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="{DynamicResource Muted}" StrokeThickness="1.2"/></Button>
     </StackPanel>
   </Grid>

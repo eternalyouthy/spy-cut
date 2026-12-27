@@ -13,6 +13,8 @@ One section per version. GitHub Actions copies it into the release of that versi
 * SpyCut looks at every sign-in and once a day, so it knows when a new entry came. **Refresh** looks at once and shows how far it is; until a look was made since you opened SpyCut, the button and the time stand out. For entries older than this version, the date is an estimate.
 * An update works while the SpyCut window is open; the setup says that the window has to be opened again. Uninstalling closes the window.
 * The setup shows its notes in full: what Microsoft Defender found is named, each threat once, and technical errors are under "Show details".
+* A maximized window leaves a taskbar that hides itself reachable, and the button at the top shows that the window is maximized. **Signed** and **SpyCut** are folded when you open the page; a search opens all lists.
+* No blue frame any more around what you clicked. It only shows while you go through the window with the Tab key.
 * **Recording is now the red dot** at the top right, next to Dark and Light. It blinks while a recording runs.
 
 ## 1.3.1

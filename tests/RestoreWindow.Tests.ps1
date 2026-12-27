@@ -450,10 +450,34 @@ Describe 'Restore window: what starts by itself' {
         [void](New-AutoUi (New-List 600) (New-List)); @($calls) -join '|' | Should Be 'Saved|Check'
         [void](New-AutoUi $null (New-List)); @($calls) -join '|' | Should Be 'Saved|Check'
     }
-    It 'puts what is not signed first, newest on top, and both lists are open' {
+    It 'puts what is not signed first, newest on top' {
         $ui = New-AutoUi (New-List) $null
         Names $ui 'Open' | Should Be 'fresh,old'; Names $ui 'Signed' | Should Be 'beta,alpha'; (El $ui 'AutostartCount').Text | Should Be '2'
-        foreach ($x in 'Open', 'Signed') { (El $ui "Auto$x").Visibility | Should Be 'Visible'; (El $ui "AutoFold$x").IsChecked = $false; (El $ui "Auto$x").Visibility | Should Be 'Collapsed' }
+    }
+    It 'opens with Signed and SpyCut folded; a search opens all lists and gives them back' {
+        $ui = New-AutoUi (New-List) $null; $open = { @('New', 'Open', 'Known', 'Signed', 'Own' | Where-Object { [bool](El $ui "AutoFold$_").IsChecked }) -join ',' }
+        & $open | Should Be 'New,Open,Known'; (El $ui 'AutoSigned').Visibility | Should Be 'Collapsed'; (El $ui 'AutoOwn').Visibility | Should Be 'Collapsed'; (El $ui 'AutoOpen').Visibility | Should Be 'Visible'
+        (El $ui 'AutoFoldOpen').IsChecked = $false; (El $ui 'AutoOpen').Visibility | Should Be 'Collapsed'
+        (El $ui 'AutoSearch').Text = 'be'; (El $ui 'AutoSearch').Text = 'beta'; & $open | Should Be 'New,Open,Known,Signed,Own'; (El $ui 'AutoSigned').Visibility | Should Be 'Visible'
+        (El $ui 'AutoSearch').Text = ''; & $open | Should Be 'New,Known'
+        Click $ui 'AutoWindows'; & $open | Should Be 'New,Known,Signed'
+    }
+    It 'draws the blue frame only for somebody who uses Tab' {
+        $ui = New-AutoUi (New-List) $null; $ring = { $ui.Window.FindResource('FocusRing').Color.A }; $set = { param($on) Set-FocusRing $on }
+        & $ring | Should Be 0; & (Get-Module RestoreWindow) $set $true; & $ring | Should Be 255; & (Get-Module RestoreWindow) $set $false; & $ring | Should Be 0
+        $t = [IO.File]::ReadAllText((Join-Path $repo 'src\Theme.xaml')); $t | Should Not Match 'IsKeyboardFocused" Value="True"><Setter[^>]*BorderBrush'
+    }
+    It 'shows on the button whether the window is maximized' {
+        $ui = New-AutoUi (New-List) $null; $b = El $ui 'MaxBtn'; $name = { [Windows.Automation.AutomationProperties]::GetName($b) }; $was = (El $ui 'MaxMark').Data.ToString()
+        & (Get-Module RestoreWindow) { param($w) $w.WindowState = 'Maximized'; Update-MaxButton } $ui.Window; & $name | Should Be 'Restore down'; (El $ui 'MaxMark').Data.ToString() | Should Not Be $was
+        & (Get-Module RestoreWindow) { param($w) $w.WindowState = 'Normal'; Update-MaxButton } $ui.Window; & $name | Should Be 'Maximize'; (El $ui 'MaxMark').Data.ToString() | Should Be $was
+    }
+    It 'leaves a strip only where a taskbar hides, and never covers one that is always there' {
+        $rect = { param($l, $t, $r, $b) $x = New-Object SpyCut.Core.MaxWindow+RECT; $x.Left = $l; $x.Top = $t; $x.Right = $r; $x.Bottom = $b; $x }
+        $fit = { param($m, $w, $h) $r = [SpyCut.Core.MaxWindow]::Fit($m, $w, [bool[]]$h); "$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)" }
+        $m = & $rect -1920 0 0 1080
+        & $fit $m $m @(0, 0, 0, 1) | Should Be '-1920,0,0,1078'; & $fit $m $m @(1, 1, 1, 0) | Should Be '-1918,2,-2,1080'; & $fit $m $m @(0, 0, 0, 0) | Should Be '-1920,0,0,1080'
+        & $fit $m (& $rect -1920 0 0 1032) @(0, 0, 0, 0) | Should Be '-1920,0,0,1032'
     }
     It 'sorts both lists with one click, and the other way round with the next' {
         $ui = New-AutoUi (New-List) $null

@@ -252,6 +252,8 @@ Then, with no report expected: `git fetch` over SSH, `ssh` to a server, GitHub D
 9. The button next to **New**: 3, 7, 30 days, then an own number (Enter and **Show**): signed and unsigned entries of that time move up, the others go back to their lists. Close and open SpyCut: the number is still there.
 10. **I know this** on an unsigned entry: it moves to *Not signed, but you know it*, the number on the tab goes down. Change one byte of its file > **Refresh**: back under *To check*, *Changed, not signed*.
 11. The list **SpyCut** has its own tasks only. A task of your own named "SpyCut something" is not in it.
+12. Taskbar set to hide itself, SpyCut maximized (button, double click on the title, Win+Up; on each screen): the taskbar comes out at the edge, the button shows two squares. With a taskbar that is always there, the window ends above it. The same with `SpyCut-Setup.exe`.
+13. Click through the window, also after typing: no blue frame. Tab: the frame shows and moves; a click removes it.
 
 ## 3f. Recording (manual, clean VM or Windows Sandbox)
 

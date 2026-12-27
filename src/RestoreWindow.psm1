@@ -64,7 +64,7 @@ function New-STRestoreWindow {
         Working = $false; Busy = $false; CloseAfter = $false; Sheet = $null; Reply = 'no'; Frame = $null; Poll = $null; Job = $null
         Shell = $null; Starting = $null; Local = $false; FocusBefore = $null
         RecFile = $null; Rec = $null; RecTimer = $null; RecGuard = $null; RecShown = $null; RecEnding = $false; Recordings = $null; Newest = ''; Unseen = $false
-        Auto = $null; AutoRows = @(); AutoOf = $null; AutoJob = $null; AutoShell = $null; AutoTimer = $null; AutoSort = 'Since'; AutoDown = $true; AutoWindows = $false; AutoError = ''; AutoLook = $null; AutoNow = $null; AutoPick = $null; AutoSorted = $false; AutoDays = 0; AutoDone = $false; AutoBlink = $false
+        Auto = $null; AutoRows = @(); AutoOf = $null; AutoJob = $null; AutoShell = $null; AutoTimer = $null; AutoSort = 'Since'; AutoDown = $true; AutoWindows = $false; AutoError = ''; AutoLook = $null; AutoNow = $null; AutoPick = $null; AutoSorted = $false; AutoDays = 0; AutoDone = $false; AutoBlink = $false; AutoFolds = $null
         Watch = $null; Refresh = $null; Stamp = ''; Age = [Diagnostics.Stopwatch]::StartNew()
     }
     if ($Start) { Start-Background }
@@ -103,8 +103,16 @@ function New-STRestoreWindow {
     (Get-El 'MaxBtn').add_Click({ $script:W.Window.WindowState = if ($script:W.Window.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' } })
     (Get-El 'CloseBtn').add_Click({ $script:W.Window.Close() })
     (Get-El 'PageHome').add_SizeChanged({ [Windows.Controls.Canvas]::SetLeft((Get-El 'HeroGlow'), ((Get-El 'PageHome').ActualWidth - 1000) / 2) })
-    # A maximized window without a system frame reaches past the screen by the width of that frame.
-    $w.add_StateChanged({ $t = [Windows.SystemParameters]::WindowResizeBorderThickness.Left + 4; (Get-El 'Frame').Margin = New-Object Windows.Thickness ($(if ($script:W.Window.WindowState -eq 'Maximized') { $t } else { 0 })) })
+    # Without a system frame, a maximized window covers the screen to the last pixel and a taskbar that hides itself cannot come out (D83).
+    $w.add_SourceInitialized({
+        try {
+            $hook = [Delegate]::CreateDelegate([Windows.Interop.HwndSourceHook], [SpyCut.Core.MaxWindow].GetMethod('Hook'))
+            [Windows.Interop.HwndSource]::FromHwnd((New-Object Windows.Interop.WindowInteropHelper $script:W.Window).Handle).AddHook($hook)
+        } catch { Write-STLog WARN "restore window: size of the maximized window: $_" }
+    })
+    $w.add_StateChanged({ Update-MaxButton })
+    $w.add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Tab') { Set-FocusRing $true } })
+    $w.add_PreviewMouseDown({ Set-FocusRing $false }); $w.add_Deactivated({ Set-FocusRing $false })
     $w.add_PreviewKeyDown({ param($s, $e)
         if ($e.Key -ne 'Escape') { return }
         if ($script:W.Busy) { $e.Handled = $true } elseif ((Get-El 'About').IsVisible -and (Get-El 'About').IsHitTestVisible) { Hide-STWindowAbout; $e.Handled = $true } elseif ($script:W.Sheet) { Close-Sheet 'no'; $e.Handled = $true } elseif ($script:W.Review) { Close-STReview $script:W.Review; $e.Handled = $true }
@@ -115,6 +123,18 @@ function New-STRestoreWindow {
         elseif ($script:W.Working) { $e.Cancel = $true; $script:W.CloseAfter = $true; if ($script:W.Sheet) { Close-Sheet 'no' } }        # an open question: "no", then close
     })
     return $script:W
+}
+
+function Set-FocusRing([bool]$On) {
+    <# The frame around the button that has the focus: only for somebody who goes through the window with Tab. #>
+    $r = $script:W.Window.Resources
+    if ($On) { $r['FocusRing'] = $r['Accent'] } else { $r.Remove('FocusRing') }
+}
+
+function Update-MaxButton {
+    $max = $script:W.Window.WindowState -eq 'Maximized'; $b = Get-El 'MaxBtn'
+    (Get-El 'MaxMark').Data = [Windows.Media.Geometry]::Parse($(if ($max) { 'M0,2.5 L6.5,2.5 L6.5,9 L0,9 Z M2.5,2.5 L2.5,0 L9,0 L9,6.5 L6.5,6.5' } else { 'M0,0 L9,0 L9,9 L0,9 Z' }))
+    [Windows.Automation.AutomationProperties]::SetName($b, $(if ($max) { 'Restore down' } else { 'Maximize' }))
 }
 
 function Show-STRestoreWindow {
@@ -850,9 +870,9 @@ function Initialize-Autostart {
     foreach ($d in 'Know', 'Folder', 'Freeze', 'End', 'Off', 'Delete') { $b = Get-El "AutoDo$d"; $b.Tag = $d; $b.add_Click({ param($s, $e) $script:W.Job = $s.Tag; (Get-El 'AutoMenu').IsOpen = $false; Invoke-Safely { Invoke-AutoAction ([string]$script:W.Job) } }) }
     (Get-El 'AutoMenuBox').add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { (Get-El 'AutoMenu').IsOpen = $false; $e.Handled = $true } })
     foreach ($c in 'Name', 'Sign', 'Type', 'Since', 'Now') { $b = Get-El "AutoSort$c"; $b.Tag = $c; $b.add_Click({ param($s, $e) Set-AutoSort $s.Tag }) }
-    (Get-El 'AutoSearch').add_TextChanged({ Set-Shown (Get-El 'AutoSearchHint') (-not (Get-El 'AutoSearch').Text); Update-Autostart })
-    (Get-El 'AutoWindows').add_Click({ $script:W.AutoWindows = -not $script:W.AutoWindows; Update-Autostart })
-    foreach ($x in $script:AutoGroups) { $f = Get-El "AutoFold$x"; $f.Tag = $x; foreach ($ev in 'Checked', 'Unchecked') { $f."add_$ev"({ param($s, $e) Set-Shown (Get-El "Auto$($s.Tag)") ([bool]$s.IsChecked) }) } }
+    (Get-El 'AutoSearch').add_TextChanged({ Set-Shown (Get-El 'AutoSearchHint') (-not (Get-El 'AutoSearch').Text); Update-AutoFolds; Update-Autostart })
+    (Get-El 'AutoWindows').add_Click({ $script:W.AutoWindows = -not $script:W.AutoWindows; if ($script:W.AutoWindows) { (Get-El 'AutoFoldSigned').IsChecked = $true }; Update-Autostart })
+    foreach ($x in $script:AutoGroups) { $f = Get-El "AutoFold$x"; $f.Tag = $x; foreach ($ev in 'Checked', 'Unchecked') { $f."add_$ev"({ param($s, $e) Set-Shown (Get-El "Auto$($s.Tag)") ([bool]$s.IsChecked) }) }; Set-Shown (Get-El "Auto$x") ([bool]$f.IsChecked) }
     foreach ($d in 1, 3, 7, 30) { $b = Get-El "AutoDays$d"; $b.Tag = $d; $b.add_Click({ param($s, $e) Set-AutoDays $s.Tag }) }
     (Get-El 'AutoDays').add_Click({ $n = Get-AutoDays; (Get-El 'AutoDaysInput').Text = $(if ($n -in 1, 3, 7, 30) { '' } else { "$n" }); $m = Get-El 'AutoDaysMenu'; $m.IsOpen = $false; $m.IsOpen = $true; [void](Get-El 'AutoDays1').Focus() })
     (Get-El 'AutoDaysInput').add_TextChanged({ (Get-El 'AutoDaysOk').IsEnabled = [bool]((Get-El 'AutoDaysInput').Text -match '^0*[1-9][0-9]*$') })
@@ -862,6 +882,14 @@ function Initialize-Autostart {
         if ($e.Key -eq 'Escape') { (Get-El 'AutoDaysMenu').IsOpen = $false; $e.Handled = $true }
         elseif ($e.Key -eq 'Return' -and (Get-El 'AutoDaysInput').IsKeyboardFocusWithin) { $e.Handled = $true; if ((Get-El 'AutoDaysOk').IsEnabled) { Set-AutoDays (Get-El 'AutoDaysInput').Text } } })
     Update-Autostart
+}
+
+function Update-AutoFolds {
+    <# A search opens all lists, so that nothing it finds stays hidden; without one they are as before. #>
+    $find = [bool](Get-El 'AutoSearch').Text.Trim()
+    if ($find -eq [bool]$script:W.AutoFolds) { return }
+    if ($find) { $script:W.AutoFolds = @{}; foreach ($x in $script:AutoGroups) { $f = Get-El "AutoFold$x"; $script:W.AutoFolds[$x] = [bool]$f.IsChecked; $f.IsChecked = $true } }
+    else { $old = $script:W.AutoFolds; $script:W.AutoFolds = $null; foreach ($x in $script:AutoGroups) { (Get-El "AutoFold$x").IsChecked = $old[$x] } }
 }
 
 function Test-AutoFold($From) {

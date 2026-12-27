@@ -70,7 +70,7 @@ try {
     if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
     $refs = 'System.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll', 'WPF\WindowsBase.dll', 'WPF\PresentationCore.dll', 'WPF\PresentationFramework.dll', 'WPF\UIAutomationTypes.dll'
     $cscArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/warnaserror+', "/out:$OutFile", "/win32icon:$icon", "/win32manifest:$(Join-Path $PSScriptRoot 'Setup.manifest')",
-        "/resource:$zip,payload.zip", "/resource:$(Join-Path $PSScriptRoot 'Setup.xaml'),Setup.xaml", "/resource:$(Join-Path $repo 'src\Theme.xaml'),Theme.xaml", "/resource:$icon,spycut.ico") + @($refs | ForEach-Object { "/reference:$(Join-Path $fw $_)" }) + @((Join-Path $PSScriptRoot 'Setup.cs'), $asm)
+        "/resource:$zip,payload.zip", "/resource:$(Join-Path $PSScriptRoot 'Setup.xaml'),Setup.xaml", "/resource:$(Join-Path $repo 'src\Theme.xaml'),Theme.xaml", "/resource:$icon,spycut.ico") + @($refs | ForEach-Object { "/reference:$(Join-Path $fw $_)" }) + @((Join-Path $PSScriptRoot 'Setup.cs'), (Join-Path $repo 'src\Core\MaxWindow.cs'), $asm)
     & $csc @cscArgs
     if ($LASTEXITCODE) { throw "csc failed ($LASTEXITCODE)" }
     Write-Host "Built $OutFile ($([math]::Round((Get-Item -LiteralPath $OutFile).Length / 1KB)) KB, version $info, $($files.Count) files inside)" -ForegroundColor Green

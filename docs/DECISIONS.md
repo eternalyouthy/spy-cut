@@ -1955,6 +1955,14 @@ Considered and rejected: pinning only path and name (a swapped file would stay h
 * **Uninstall:** the window is asked to close, may finish what it is doing for up to ten seconds, and is then ended. It is recognised by the installed `Restore.ps1` on its command line, so no other PowerShell is touched.
 * **Notes of the setup:** a note keeps the lines that belong to it (before, "Defender found 14 threats:" ended at the colon), Defender's threats are listed once each with their number and last date, and the text of a technical error is only in the details.
 
+## D83: The maximized window, and the blue frame
+
+*Version 1.3.2* (`src/Core/MaxWindow.cs`, `Set-FocusRing`). The window draws its own frame. Maximized, it covered the screen to the last pixel and beyond, Windows took it for a full-screen program, and a taskbar that hides itself did not come out.
+
+* The place Windows is about to give the maximized window is changed (`WM_WINDOWPOSCHANGING`): the work area of its screen, less two pixels at an edge where a taskbar hides. The size limits of `WM_GETMINMAXINFO` were not used: Windows converts them from the main screen, which goes wrong with screens of different sizes. The setup window uses the same code.
+* Measured with the real window on a PC with a hidden taskbar: before, the taskbar stayed away with the mouse at the edge; now it comes out.
+* **The blue frame around the focused control** is seen only after the Tab key and goes at the next click. WPF shows it whenever the last input was a key, so it kept turning up in normal use. It was not removed altogether: without it, nobody can use the window by keyboard.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses
