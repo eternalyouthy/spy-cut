@@ -609,6 +609,12 @@ namespace SpyCut.Core
         public const int MaxBytes = 1 << 20;
         /// <summary>What Look says about a file it may not open.</summary>
         public const string Closed = "a file whose permissions keep SpyCut out";
+        /// <summary>What Look says about a private key. A key may have any name, so for the app "ssh" that is no disguise.</summary>
+        public const string PrivateKey = "a private key (SSH)";
+        // OpenSSH, PEM / PKCS#8 (also encrypted), ssh.com (RFC 4716 style) and PuTTY. Public keys and certificates do not match.
+        static readonly System.Text.RegularExpressions.Regex KeyHeader = new System.Text.RegularExpressions.Regex(
+            @"^(-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----|---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----|PuTTY-User-Key-File-\d+: )",
+            System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         static readonly string[] SqliteTables = { "logins", "cookies", "credit_cards", "token_service", "moz_cookies", "nssPrivate", "nssPublic" };
         // Every string of a group must be present.
         static readonly string[][] TextMarkers = {
@@ -644,6 +650,7 @@ namespace SpyCut.Core
                 foreach (var m in TextMarkers[g]) if (s.IndexOf(m, StringComparison.Ordinal) < 0) { all = false; break; }
                 if (all) return TextNames[g];
             }
+            if (KeyHeader.IsMatch(s)) return PrivateKey;
             // LevelDB table (.ldb): the last 8 bytes are its magic number
             if (tail != null && tail.Length == 8 && BitConverter.ToUInt64(tail, 0) == 0xdb4775248b80fb57UL) return "a LevelDB table (extension wallet or messenger tokens)";
             return null;

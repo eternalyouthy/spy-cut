@@ -956,6 +956,10 @@ function Format-STIncidentText {
             & $L '     Telegram, on your phone: Settings > Devices, end the session of THIS PC (a thief''s copy of it ends too),'
             & $L '     log in here again, then end all other sessions; Discord: change password (revokes the token);'
             & $L '     Google/Microsoft: sign out of all sessions; move crypto funds to a new wallet with a new seed.'
+            if (@(Get-Prop $i 'appIds' @()) -contains 'ssh') {
+                & $L '     SSH: remove the public half of every key in your .ssh folder wherever it is registered (GitHub, GitLab,'
+                & $L '     "authorized_keys" on your servers), then make new keys. A new passphrase on the old key does not help.'
+            }
         }
         $predates = Test-STMayPredate $i
         if ($predates) {

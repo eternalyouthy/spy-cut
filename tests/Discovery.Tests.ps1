@@ -73,6 +73,56 @@ Describe 'targets.json' {
         $errs | Should Match "reader 'Bad Id': needs signers"
         $errs | Should Match '\{Root\} only allowed in executables'
     }
+    It 'allows a reader without a signature only as an exact file below Program Files' {
+        $bad = $cat | ConvertTo-Json -Depth 12 | ConvertFrom-Json
+        $mk = { param($exe, $signers) [pscustomobject]@{ id = 'x'; name = 'X'; unsigned = $true; executables = @($exe); signers = @($signers) } }
+        $try = { param($r) $bad.apps[0] | Add-Member -NotePropertyName readers -NotePropertyValue @($r) -Force; (Test-STCatalog $bad) -join "`n" }
+        & $try (& $mk '{ProgramFiles}\X\x.exe' @()) | Should BeNullOrEmpty
+        & $try (& $mk '{ProgramFiles}\X\*.exe' @()) | Should Match 'exact paths below Program Files'
+        & $try (& $mk '{LocalAppData}\X\x.exe' @()) | Should Match 'exact paths below Program Files'
+        & $try (& $mk '{ProgramFiles}\X\x.exe' @('X Inc')) | Should Match 'exclude each other'
+    }
+}
+
+Describe 'SSH keys' {
+    $cat = Get-STCatalog -Path (Join-Path $repo 'src\targets.json')
+    $cat.apps = @($cat.apps | Where-Object { $_.id -eq 'ssh' })
+    $n = 0
+    function Find-Ssh([scriptblock]$Fill) {
+        $script:n++
+        $root = "$TestDrive\ssh$($script:n)"
+        $m = New-FakeMachine $root; $u = New-FakeUser $root
+        New-File "$($m.SystemRoot)\System32\OpenSSH\ssh.exe" 'SIGNED:Microsoft Windows'
+        New-File "$($m.ProgramFiles)\Git\usr\bin\ssh.exe" 'not signed'
+        $null = & $Fill $u.Folders $m
+        $pf = $m.ProgramFiles; $win = $m.SystemRoot
+        $r = Invoke-STDiscovery -Catalog $cat -Machine $m -Users @($u) -Hints $noHints -SigCache @{} -Verifier $stubVerifier -NoSearch `
+                -WritableTest ({ param($p) -not ($p.StartsWith($pf) -or $p.StartsWith($win)) }.GetNewClosure())
+        return @($r.apps)[0]
+    }
+    It 'arms the .ssh folder, also while it holds no key yet, and never lists public files' {
+        $a = Find-Ssh { param($f) New-File "$($f.UserProfile)\.ssh\known_hosts" }
+        $a.status | Should Be 'ready'
+        @($a.targets).Count | Should Be 1
+        $t = $a.targets[0]
+        $t.path | Should Match '\\\.ssh$'; $t.kind | Should Be 'dir'; $t.inherit | Should Be 'files'
+        ($t.items -join ',') | Should Be 'private key'
+        foreach ($k in 'id_rsa', 'id_ed25519', 'id_mldsa44_ed25519', '*.ppk') { $t.match -contains $k | Should Be $true }
+        foreach ($p in 'id_rsa.pub', 'id_ed25519-cert.pub', 'config', 'known_hosts', 'authorized_keys') { @($t.match | Where-Object { $p -like $_ }).Count | Should Be 0 }
+    }
+    It 'does nothing without a .ssh folder' { (Find-Ssh { }).status | Should Be 'not_installed' }
+    It 'trusts the unsigned ssh of Git for Windows by its path, in Program Files only' {
+        $a = Find-Ssh { param($f) New-File "$($f.UserProfile)\.ssh\config" }
+        $g = $a.readers | Where-Object { $_.id -eq 'git' }
+        @($g.found).Count | Should Be 1
+        @($g.found)[0].trust | Should Be 'path'
+        @(($a.readers | Where-Object { $_.id -eq 'putty' }).found).Count | Should Be 0
+    }
+    It 'does not arm when Git lives in the user''s own folder: its ssh would be stopped' {
+        $a = Find-Ssh { param($f) New-File "$($f.UserProfile)\.ssh\config"; New-File "$($f.LocalAppData)\Programs\Git\usr\bin\ssh.exe" }
+        $a.status | Should Be 'unverifiable'
+        $a.reason | Should Match 'for all users'
+    }
 }
 
 Describe 'Set-STReaderAcceptance' {

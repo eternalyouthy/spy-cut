@@ -47,6 +47,7 @@ It refuses to run if SpyCut is installed. What it does:
 * Telegram started on a copy of a dummy session (random key bytes, copy made before install):
   stopped, reported as a session copy;
 * a recording of a harmless made-up installer: Run key, task, unsigned program, encoded command, bytes sent, copy without names; one that reads passwords is stopped and gets a red verdict;
+* SSH keys: `ssh-keygen` (Windows' own, and Git's if installed) makes and reads a test key without an alert; an unsigned program that reads it is stopped;
 * the status icon: compiled, its status written, running in the session of the logged-on user (if there is one) and started again after it was ended;
 * Chrome (if installed) started by a script on a copy of the profile with a debugging port: launcher and browser stopped, high severity;
 * did anything leak: the normal trials send nothing, and their reports must say so. Then a test program sends zero bytes
@@ -117,7 +118,7 @@ That is what test 4 measures.
 
 ## 3a. Learning mode (manual, clean VM)
 
-1. First install with `install.cmd`. Expected: it asks how to start. Try a wrong answer (`99`): it asks again.
+1. First install with `install.cmd`. Expected: a short window says that Windows asks for administrator rights and closes after the prompt; the installation is in a second one. It asks how to start. Try a wrong answer (`99`): it asks again.
    Answer `3`. The end of the install says *Learn, 3 days*, lists unsigned autostart programs (if any) and
    recommends the Defender Offline scan.
 2. Restore window, **Learning**: *Learning: day 1*, 3 days is selected. Choose another length, close and reopen the window: it is
@@ -214,6 +215,15 @@ powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-chrome-debug.ps1
 It copies only Chrome's key file, starts Chrome invisibly on the copy with a debugging port and deletes the copy. Expected: a report about the read and one about
 the browser on a copy of your profile, naming each other. Then, with no report expected: click links in Telegram, Discord and a mail program; start a
 Playwright or Puppeteer script; use two Chrome profiles.
+
+## 3da. SSH keys (manual, Test mode)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-read-ssh-key.ps1
+```
+
+It makes a key of its own in your `.ssh` folder and deletes it afterwards. Expected: exactly one report, about `powershell.exe` and "SSH keys", none about `ssh-keygen.exe`.
+Then, with no report expected: `git fetch` over SSH, `ssh` to a server, GitHub Desktop, PuTTY or WinSCP with a key, a remote folder in VS Code and in a JetBrains IDE.
 
 ## 3e. Status icon (manual)
 

@@ -13,6 +13,9 @@ namespace SpyCut.Core
 {
     public enum Verdict { Drop = 0, Allowed = 1, NeedsVerify = 2, CrossApp = 3, Alert = 4 }
 
+    /// <summary>A look into a file of an armed folder whose name is not sensitive (see TargetFilter.Evaluate).</summary>
+    sealed class FileLook { public int Links; public string What; public bool Swapped; }
+
     public sealed class RawEvent
     {
         public int EventId;
@@ -30,6 +33,7 @@ namespace SpyCut.Core
         public bool Live = true;
         public bool Replayed;          // read again from the log after a restart of the watcher
         public string IncidentId;      // replayed: the report (written before the restart) this event belongs to
+        internal FileLook Look;        // what the file looked like when this event was judged first
         // 4688 (process creation) only; for 4688, ProcessId is the CREATOR's PID
         public int NewProcessId;
         public string NewProcessName;
@@ -466,6 +470,8 @@ namespace SpyCut.Core
         }
 
         const int MaxSwapFiles = 1000;
+        /// <summary>Catalog id of the entry for SSH keys.</summary>
+        public const string SshApp = "ssh";
 
         /// <summary>Files of this app that are there now and carry a protected name (direct children of its armed folders).</summary>
         IEnumerable<string> ProtectedFilesOf(int owner)
@@ -503,12 +509,23 @@ namespace SpyCut.Core
                 foreach (int id in procs)
                     if ((ReadsAll(id, d.ObjectName) || (folder != null && folder.Owner == id) || ReadsFor(id, folder)) && sig != null && SigCache.IsTrusted(sig, _principals[id]))
                     { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
-                int links = LinkCounter != null ? LinkCounter(d.ObjectName) : 1;
-                string what = links == 1 && Probe != null ? Probe(d.ObjectName) : null;
-                bool swapped = links == 1 && what == null && e.Live && Swapped(d.ObjectName, folder, e.TimeUtc);
+                // Only one look per event: it is judged again once the signature of the program is known, and by then the
+                // file may have been exchanged or be gone.
+                if (e.Look == null)
+                {
+                    var l = new FileLook { Links = LinkCounter != null ? LinkCounter(d.ObjectName) : 1 };
+                    l.What = l.Links == 1 && Probe != null ? Probe(d.ObjectName) : null;
+                    // Private keys are looked for among the SSH keys only.
+                    if (l.What == ContentProbe.PrivateKey && (folder == null || folder.AppId != SshApp)) l.What = null;
+                    l.Swapped = l.Links == 1 && l.What == null && e.Live && Swapped(d.ObjectName, folder, e.TimeUtc);
+                    e.Look = l;
+                }
+                int links = e.Look.Links; string what = e.Look.What; bool swapped = e.Look.Swapped;
+                bool key = what == ContentProbe.PrivateKey;          // may have any name there, so it is an ordinary read
                 if (links == 1 && what == null && !swapped) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
                 d.Target = folder;
-                disguised = links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
+                disguised = key ? null
+                          : links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
                           : swapped ? "read a file in an armed folder that was exchanged for a harmless one right after, together with a protected file (a renamed file, put back after use?)"
                           : links < 1 ? "read a file in an armed folder that was gone right after (a renamed file or a hard link, deleted after use?)"
                           : "read " + what + " under another name in an armed folder (renamed to hide the read?)";

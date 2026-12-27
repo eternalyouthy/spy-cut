@@ -39,6 +39,7 @@ redirection works) or per machine:
 | `signers` | yes, may be empty | expected Authenticode signer names (certificate CN) |
 | `browserImages` | browsers | process image names, used by the browser-launch sensor (v1.1) |
 | `readers` | no | other vendors' tools that read **this app's** data by design: `{id, name, executables, signers}` (see Readers) |
+| `unverifiableAt` | no | places where a legitimate reader of this data is unsigned **and** in a folder the user can change (Git for Windows, installed for one user). If one exists, the app is not armed (`unverifiable`): arming would stop that program |
 | `verified` | no | `false` = paths, save modes or signers not yet confirmed on a real install |
 
 ## Items
@@ -60,6 +61,9 @@ redirection works) or per machine:
   event; only reading a file's contents does.
 * `{Wallet}` in a path expands to every id in `walletExtensions`.
 * `regex` filters the leaf name of a wildcard item.
+* `label` is what reports call the item instead of its path ("private key").
+* The app `ssh` also gets every other file in its folder that *contains* a private key, because keys may have any name.
+  The list of names only saves the look into the file.
 
 Which files are `replaced` vs `inPlace` must be measured on current app builds (open the app,
 change a setting, close it, check whether the file's SACL survived). The watchdog (milestone 2)
@@ -79,3 +83,6 @@ read that one app's data and nothing else. Example: NVIDIA's container service r
 `config\loginusers.vdf` and `config.vdf` every night to find the game library. The same process
 reading a browser's passwords is a normal alert; it gets no "known app" leniency elsewhere.
 Prefer this over a global reader whenever a tool has a reason to touch only one app.
+
+`"unsigned": true` (with empty `signers`) trusts such a reader by its path alone. Only for exact files below Program Files, where
+no normal user can change them. The only one is the `ssh` of Git for Windows ([D76](DECISIONS.md)).

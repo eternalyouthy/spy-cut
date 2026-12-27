@@ -9,13 +9,13 @@
 
 A Windows tripwire against commodity infostealers (Lumma, RedLine, Vidar, StealC and
 similar). It watches the files where browsers, messengers and wallets keep passwords,
-cookies and session keys. When a process that isn't the owning app reads them, it kills
+cookies and session keys, and your SSH keys. When a process that isn't the owning app reads them, it kills
 that process, cuts the network and leaves a report you open with the `SpyCut reports` shortcut on your Desktop.
 
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.2.2. All planned functions are there and in daily use on real PCs.**
+> **Status: version 1.3.0. All planned functions are there and in daily use on real PCs; the protection of SSH keys is new.**
 > It runs on the developer's own Windows 11 PC and on those of friends. On the developer's PC, version 1.2.2 has been in
 > normal use for 4 days without a single false alarm; before that, a 48 h field test of an early version found the
 > false alarms that have been fixed since.
@@ -72,6 +72,10 @@ not replace it.
     signature is only recorded, even if its certificate was stolen. Armed mode stops it.
   * **Programs you whitelisted before version 0.7.0 may read every protected app.** Newer entries are
     limited to the apps the program was recorded or reported for.
+  * **SSH keys** are watched only directly in `.ssh`, not in its subfolders, elsewhere, in WSL or in the Windows `ssh-agent`. If Git is installed
+    only for you (`AppData`, Scoop), they are **not watched at all**: that Git's `ssh.exe` is unsigned and could be swapped, so SpyCut could not tell it from a
+    thief. Install Git for all users, then run `rediscover.ps1`. The unsigned `ssh.exe` in Program Files is trusted by its path
+    ([D76](docs/DECISIONS.md)). Scripts that log in by themselves (Python, Node) raise an alert.
   * **Data folders behind a junction or symbolic link are not watched.** Discovery lists them
     with a warning.
   * **Apps without a known signer:** for a catalog app whose builds are unsigned (some
@@ -601,6 +605,8 @@ The catalog is data-driven ([`src/targets.json`](src/targets.json), schema in
 * **Gecko browsers:** Firefox, LibreWolf, Waterfox.
 * **Messengers:** Telegram (installer, portable, Store), WhatsApp, Discord, Signal.
 * **Wallets:** Exodus, Electrum, Atomic, Armory, Bitcoin Core.
+* **SSH keys:** every private key in your `.ssh` folder, whatever its name. Windows' own OpenSSH, Git for Windows, GitHub Desktop, PuTTY, WinSCP,
+  FileZilla and JetBrains IDEs may read them; public keys and settings are left alone.
 * **Other:** Steam, FileZilla, OpenVPN and WireGuard configs.
 
 Not every entry has been checked against a real installation yet. Those are marked

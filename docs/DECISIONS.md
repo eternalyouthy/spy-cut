@@ -1843,6 +1843,33 @@ starts, so it counts from the next logon on.
 * **The text comes from `CHANGELOG.md`.** Without a section for the version there is no release.
 * **Still no exe in the repository and no code signature.** SmartScreen warns; the release says so.
 
+## D76: SSH private keys
+
+*Version 1.3.0.* Stealers take the `.ssh` folder along: a key opens servers and code repositories, often without a password.
+
+* **The folder is armed, the content decides.** Keys may have any name, so a list of names is not enough. The default names (from the OpenSSH manual, the post-quantum ones included) and `*.ppk` count at once; any
+  other file in the folder is looked at (D53), and one that holds a private key counts the same. That is an ordinary read, not a "renamed to hide it". Public keys, certificates, `config` and `known_hosts` are
+  dropped: many tools read those. A key made later is covered from the start, because the folder passes the audit entry on.
+* **Only in `.ssh`.** A private key found in another watched folder says nothing about that app, so it is still dropped there.
+* **Who may read.** The OpenSSH of Windows (`ssh`, `ssh-add`, `ssh-keygen`), and as readers of this data only: Git for Windows, GitHub Desktop, PuTTY, WinSCP, FileZilla, JetBrains IDEs. `scp` and `sftp` of
+  OpenSSH are left out: they start `ssh` for the login, so when they open a key themselves, they are copying it. PuTTY's `pscp` and WinSCP log in themselves and have to read it.
+  Cost: these could be told to upload a key. They are trusted for nothing else.
+* **Git's `ssh.exe` is not signed**, although `git.exe` is. Without an exception every `git push` over SSH would cut the network, and the user could not even allow it (`ssh.exe` runs whatever it is told, D53).
+  So three exact files below Program Files are trusted by path. This is the hole that D46 closed for browsers: an administrator can replace them. Accepted here, for SSH keys only.
+* **Git installed for one user** has the same unsigned file where any program can swap it. It cannot be trusted, and stopping it would make SpyCut unusable for its owner. So SSH keys are then not watched, and the
+  installation says why and what helps. If such a Git comes later, the protection stays on (rediscovery never disarms silently) and the note appears.
+* **Not covered:** keys outside `.ssh` and in its subfolders; keys handed to the Windows `ssh-agent` (they are in the registry, encrypted for the user); keys inside WSL; the host keys of an SSH server
+  (administrators only). Scripts and tools with an SSH of their own (Python, Node) raise an alert.
+
+## D77: A program is judged by the first look, also after its signature was checked
+
+*Version 1.3.0.* When the signature of a trusted program is not known yet (first start, just updated), it is suspended, checked, and the read is judged again. Two things were wrong there:
+
+* **"Does not matter" counted as "check failed".** If the read was one of the program's own files under another name, the second verdict was *drop*. Only *allowed* was expected, so a genuine program was reported as
+  "tampered or wrongly signed" and the network was cut. Found with `ssh-keygen` and a key with a name of its own; a browser right after an update could run into it as well.
+* **The file was looked at twice.** Whoever read it could put a harmless file in its place while the signature was being checked. Now each read keeps what the first look found, and the second verdict uses that.
+  So accepting *drop* opens no gap: it is only reached by a program whose signature was good, or if the file is not protected any more.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

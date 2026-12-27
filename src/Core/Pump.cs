@@ -764,7 +764,9 @@ namespace SpyCut.Core
                     bool done = task.Wait(VerifyTimeoutMs);
                     Decision d2 = done ? f.Evaluate(job.Event) : null;
                     SigInfo ls = d2 != null && Learning && d2.Learnable ? f.Cache.GetFresh(img) : null;
-                    if (d2 != null && (d2.Verdict == Verdict.Allowed || d2.Verdict == Verdict.CrossApp))
+                    // Drop: a trusted program and a file of its own that does not matter (D77). The look into the file is not repeated,
+                    // so exchanging the file meanwhile does not lead here.
+                    if (d2 != null && (d2.Verdict == Verdict.Allowed || d2.Verdict == Verdict.CrossApp || d2.Verdict == Verdict.Drop))
                     {
                         Interlocked.Increment(ref Verified);
                         if (job.Suspended) ResumeTracked(pid);

@@ -79,6 +79,7 @@ function Test-STCatalog {
             'dir'  { if (@('files', 'all') -notcontains (Get-P $Item 'inherit')) { $e.Add("${Where}: dir item '$p' needs inherit = files|all") } }
             default { $e.Add("${Where}: item '$p' type must be file|dir") }
         }
+        if ((Test-P $Item 'label') -and [string]::IsNullOrWhiteSpace($Item.label)) { $e.Add("${Where}: item '$p' has an empty label") }
         $rx = Get-P $Item 'regex'
         if ($rx) { try { [void][regex]::new($rx) } catch { $e.Add("${Where}: bad regex '$rx'") } }
     }
@@ -107,13 +108,20 @@ function Test-STCatalog {
         if (-not $hasRoots) { $e.Add("${w}: no roots, search or registryRoots") }
         foreach ($r in @(Get-P $app 'roots' @())) { & $checkPattern "${w} root" $r $false }
         foreach ($x in @(Get-P $app 'executables' @())) { & $checkPattern "${w} executable" $x $true }
+        foreach ($x in @(Get-P $app 'unverifiableAt' @())) { & $checkPattern "${w} unverifiableAt" $x $false }
         foreach ($rr in @(Get-P $app 'registryRoots' @())) {
             if (@('HKLM', 'HKCU') -notcontains (Get-P $rr 'hive')) { $e.Add("${w}: registryRoots hive must be HKLM|HKCU") }
         }
         foreach ($ar in @(Get-P $app 'readers' @())) {
             $rw = "${w} reader '$(Get-P $ar 'id')'"
             if ((Get-P $ar 'id') -notmatch '^[a-z0-9-]+$' -or -not (Get-P $ar 'name')) { $e.Add("${rw}: needs an id ([a-z0-9-]+) and a name") }
-            if (@(Get-P $ar 'signers' @()).Count -eq 0) { $e.Add("${rw}: needs signers") }
+            if (Get-P $ar 'unsigned' $false) {
+                # Trusted by its path alone (D76): only exact files in folders that nobody but an administrator can change.
+                if (@(Get-P $ar 'signers' @()).Count -gt 0) { $e.Add("${rw}: unsigned and signers exclude each other") }
+                foreach ($x in @(Get-P $ar 'executables' @())) {
+                    if ($x -notmatch '^\{ProgramFiles(X86)?\}\\' -or (Test-STWildcard $x)) { $e.Add("${rw}: an unsigned reader needs exact paths below Program Files: $x") }
+                }
+            } elseif (@(Get-P $ar 'signers' @()).Count -eq 0) { $e.Add("${rw}: needs signers") }
             if (@(Get-P $ar 'executables' @()).Count -eq 0) { $e.Add("${rw}: needs executables") }
             foreach ($x in @(Get-P $ar 'executables' @())) { & $checkPattern "${rw} executable" $x $false }
         }
@@ -268,7 +276,7 @@ function Resolve-STItems {
             foreach ($w in @(Get-P $Catalog 'walletExtensions' @())) {
                 $variants += [pscustomobject]@{ Rel = ($it.path -replace '\{Wallet\}', $w.id); Label = "$($it.path -replace '\{Wallet\}', $w.name)" }
             }
-        } else { $variants += [pscustomobject]@{ Rel = $it.path; Label = $it.path } }
+        } else { $variants += [pscustomobject]@{ Rel = $it.path; Label = [string](Get-P $it 'label' $it.path) } }
 
         foreach ($v in $variants) {
             $full = if ($v.Rel -eq '.') { $Base } else { Join-Path $Base $v.Rel }
@@ -766,6 +774,16 @@ function Invoke-STDiscovery {
                     }
                 }
 
+                # ---- a legitimate program that nobody can tell from a stealer: unsigned, in a folder the user can change
+                foreach ($x in @(Get-P $app 'unverifiableAt' @())) {
+                    $e = Expand-STTokens $x $tokens
+                    $hit = if ($e) { @(Resolve-STWildPath -Path $e -Type File) | Select-Object -First 1 } else { $null }
+                    if (-not $hit) { continue }
+                    $rec.status = 'unverifiable'
+                    $rec.reason = "$hit is unsigned and in a folder the user can change, so it cannot be told from a stealer; arming would stop it. Install that program for all users (Program Files), remove this copy and run rediscover.ps1"
+                    break
+                }
+
                 # ---- app-scoped readers: another vendor's tool that reads this app's data by design
                 # (e.g. a GPU tool scanning Steam's config for the game library). Trusted for this app only.
                 $rds = @()
@@ -774,7 +792,7 @@ function Invoke-STDiscovery {
                     foreach ($x in @($ar.executables)) { $e = Expand-STTokens $x $tokens; if ($e -and -not ($rp -contains $e)) { $rp.Add($e) } }
                     $rds += [pscustomobject]@{
                         id = $ar.id; name = $ar.name; signers = @($ar.signers); patterns = $rp.ToArray()
-                        found = @(Resolve-STExecutables -Patterns $rp -Signers @($ar.signers) -SigCache $SigCache -Verifier $Verifier -WritableTest $WritableTest)
+                        found = (Resolve-STExecutables -Patterns $rp -Signers @($ar.signers) -SigCache $SigCache -Verifier $Verifier -WritableTest $WritableTest)
                     }
                 }
                 $rec.readers = $rds

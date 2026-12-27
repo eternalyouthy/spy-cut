@@ -217,6 +217,12 @@ Describe 'Leak verdict and report text' {
         $t | Should Match 'X:\\apps\\video\.exe'
         (Get-STAlertText -Incident $i).Text | Should Match 'ASSUME YOUR DATA WAS STOLEN'
     }
+    It 'says what to do about SSH keys, only when keys were read' {
+        $i = New-Inc 'likely' 5000
+        Format-STIncidentText $i | Should Not Match 'authorized_keys'
+        $i | Add-Member -NotePropertyName appIds -NotePropertyValue @('chrome', 'ssh')
+        Format-STIncidentText $i | Should Match 'SSH: remove the public half of every key'
+    }
     It 'does not let a DNS name add lines to the report' {
         $t = Format-STIncidentText (New-Inc 'likely' 5000)
         @($t -split "`r?`n" | Where-Object { $_ -match '^\s*1\. VERDICT' }).Count | Should Be 1

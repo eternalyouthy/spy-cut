@@ -197,6 +197,15 @@ Describe 'TargetFilter.Evaluate' {
         [string]$d.Verdict | Should Be 'Alert'
         $d.Reason | Should Match 'gone'
     }
+    It 'judges the second time by what it saw the first time: the file may have been exchanged while the signature was checked' {
+        $x = "$ud\y.tmp"; $exe = "$TestDrive\app\130\helper.exe"
+        [IO.File]::WriteAllText($x, '{"os_crypt":{"encrypted_key":"QUJD"}}')
+        $e = New-Ev $x $exe
+        [string]$f.Evaluate($e).Verdict | Should Be 'NeedsVerify'
+        [IO.File]::WriteAllText($x, 'harmless')
+        Set-Cached $f $exe 'NotSigned' $null
+        try { [string]$f.Evaluate($e).Verdict | Should Be 'Alert' } finally { $f.Cache.Set($exe, 0, 0, 'NotSigned', $null, $true, '', $null); [IO.File]::Delete($x) }
+    }
     It 'alerts on a credential store read under another name (renamed inside the armed folder)' {
         $x = "$ud\x.tmp"
         [IO.File]::WriteAllText($x, '{"os_crypt":{"encrypted_key":"QUJD"}}')
@@ -220,7 +229,8 @@ Describe 'TargetFilter.Evaluate' {
     It 'alerts on a file that was exchanged for a harmless one before anyone could look' {
         $x = "$ud\x.tmp"; New-File $x 'harmless'
         $old = $f.LastChange; $e = New-Ev $x "$TestDrive\other\stealer.exe"; $e.Live = $true
-        $say = { param([string[]]$Changed) $at = $e.TimeUtc; $f.LastChange = [Func[string, Nullable[datetime]]]({ param($p) if ($Changed -contains $p) { $at.AddMilliseconds(50) } else { $at.AddMinutes(-1) } }.GetNewClosure()); $f.Evaluate($e) }
+        $again = { $n = New-Ev $e.ObjectName $e.ProcessName; $n.Live = $e.Live; $n.TimeUtc = $e.TimeUtc; $n }       # every check is a read of its own
+        $say = { param([string[]]$Changed) $at = $e.TimeUtc; $f.LastChange = [Func[string, Nullable[datetime]]]({ param($p) if ($Changed -contains $p) { $at.AddMilliseconds(50) } else { $at.AddMinutes(-1) } }.GetNewClosure()); $f.Evaluate((& $again)) }
         try {
             $d = & $say $x, "$ud\Local State"
             [string]$d.Verdict | Should Be 'Alert'; $d.Reason | Should Match 'exchanged'
@@ -228,14 +238,14 @@ Describe 'TargetFilter.Evaluate' {
             [string](& $say "$ud\Local State").Verdict | Should Be 'Drop'
             $e.Live = $false; [string](& $say $x, "$ud\Local State").Verdict | Should Be 'Drop'     # read later from the log: everything has changed since
             $e.Live = $true; $f.LastChange = [Func[string, Nullable[datetime]]] { param($p) $null }
-            [string]$f.Evaluate($e).Verdict | Should Be 'Drop'                                    # no change journal
+            [string]$f.Evaluate((& $again)).Verdict | Should Be 'Drop'                              # no change journal
             # the real thing, by the change journal of this drive
             $f.LastChange = $old
             if ([SpyCut.Core.FileStamp]::ChangedUtc($x)) {
                 Start-Sleep -Milliseconds 60; $e.TimeUtc = [datetime]::UtcNow
-                [string]$f.Evaluate($e).Verdict | Should Be 'Drop'
+                [string]$f.Evaluate((& $again)).Verdict | Should Be 'Drop'
                 [IO.File]::Delete($x); [IO.File]::Move("$ud\Local State", $x); $null = [IO.File]::ReadAllText($x); [IO.File]::Move($x, "$ud\Local State"); New-File $x 'harmless'
-                [string]$f.Evaluate($e).Verdict | Should Be 'Alert'
+                [string]$f.Evaluate((& $again)).Verdict | Should Be 'Alert'
             }
         } finally { $f.LastChange = $old; [IO.File]::Delete($x) }
     }
@@ -361,6 +371,49 @@ Describe 'TargetFilter.Evaluate' {
     }
 }
 
+Describe 'SSH keys in the filter' {
+    $d = "$TestDrive\home\.ssh"
+    $rsa = '-----BEGIN RSA ' + 'PRIVATE KEY-----'
+    New-File "$d\id_ed25519" 'x'; New-File "$d\id_ed25519.pub" 'ssh-ed25519 AAAA alice'; New-File "$d\work" "$rsa`nAAAA"; New-File "$d\config" "Host x`n  IdentityFile ~/.ssh/work"
+    New-File "$TestDrive\sshapp\ssh.exe" 'ssh'; New-File "$TestDrive\gitapp\ssh.exe" 'git ssh'
+    $f = New-Object SpyCut.Core.TargetFilter
+    $p = $f.AddPrincipal('ssh|S-1', 'app', 'ssh', 'SSH keys', [string[]]@('Microsoft Windows')); $f.AddPattern($p, "$TestDrive\sshapp\ssh.exe")
+    $g = $f.AddPrincipal('appreader:git|ssh|S-1', 'appReader', 'ssh', 'Git', [string[]]@()); $f.AddPattern($g, "$TestDrive\gitapp\ssh.exe")
+    $f.AddDirTarget($d, 'files', [string[]]@('id_rsa', 'id_ed25519', '*.ppk'), $p, 'ssh|S-1', 'private key')
+    Set-Cached $f "$TestDrive\sshapp\ssh.exe" 'Valid' 'Microsoft Windows' $false
+    Set-Cached $f "$TestDrive\gitapp\ssh.exe" 'NotSigned' $null $false
+    $bad = "$TestDrive\other\stealer.exe"
+
+    It 'alerts on a key with a usual name' { [string]$f.Evaluate((New-Ev "$d\id_ed25519" $bad)).Verdict | Should Be 'Alert' }
+    It 'alerts on a key with any other name, as an ordinary read, not as a disguise' {
+        $x = $f.Evaluate((New-Ev "$d\work" $bad))
+        [string]$x.Verdict | Should Be 'Alert'
+        $x.Reason | Should Be 'process is not whitelisted for this data'
+        $x.Target.Items | Should Be 'private key'
+        $x.Learnable | Should Be $true
+    }
+    It 'says nothing about public keys and settings' {
+        [string]$f.Evaluate((New-Ev "$d\id_ed25519.pub" $bad)).Verdict | Should Be 'Drop'
+        [string]$f.Evaluate((New-Ev "$d\config" $bad)).Verdict | Should Be 'Drop'
+    }
+    It 'lets ssh and the unsigned ssh of Git read every key' {
+        foreach ($exe in "$TestDrive\sshapp\ssh.exe", "$TestDrive\gitapp\ssh.exe") {
+            [string]$f.Evaluate((New-Ev "$d\id_ed25519" $exe)).Verdict | Should Be 'Allowed'
+            [string]$f.Evaluate((New-Ev "$d\work" $exe)).Verdict | Should Be 'Drop'
+        }
+    }
+    It 'does not trust that ssh of Git once a normal user could change it' {
+        Set-Cached $f "$TestDrive\gitapp\ssh.exe" 'NotSigned' $null $true
+        try { [string]$f.Evaluate((New-Ev "$d\id_ed25519" "$TestDrive\gitapp\ssh.exe")).Verdict | Should Be 'Alert' } finally { Set-Cached $f "$TestDrive\gitapp\ssh.exe" 'NotSigned' $null $false }
+    }
+    It 'looks for keys only among the SSH keys' {
+        $o = New-Object SpyCut.Core.TargetFilter
+        $c = $o.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Google Chrome', [string[]]@('Google LLC'))
+        $o.AddDirTarget($d, 'files', [string[]]@('Local State'), $c, 'chrome|S-1', 'Local State')
+        [string]$o.Evaluate((New-Ev "$d\work" $bad)).Verdict | Should Be 'Drop'
+    }
+}
+
 Describe 'ContentProbe (credential stores under a harmless name)' {
     function Id([string]$Text, [byte[]]$Tail) { $b = [Text.Encoding]::GetEncoding(28591).GetBytes($Text); [SpyCut.Core.ContentProbe]::Identify($b, $b.Length, $Tail) }
     It 'recognizes the stores by content' {
@@ -370,6 +423,24 @@ Describe 'ContentProbe (credential stores under a harmless name)' {
         Id '{"logins":[{"encryptedPassword":"x"}]}' | Should Match 'Firefox'
         Id "TDF$`0`0" | Should Match 'Telegram'
         Id 'whatever' ([BitConverter]::GetBytes([uint64]'0xdb4775248b80fb57')) | Should Match 'LevelDB'
+    }
+    It 'recognizes private keys of every format, not public ones' {
+        foreach ($k in 'OPENSSH PRIVATE', 'RSA PRIVATE', 'EC PRIVATE', 'PRIVATE', 'ENCRYPTED PRIVATE') { Id "-----BEGIN $k KEY-----`nAAAA" | Should Be ([SpyCut.Core.ContentProbe]::PrivateKey) }
+        Id "PuTTY-User-Key-File-3: ssh-ed25519`r`n" | Should Be ([SpyCut.Core.ContentProbe]::PrivateKey)
+        Id "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`n" | Should Be ([SpyCut.Core.ContentProbe]::PrivateKey)
+        Id "Bag Attributes`r`n-----BEGIN PRIVATE KEY-----`r`n" | Should Be ([SpyCut.Core.ContentProbe]::PrivateKey)
+        foreach ($t in "-----BEGIN PUBLIC KEY-----`n", "-----BEGIN CERTIFICATE-----`n", "---- BEGIN SSH2 PUBLIC KEY ----`n", 'ssh-ed25519 AAAA alice', '# put the -----BEGIN PRIVATE KEY----- file here') { Id $t | Should BeNullOrEmpty }
+    }
+    It 'recognizes what ssh-keygen really writes' -Skip:(-not (Test-Path "$([Environment]::GetFolderPath('System'))\OpenSSH\ssh-keygen.exe")) {
+        $gen = "$([Environment]::GetFolderPath('System'))\OpenSSH\ssh-keygen.exe"
+        New-Item -ItemType Directory -Path "$TestDrive\keys" -Force | Out-Null
+        $sets = @{ ed = '-t ed25519 -N ""'; edpass = '-t ed25519 -N "synthetic"'; pem = '-t rsa -b 2048 -m PEM -N ""'; pempass = '-t rsa -b 2048 -m PEM -N "synthetic"'; pk8 = '-t ecdsa -m PKCS8 -N ""' }
+        foreach ($s in $sets.Keys) {
+            $x = Start-Process -FilePath $gen -ArgumentList "-q -C test $($sets[$s]) -f `"$TestDrive\keys\$s`"" -WindowStyle Hidden -Wait -PassThru
+            $x.ExitCode | Should Be 0
+            [SpyCut.Core.ContentProbe]::Look("$TestDrive\keys\$s") | Should Be ([SpyCut.Core.ContentProbe]::PrivateKey)
+            [SpyCut.Core.ContentProbe]::Look("$TestDrive\keys\$s.pub") | Should BeNullOrEmpty
+        }
     }
     It 'leaves ordinary files alone' {
         Id '130.0.1.2' | Should BeNullOrEmpty
@@ -467,6 +538,16 @@ Describe 'Pump (synthetic events)' {
         $pump.Process((New-Ev "$TestDrive\t\Login Data" "$sys\cmd.exe" 1 999991))
         (Wait-Item 'verified') | Should Not BeNullOrEmpty
         $f.Cache.GetFresh("$sys\cmd.exe").Signer | Should Be 'Microsoft Windows'
+    }
+    It 'does not take "a file of its own that does not matter" for a failed check of the signature' {
+        # A file that looks like a credential store under another name, read by a trusted program whose signature is not cached (after an update, for example).
+        $own = $f.AddPrincipal('app|2', 'app', 'app2', 'Second App', [string[]]@('Microsoft Windows')); $f.AddPattern($own, "$sys\where.exe")
+        New-File "$TestDrive\two\x.tmp" '{"os_crypt":{"encrypted_key":"QUJD"}}'
+        $f.AddDirTarget("$TestDrive\two", 'files', [string[]]@('Local State'), $own, 'app|2', 'Local State')
+        $failed = $pump.VerifyFailed
+        $pump.Process((New-Ev "$TestDrive\two\x.tmp" "$sys\where.exe" 1 999993))
+        (Wait-Item 'verified' 8000) | Should Not BeNullOrEmpty
+        $pump.VerifyFailed | Should Be $failed
     }
     It 'reports a verification failure for an unsigned binary on a whitelisted path' {
         $pump.Process((New-Ev "$TestDrive\t\Login Data" "$TestDrive\fake\fake.exe" 1 999992))

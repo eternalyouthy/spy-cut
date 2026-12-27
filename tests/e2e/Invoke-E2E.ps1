@@ -147,6 +147,12 @@ else {
     Step 'Dummy Telegram session (random bytes) and a copy of it in a temp folder (deleted at the end)'
 }
 
+# A .ssh folder, so that SSH keys get watched. Existing keys are never read; the test makes its own after the install.
+$sshGens = @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'OpenSSH\ssh-keygen.exe'), "$env:ProgramFiles\Git\usr\bin\ssh-keygen.exe" | Where-Object { Test-Path -LiteralPath $_ })
+$sshDir = Join-Path $env:USERPROFILE '.ssh'
+if (-not (Test-Path -LiteralPath $sshDir)) { New-Item -ItemType Directory -Path $sshDir | Out-Null; $createdDirs.Add($sshDir) }
+if (-not @(Get-ChildItem -LiteralPath $sshDir -Force).Count) { [IO.File]::WriteAllText((Join-Path $sshDir 'known_hosts'), ''); $createdFiles.Add((Join-Path $sshDir 'known_hosts')) }
+
 $results = @()
 $temps = New-Object Collections.Generic.List[string]
 $shortcutPaths = @()
@@ -502,6 +508,32 @@ public sealed class E2ESink
         Check ($script:j -and $script:j.severity -eq 'high') "copied profile: high severity ($(if ($script:j) { "$($script:j.severity): $($script:j.verdict)" } else { 'no report' }))"
         Check (Wait-For { -not @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { [string]$_.CommandLine -like "*$brTop*" }).Count }) 'copied profile: no browser is left on the copy'
         Restore-Network
+    }
+
+    if (-not $sshGens.Count) { Step 'No ssh-keygen (Windows OpenSSH, Git) on this machine: the SSH key scenario is skipped' }
+    else {
+        Step 'SSH keys: ssh-keygen makes and reads a key with a name of its own (no alert), an unknown program reads it (alert)'
+        Check (@($cfg.discovery.apps | Where-Object { $_.id -eq 'ssh' -and $_.status -eq 'ready' }).Count -ge 1) 'SSH keys: the .ssh folder is watched'
+        $sshKey = Join-Path $sshDir ('e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        foreach ($x in $sshKey, "$sshKey.pub") { $createdFiles.Add($x) }
+        $old = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json' | ForEach-Object { $_.Name })
+        $kp = Start-Process -FilePath $sshGens[0] -ArgumentList "-q -t ed25519 -N `"`" -C e2e -f `"$sshKey`"" -WindowStyle Hidden -Wait -PassThru
+        Check ($kp.ExitCode -eq 0) 'SSH keys: test key made after the install'
+        foreach ($g in $sshGens) {
+            $kp = Start-Process -FilePath $g -ArgumentList "-y -f `"$sshKey`"" -WindowStyle Hidden -Wait -PassThru
+            Check ($kp.ExitCode -eq 0) "SSH keys: $g may read the key"
+        }
+        $null = [IO.File]::ReadAllText("$sshKey.pub")                    # this harness: powershell.exe reads the public half
+        Start-Sleep -Seconds 5
+        $new = @(Get-ChildItem -LiteralPath (Get-STPaths).Reports -Filter '*.json' | Where-Object { $old -notcontains $_.Name } | ForEach-Object { $j = Read-STText $_.FullName | ConvertFrom-Json; "$($j.kind): $($j.verdict)" })
+        $lock = Test-RuleEnabled $fw $names
+        Check (-not $new.Count -and -not $lock) "SSH keys: no alert for ssh-keygen and for the public half (network blocked: $lock; new reports: $(if ($new.Count) { $new -join ' | ' } else { 'none' }))"
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory (New-SimDir)
+        $t = Invoke-Trial -N 95 -Exe $exe -File $sshKey
+        Check ($t.killed -and $t.blocked) "SSH keys: the unknown program was stopped ($($t.killMs) ms) and the network blocked"
+        $script:j = $null; [void](Wait-For { $script:j = Get-ReportJson $exe; $script:j })
+        Check ($script:j -and [string]$script:j.verdict -match 'SSH keys.*private key') "SSH keys: the report says so ($(if ($script:j) { $script:j.verdict } else { 'no report' }))"
+        if ($t.blocked) { Restore-Network }
     }
 
     if ($tgCopy) {

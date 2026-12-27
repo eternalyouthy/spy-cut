@@ -50,6 +50,18 @@
     "telegram": [
       { "path": "tdata", "type": "dir", "inherit": "files" },
       { "path": "tdata\\*", "type": "dir", "inherit": "all", "regex": "^[0-9A-F]{16}$" }
+    ],
+    "sshKeys": [
+      { "path": "id_rsa", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_dsa", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_ecdsa", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_ecdsa_sk", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_ecdsa384_sk", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_ed25519", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_ed25519_sk", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_mldsa44_ed25519", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "id_mldsa87_p384", "type": "file", "save": "replaced", "label": "private key" },
+      { "path": "*.ppk", "type": "file", "save": "replaced", "label": "private key" }
     ]
   },
   "apps": [
@@ -424,6 +436,85 @@
       "rootItems": [ { "path": "Configurations", "type": "dir", "inherit": "all" } ],
       "executables": [ "{ProgramFiles}\\WireGuard\\*.exe" ],
       "signers": [ "WireGuard LLC" ], "verified": false
+    },
+    {
+      "id": "ssh", "name": "SSH keys", "category": "other", "scope": "user", "layout": "files",
+      "roots": [ "{UserProfile}\\.ssh" ],
+      "rootMarkers": [ "*" ],
+      "rootItems": "@sshKeys",
+      "executables": [
+        "{SystemRoot}\\System32\\OpenSSH\\ssh.exe",
+        "{SystemRoot}\\System32\\OpenSSH\\ssh-add.exe",
+        "{SystemRoot}\\System32\\OpenSSH\\ssh-keygen.exe",
+        "{ProgramFiles}\\OpenSSH\\ssh.exe",
+        "{ProgramFiles}\\OpenSSH\\ssh-add.exe",
+        "{ProgramFiles}\\OpenSSH\\ssh-keygen.exe"
+      ],
+      "signers": [ "Microsoft Windows", "Microsoft Corporation" ],
+      "unverifiableAt": [
+        "{LocalAppData}\\Programs\\Git\\usr\\bin\\ssh.exe",
+        "{UserProfile}\\scoop\\apps\\git\\*\\usr\\bin\\ssh.exe"
+      ],
+      "readers": [
+        { "id": "git", "name": "Git for Windows (its ssh is not signed)", "unsigned": true,
+          "executables": [
+            "{ProgramFiles}\\Git\\usr\\bin\\ssh.exe",
+            "{ProgramFiles}\\Git\\usr\\bin\\ssh-add.exe",
+            "{ProgramFiles}\\Git\\usr\\bin\\ssh-keygen.exe"
+          ],
+          "signers": [] },
+        { "id": "git-signed", "name": "Git for Windows (should its ssh be signed one day)",
+          "executables": [
+            "{ProgramFiles}\\Git\\usr\\bin\\ssh.exe",
+            "{ProgramFiles}\\Git\\usr\\bin\\ssh-add.exe",
+            "{ProgramFiles}\\Git\\usr\\bin\\ssh-keygen.exe"
+          ],
+          "signers": [ "Johannes Schindelin" ] },
+        { "id": "github-desktop", "name": "GitHub Desktop",
+          "executables": [
+            "{LocalAppData}\\GitHubDesktop\\app-*\\resources\\app\\git\\usr\\bin\\ssh.exe",
+            "{LocalAppData}\\GitHubDesktop\\app-*\\resources\\app\\git\\usr\\bin\\ssh-add.exe"
+          ],
+          "signers": [ "GitHub, Inc." ] },
+        { "id": "putty", "name": "PuTTY",
+          "executables": [
+            "{ProgramFiles}\\PuTTY\\putty.exe",
+            "{ProgramFilesX86}\\PuTTY\\putty.exe",
+            "{ProgramFiles}\\PuTTY\\pageant.exe",
+            "{ProgramFilesX86}\\PuTTY\\pageant.exe",
+            "{ProgramFiles}\\PuTTY\\puttygen.exe",
+            "{ProgramFilesX86}\\PuTTY\\puttygen.exe",
+            "{ProgramFiles}\\PuTTY\\plink.exe",
+            "{ProgramFilesX86}\\PuTTY\\plink.exe",
+            "{ProgramFiles}\\PuTTY\\pscp.exe",
+            "{ProgramFilesX86}\\PuTTY\\pscp.exe",
+            "{ProgramFiles}\\PuTTY\\psftp.exe",
+            "{ProgramFilesX86}\\PuTTY\\psftp.exe"
+          ],
+          "signers": [ "Simon Tatham" ] },
+        { "id": "winscp", "name": "WinSCP",
+          "executables": [ "{ProgramFilesX86}\\WinSCP\\WinSCP.exe", "{LocalAppData}\\Programs\\WinSCP\\WinSCP.exe" ],
+          "signers": [ "Martin Prikryl" ] },
+        { "id": "filezilla", "name": "FileZilla (SFTP)",
+          "executables": [ "{ProgramFiles}\\FileZilla FTP Client\\*.exe", "{ProgramFilesX86}\\FileZilla FTP Client\\*.exe" ],
+          "signers": [ "Tim Kosse" ] },
+        { "id": "jetbrains", "name": "JetBrains IDEs (built-in SSH)",
+          "executables": [
+            "{ProgramFiles}\\JetBrains\\*\\bin\\*64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\idea64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\pycharm64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\webstorm64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\phpstorm64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\goland64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\clion64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\rider64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\datagrip64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\rubymine64.exe",
+            "{LocalAppData}\\Programs\\*\\bin\\rustrover64.exe"
+          ],
+          "signers": [ "JetBrains s.r.o." ] }
+      ],
+      "verified": false
     }
   ],
   "systemReaders": [
