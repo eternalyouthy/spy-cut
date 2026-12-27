@@ -181,6 +181,51 @@
       </ControlTemplate.Triggers>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
+  <!-- the record button in the title bar: a red dot in a ring; a page like the tabs -->
+  <Style x:Key="RecordDot" TargetType="RadioButton">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="GroupName" Value="nav"/><Setter Property="Width" Value="32"/><Setter Property="Height" Value="32"/>
+    <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+      <Grid x:Name="g" Background="Transparent">
+        <Ellipse x:Name="ring" Margin="6" Stroke="{DynamicResource Muted}" StrokeThickness="1.5" Fill="Transparent"/>
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ring" Property="Fill" Value="{DynamicResource CardHover}"/><Setter TargetName="ring" Property="Stroke" Value="{DynamicResource Text}"/></Trigger>
+        <Trigger Property="IsChecked" Value="True"><Setter TargetName="ring" Property="Stroke" Value="{DynamicResource Err}"/><Setter TargetName="ring" Property="Fill" Value="{DynamicResource ErrSoft}"/></Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="g" Property="Opacity" Value="0.45"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <!-- heading of a list that folds, and a column heading that sorts -->
+  <Style x:Key="Fold" TargetType="ToggleButton">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="16"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+      <Border x:Name="b" Background="Transparent" CornerRadius="8" Padding="8,5,12,6"><StackPanel Orientation="Horizontal">
+        <Path x:Name="arrow" Data="M0,0 L4.5,4.5 L0,9" Stroke="{DynamicResource Muted}" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Width="12" Height="10" VerticalAlignment="Center" Margin="0,1,8,0" RenderTransformOrigin="0.25,0.5"/>
+        <ContentPresenter VerticalAlignment="Center"/>
+      </StackPanel></Border>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource CardHover}"/></Trigger>
+        <Trigger Property="IsChecked" Value="True"><Setter TargetName="arrow" Property="Data" Value="M0,2 L4.5,6.5 L9,2"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Sort" TargetType="Button">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="HorizontalAlignment" Value="Left"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="12.5"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border Background="Transparent" Padding="0,8"><ContentPresenter/></Border>
+      <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource Text}"/></Trigger></ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <!-- the small button at the end of a line, the menu it opens, and a line of that menu -->
+  <Style x:Key="BtnRow" TargetType="Button" BasedOn="{StaticResource Btn}"><Setter Property="Height" Value="30"/><Setter Property="Padding" Value="12,0"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Background" Value="Transparent"/></Style>
+  <Style x:Key="MenuBox" TargetType="Border"><Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="10"/><Setter Property="Padding" Value="5"/><Setter Property="Width" Value="226"/><Setter Property="Margin" Value="0,4,0,0"/></Style>
+  <Style x:Key="MenuLine" TargetType="Button">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontSize" Value="13.5"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="b" Background="Transparent" CornerRadius="7" Padding="11,8"><ContentPresenter/></Border>
+      <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource CardHover}"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource CardHover}"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.4"/></Trigger></ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
   <!-- box to tick -->
   <Style x:Key="Tick" TargetType="CheckBox">
     <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="SemiBold"/>
@@ -218,6 +263,10 @@
     <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/><Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto"/>
     <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/><Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/><Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBox"><ScrollViewer Focusable="False"><ItemsPresenter Margin="3,3,3,3"/></ScrollViewer></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <!-- the same inside a page that scrolls as a whole: a scroll area of its own would swallow the mouse wheel -->
+  <Style x:Key="RowsFlat" TargetType="ListBox" BasedOn="{StaticResource Rows}">
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBox"><ItemsPresenter Margin="3"/></ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style x:Key="Row" TargetType="ListBoxItem">
     <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>

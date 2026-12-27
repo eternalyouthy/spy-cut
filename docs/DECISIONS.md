@@ -62,6 +62,9 @@ D49 (when one app may read another app's data).
 * [D27](#d27--restore-window-read-first-revert-exactly-what-was-changed) Restore window: read first, revert exactly what was changed
 * [D58](#d58-the-restore-window-in-the-look-of-the-setup-window) The Restore window in the look of the setup window
 * [D78](#d78-the-open-window-follows-what-happens) The open window follows what happens
+* [D79](#d79-what-starts-by-itself-and-since-when) What starts by itself, and since when
+* [D80](#d80-actions-for-what-starts-by-itself) Actions for what starts by itself
+* [D81](#d81-new-known-and-its-own-the-lists-of-the-autostart-page) New, known and its own: the lists of the Autostart page
 * [D59](#d59-further-reads-of-a-program-wait-for-the-response-to-the-first-one) Further reads of a program wait for the response to the first one
 * [D60](#d60-a-restart-of-the-watcher-does-not-report-the-same-reads-twice) A restart of the watcher does not report the same reads twice
 * [D29](#d29--restore-from-quarantine) Restore from quarantine
@@ -1661,7 +1664,7 @@ reports, message boxes and the Restore window are what counts.
 
 ## D69: Recording what one program does
 
-*Implemented in 1.2* (`src/Core/Recorder.cs`, `src/Recording.psm1`, `src/recording-rules.json`, page **Record** in the window). The tripwire sees one moment, the read. A recording shows what
+*Implemented in 1.2* (`src/Core/Recorder.cs`, `src/Recording.psm1`, `src/recording-rules.json`, the red dot in the window). The tripwire sees one moment, the read. A recording shows what
 a program leaves behind: dropped files, autostart entries, exceptions in Defender, connections.
 
 * **Our own event tracing session, not Procmon.** Its licence does not allow shipping it, and malware looks for it. ETW does not touch the watched program. The session exists only while
@@ -1886,6 +1889,63 @@ while the network was off. A lockdown that ended elsewhere (`emergency-restore`)
 * **Known gap:** an alert that arrives while the question "Turn the network back on?" is open is not shown until it is answered. The message box announces it all the same.
 
 Considered and rejected: a `FileSystemWatcher` (its events come on another thread and may be lost, so the regular look would be needed anyway); letting the watcher signal the window (a new way into an elevated process).
+
+## D79: What starts by itself, and since when
+
+*Version 1.3.2* (`src/Autostart.psm1`, `src/Core/Autostart.cs`, page **Autostart**). Malware that stays needs an entry that starts it. The page shows them all, newest on top (the lists: D81).
+
+* **A saved list at once, a fresh look in the background.** Reading the entries takes seconds, checking some 300 signatures several more when Windows has not cached them. The page opens with `data\autostart.json`; if
+  that is older than 5 minutes, a look runs in its own runspace and the page shows how far it is. **Refresh** does the same. The signatures are checked by several threads (half the cores, at most 8, low priority).
+* **The date is noted, not read.** Windows does not store when an entry was made, only when its whole registry key last changed. So `rediscover.ps1` looks at every logon and once a day and notes new entries. An entry that is
+  new since the last look gets the time its key changed if that fits, else the time of the look. The date of the file does not count then: its maker can set it. Only the first look estimates (the older of key and file;
+  for a task or a file in a Startup folder the date of that file).
+* **An update is not a new entry, another file is.** Version numbers in the command are left out of the comparison. Entries of a user who is logged off, or of a kind that could not be read, keep their date.
+  An entry that was turned off or removed and comes back is new.
+* **"Signed" only if everything that runs is signed.** The script or DLL counts, not the host. A script host or a tool that is given a command, an address or an encoded script is *Runs a command* and stands with
+  the unsigned ones. A program in a Store package counts as signed by its package, but only in `WindowsApps` and if no ordinary user can write there. SpyCut's own tasks are recognised only in the exact form in which it registers them.
+* **What cannot be judged says so:** *File not found*, *Not checked* (a COM class without a file we can find). Both stand with the unsigned ones. A bare program name that is not in the folders of Windows is not
+  checked rather than called missing, because Windows may find it elsewhere.
+* **Left out:** drivers (Windows loads only signed ones), entries turned off in the Task Manager, the per-logon copies of per-user services. Parts of Windows are hidden behind a button with their number; a search finds them.
+* **The list itself changes nothing.** What the user can do about an entry is D80.
+* **Recording moved to a red dot in the title bar.** It is an action, not a view of the state. The dot blinks while a recording runs. The window's smallest width is now 960, so that tabs and dot never overlap.
+
+Known gaps: Winlogon, AppInit, IFEO, browser extensions, Office add-ins and other rare places are not listed. An administrator can write `autostart.json`; the page is information, not a sensor.
+
+Considered and rejected: showing only the date of the file (easy to forge, and an old tool can get a new entry); checking signatures while the page opens (up to 15 seconds of a frozen window); trusting an entry
+because its first file is signed (the most common trick is a signed host).
+
+## D80: Actions for what starts by itself
+
+*Version 1.3.2* (`src/AutostartActions.psm1`, `src/Core/RunningNow.cs`). The page says what is running right now and lets the user freeze, end, turn off or delete an entry, or open the folder of its file.
+
+* **What is running** is looked up once a second on another thread while the page is open (about 0.1 s of work for some 350 entries). A program is found by its full path, a script by its path on the command line, a bare command only
+  if all arguments are the same: otherwise "End" could hit another window of the same tool. Services are asked at the service manager. For a COM class the page says *Not known* instead of guessing.
+* **Everything is checked again at the click.** The list may be hours old and its texts may come from an attacker. The signature is verified anew, the processes are looked up anew and touched only through held handles after comparing
+  image and start time, and the file is moved through one checked handle (as in every quarantine), so a folder swapped for a link leads nowhere.
+* **Not for parts of Windows and not for SpyCut:** one wrong click could leave a PC that does not start, or without protection. The window greys the actions out and says why; the function refuses them by itself, too.
+* **Turning off uses the switches of Windows** (`StartupApproved`, the task, the start type of the service), so the user finds them where they are used to. `RunOnce`, policies and WMI have none: the page says so.
+* **Delete means quarantine.** End, turn off, move the file away. Unlike the automatic quarantine this also takes signed files, because the user has decided it, after a question that names the file. **Put back** restores file, permissions and
+  autostart. Tools that others need, files in the Windows folder and Store apps are not deleted. Files taken away because of an alert do not get this button: their way back is "False positive".
+* **Every action is noted** in `state.json`, the SpyCut log and the Application log. The Explorer is opened by the user's own desktop, not with the administrator rights of the window.
+
+Known gaps: a program that another one watches may be started again after "End now" (the page says so; "Delete" stops that); a launcher that starts a differently named program shows as not running, except for the usual
+`Update.exe --processStart`.
+
+Considered and rejected: deleting for good (a mistake could not be undone); ending the shared Windows process of a service (it would take others with it).
+
+## D81: New, known and its own: the lists of the Autostart page
+
+*Version 1.3.2* (`src/Autostart.psm1`, `data\autostart-choices.json`). With everything unsigned in one list, the few entries worth a look drown among tools the user has had for years.
+
+* **Every entry is in exactly one list:** SpyCut's own; else *New* if it appeared within the chosen days (1 by default, up to 999), whoever signed it; else *Signed*, *Not signed, but you know it* or *To check*. Listing new ones twice would look
+  like two entries. The number on the tab counts every unsigned entry the user has not marked, new ones included. An entry without a known date is not "new", it stays in its list. Hidden parts of Windows stay hidden here, too: Windows makes such tasks every day.
+* **"I know this" is a note, not trust.** Nothing outside this page reads it (a test checks that). Otherwise one careless click would let a stealer read passwords; the whitelist has its own, stricter way.
+* **It holds for exactly what the user saw:** the SHA-256 over the command and the content of every file that runs. Any change brings the entry back with a note. That also happens with every update; a signer to rely on does not exist here.
+  A file that cannot be read cannot be marked, and a file that appears where none was counts as a change.
+* **SpyCut's own tasks are recognised by their exact registration** (D79), not by name. A program that calls itself "SpyCut" stays under *To check*.
+* **COM classes of Windows packages that are a program** rather than a DLL (the tips and notifications of Windows, for example) are now looked up as well, so they are parts of Windows instead of *Not known*.
+
+Considered and rejected: pinning only path and name (a swapped file would stay hidden); letting "I know this" write to the whitelist.
 
 ## Open items
 

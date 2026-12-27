@@ -19,16 +19,20 @@ foreach ($m in 'Common', 'Response', 'Restore', 'Learning', 'ReviewDialog', 'Res
 
 class STAlertRow { [int]$Index; [string]$When; [string]$Level; [string]$Verdict; [string]$Title }
 class STRecordRow { [int]$Index; [string]$Name; [string]$When; [string]$Level; [string]$Verdict; [string]$Title }
-class STFileRow { [string]$Name; [string]$Path; [string]$Signature; [string]$Sha; [string]$Status; [string]$Title }
+class STFileRow { [string]$Name; [string]$Path; [string]$Signature; [string]$Sha; [string]$Status; [string]$Title; [int]$Index; [bool]$Back }
 
 $script:W = $null                       # the window being shown
 $script:LearnDays = 3, 7, 14            # the only lengths offered
+$script:AutoGroups = 'New', 'Open', 'Known', 'Signed', 'Own'          # the lists of the Autostart page
+$script:AutoFreshMinutes = 5            # opening the Autostart page looks again if the list is older
 $script:WatchMs = 2000                  # how often the open window looks for changes
 $script:MaxAgeSeconds = 60              # read again after that long in any case: some things change without a file (the sensors fall silent)
 # What the window asks for -> the function that does it (RestoreActions.psm1, Learning.psm1).
 $script:Work = @{ Load = 'Get-STRestoreData'; Seen = 'Set-STAlertsSeen'; Restore = 'Invoke-STWindowRestore'; Keep = 'Invoke-STKeepOffline'; Case = 'Get-STFalsePositiveCase'; Trust = 'Invoke-STFalsePositive'
                   Days = 'Set-STLearningDays'; Rows = 'Get-STLearningReview'; Review = 'Invoke-STReviewDecision'; Open = 'Open-STReport'; Theme = 'Save-STWindowTheme'; Link = 'Open-STLink'
-                  RecordList = 'Get-STRecordings'; RecordStart = 'Start-STRecording'; RecordEnd = 'Complete-STRecording'; RecordShare = 'Export-STRecording'; RecordOpen = 'Open-STRecordingSummary'; RecordShow = 'Start-STByExplorer'; RecordDelete = 'Remove-STRecording' }
+                  RecordList = 'Get-STRecordings'; RecordStart = 'Start-STRecording'; RecordEnd = 'Complete-STRecording'; RecordShare = 'Export-STRecording'; RecordOpen = 'Open-STRecordingSummary'; RecordShow = 'Start-STByExplorer'; RecordDelete = 'Remove-STRecording'
+                  AutostartSaved = 'Read-STAutostart'; Autostart = 'Update-STAutostart'; AutostartDo = 'Invoke-STAutostartAction'; AutostartBack = 'Invoke-STAutostartReturn'
+                  AutostartDays = 'Read-STAutostartDays'; AutostartSetDays = 'Save-STAutostartDays' }
 # Shown before every recording and after it (Recording.psm1 writes its own list into the summary).
 $script:Pitfalls = 'Malware often waits: an hour, until the next restart, or until you are away. What happens after the recording is not in it.',
     'A program can notice that it is being watched, above all with administrator rights, and then behaves. "Nothing suspicious" is no proof.',
@@ -60,6 +64,7 @@ function New-STRestoreWindow {
         Working = $false; Busy = $false; CloseAfter = $false; Sheet = $null; Reply = 'no'; Frame = $null; Poll = $null; Job = $null
         Shell = $null; Starting = $null; Local = $false; FocusBefore = $null
         RecFile = $null; Rec = $null; RecTimer = $null; RecGuard = $null; RecShown = $null; RecEnding = $false; Recordings = $null; Newest = ''; Unseen = $false
+        Auto = $null; AutoRows = @(); AutoOf = $null; AutoJob = $null; AutoShell = $null; AutoTimer = $null; AutoSort = 'Since'; AutoDown = $true; AutoWindows = $false; AutoError = ''; AutoLook = $null; AutoNow = $null; AutoPick = $null; AutoSorted = $false; AutoDays = 0
         Watch = $null; Refresh = $null; Stamp = ''; Age = [Diagnostics.Stopwatch]::StartNew()
     }
     if ($Start) { Start-Background }
@@ -76,7 +81,7 @@ function New-STRestoreWindow {
 
     (Get-El 'ThemeDark').add_Checked({ Set-STWindowTheme 'Dark' -Fade -Save })
     (Get-El 'ThemeLight').add_Checked({ Set-STWindowTheme 'Light' -Fade -Save })
-    foreach ($p in 'Home', 'Alerts', 'Quarantine', 'Learning', 'Record') { $n = Get-El "Nav$p"; $n.Tag = $p; $n.add_Checked({ param($s, $e) Set-STWindowPage $s.Tag }) }
+    foreach ($p in 'Home', 'Alerts', 'Quarantine', 'Learning', 'Autostart', 'Record') { $n = Get-El "Nav$p"; $n.Tag = $p; $n.add_Checked({ param($s, $e) Set-STWindowPage $s.Tag }) }
     (Get-El 'MoreBtn').add_Click({ (Get-El 'NavAlerts').IsChecked = $true })
     (Get-El 'HistoryBtn').add_Click({ (Get-El 'NavAlerts').IsChecked = $true })
     (Get-El 'LearnOpenBtn').add_Click({ (Get-El 'NavLearning').IsChecked = $true })
@@ -89,6 +94,7 @@ function New-STRestoreWindow {
     (Get-El 'ReviewBtn').add_Click({ Invoke-Safely { Open-Review } })
     foreach ($d in $script:LearnDays) { $c = Get-El "Days$d"; $c.Tag = $d; $c.add_Click({ param($s, $e) $script:W.Job = [int]$s.Tag; Invoke-Safely { Set-LearnDays ([int]$script:W.Job) } }) }
     Initialize-Record
+    Initialize-Autostart
     (Get-El 'SheetYes').add_Click({ Close-Sheet 'yes' }); (Get-El 'SheetNo').add_Click({ Close-Sheet 'no' })
     (Get-El 'AboutBtn').add_Click({ Show-STWindowAbout }); (Get-El 'AboutClose').add_Click({ Hide-STWindowAbout })
     (Get-El 'About').add_MouseLeftButtonDown({ param($s, $e) if ($e.OriginalSource -eq $s) { Hide-STWindowAbout } })          # a click next to the card
@@ -120,7 +126,7 @@ function Show-STRestoreWindow {
         [void]$script:W.Window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ if (-not $script:W.Working) { Set-FirstFocus } })
         $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds($script:WatchMs); $t.add_Tick({ Step-Watch }); $script:W.Watch = $t; $t.Start() } })
     $w.add_Activated({ Update-Seen })
-    try { [void]$w.ShowDialog() } finally { foreach ($t in $script:W.Watch, $script:W.RecTimer) { if ($t) { $t.Stop() } }; if ($script:W.Rec) { $script:W.Rec.Dispose() }; if ($script:W.Shell) { try { $script:W.Shell.Dispose() } catch { } } }
+    try { [void]$w.ShowDialog() } finally { foreach ($t in $script:W.Watch, $script:W.RecTimer, $script:W.AutoTimer, $script:W.AutoNow) { if ($t) { $t.Stop() } }; if ($script:W.AutoJob) { try { [void]$script:W.AutoJob.Shell.BeginStop($null, $null) } catch { } }; if ($script:W.Rec) { $script:W.Rec.Dispose() }; if ($script:W.Shell) { try { $script:W.Shell.Dispose() } catch { } } }
 }
 
 # ------------------------------------------------------------------ look
@@ -144,14 +150,15 @@ function Set-STWindowTheme {
 }
 
 function Set-STWindowPage {
-    <# Home | Alerts | Quarantine | Learning | Record | Review #>
-    param([Parameter(Mandatory)][ValidateSet('Home', 'Alerts', 'Quarantine', 'Learning', 'Record', 'Review')][string]$Page)
-    foreach ($p in 'Home', 'Alerts', 'Quarantine', 'Learning', 'Record', 'Review') {
+    <# Home | Alerts | Quarantine | Learning | Autostart | Record | Review #>
+    param([Parameter(Mandatory)][ValidateSet('Home', 'Alerts', 'Quarantine', 'Learning', 'Autostart', 'Record', 'Review')][string]$Page)
+    foreach ($p in 'Home', 'Alerts', 'Quarantine', 'Learning', 'Autostart', 'Record', 'Review') {
         $e = Get-El "Page$p"
         Set-Shown $e ($p -eq $Page)
         if ($p -eq $Page -and (Test-Animated)) { $e.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0, 1, ([Windows.Duration][TimeSpan]::FromMilliseconds(180)))) }
     }
     if ($Page -ne 'Review') { (Get-El "Nav$Page").IsChecked = $true }
+    if ($Page -eq 'Autostart') { Open-Autostart } else { (Get-El 'AutoMenu').IsOpen = $false; (Get-El 'AutoDaysMenu').IsOpen = $false; if ($script:W.AutoNow) { $script:W.AutoNow.Stop() } }
     if ($Page -eq 'Record' -and $null -eq $script:W.Recordings -and $script:W.Data) { Invoke-Safely { Update-RecordList } }
 }
 
@@ -277,22 +284,22 @@ function Update-STWindowData {
     # quarantine
     (Get-El 'QuarantineCount').Text = [string]$files.Count
     (Get-El 'QuarantineHead').Text = if ($files.Count) { "$($files.Count) file$(if ($files.Count -ne 1) { 's' }) moved away" } else { 'Nothing in quarantine' }
-    (Get-El 'QuarantineText').Text = if ($files.Count) { 'Nothing can start them again. To get one back, choose "False positive" for its alert.' } else { 'When SpyCut stops an unsigned program, it moves the file here.' }
+    (Get-El 'QuarantineText').Text = if ($files.Count) { 'Nothing can start them again. To get one back, choose "False positive" for its alert, or "Put back" if you deleted it yourself.' } else { 'When SpyCut stops an unsigned program, it moves the file here.' }
     $rows = New-Object Collections.Generic.List[object]
     foreach ($q in $files) {
         $r = New-Object STFileRow
         $r.Name = Get-LeafName $q.originalPath; $r.Path = ConvertTo-STDisplayText $q.originalPath 400; $r.Signature = Format-Signature $q.signature; $r.Sha = "SHA-256 $(ConvertTo-STDisplayText $q.sha256 80)"
         $r.Status = if ($q.inQuarantine) { 'In quarantine' } elseif ($q.stillInPlace) { 'Blocked in place, move is retried' } else { 'Missing' }
-        $r.Title = "$($r.Name), $($r.Status), $($r.Path)"
+        $r.Title = "$($r.Name), $($r.Status), $($r.Path)"; $r.Index = $rows.Count; $r.Back = [bool]($q.inQuarantine -and (Get-Prop (Get-Prop $q 'record') 'by') -eq 'user')
         $rows.Add($r)
     }
     Set-Rows (Get-El 'QuarantineList') $rows
     Select-Alert
 }
 
-function Set-Rows($List, $Rows) {
+function Set-Rows($List, $Rows, [string]$Key) {
     <# New rows only if they differ: the list would jump to its top and lose the keyboard focus. #>
-    $key = @($Rows | ForEach-Object { $r = $_; @($r.PSObject.Properties | ForEach-Object { [string]$_.Value }) -join "`t" }) -join "`n"
+    if (-not $Key) { $Key = @($Rows | ForEach-Object { $r = $_; @($r.PSObject.Properties | ForEach-Object { [string]$_.Value }) -join "`t" }) -join "`n" }
     if ($null -ne $List.ItemsSource -and $List.Tag -ceq $key) { return }
     $focus = $List.IsKeyboardFocusWithin
     $List.ItemsSource = $Rows; $List.Tag = $key
@@ -570,6 +577,7 @@ function Start-Background {
             Import-Module (Join-Path $Src 'RestoreActions.psm1') -DisableNameChecking
             Import-Module (Join-Path $Src 'Recording.psm1') -DisableNameChecking
             Import-Module (Join-Path $Src 'Tray.psm1') -DisableNameChecking
+            Import-Module (Join-Path $Src 'AutostartActions.psm1') -DisableNameChecking
             Initialize-STRestoreActions -InstallRoot $Root
             Get-STRestoreData }).AddArgument($PSScriptRoot).AddArgument($script:W.InstallRoot)
         $script:W.Starting = [pscustomobject]@{ Shell = $ps; Async = $ps.BeginInvoke() }
@@ -611,7 +619,7 @@ function Invoke-Work {
             try { [void](Receive-Pipeline $s.Shell $s.Async) } catch { Write-STLog WARN "restore window: background read failed: $($_.Exception.Message)" }
         }
         if ($Here -or -not $script:W.Shell) {
-            if (-not $script:W.Local) { foreach ($m in 'RestoreActions', 'Recording', 'Tray') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }; Initialize-STRestoreActions -InstallRoot $script:W.InstallRoot; $script:W.Local = $true }
+            if (-not $script:W.Local) { foreach ($m in 'RestoreActions', 'Recording', 'Tray', 'AutostartActions') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }; Initialize-STRestoreActions -InstallRoot $script:W.InstallRoot; $script:W.Local = $true }
             return (& $script:Work[$Name] @With)
         }
         $ps = [PowerShell]::Create(); $ps.Runspace = $script:W.Shell
@@ -801,14 +809,14 @@ function Open-Review {
         } finally { $script:W.Working = $false; if ($script:W.CloseAfter) { $script:W.Window.Close() } }
     }
     (Get-El 'PageReview').Child = $script:W.Review.Page
-    (Get-El 'Nav').IsEnabled = $false
+    (Get-El 'Nav').IsEnabled = $false; (Get-El 'NavRecord').IsEnabled = $false
     Set-STWindowPage 'Review'
     [void]$script:W.Review.List.Focus()
 }
 
 function Close-Review($Ui) {
     $script:W.Review = $null
-    (Get-El 'Nav').IsEnabled = $true
+    (Get-El 'Nav').IsEnabled = $true; (Get-El 'NavRecord').IsEnabled = $true
     (Get-El 'PageReview').Child = $null
     Set-STWindowPage 'Learning'
     if ($Ui.Result.Action) { $script:W.Job = $Ui.Result; Invoke-Safely { Complete-Review $script:W.Job } }
@@ -827,6 +835,268 @@ function Complete-Review($Choice) {
     Show-Result $title -Text $text -Problems $bad -ProblemHead 'Not trusted'
     Invoke-Reload 'Reading the current state...'
     if ((Get-El 'NavLearning').Visibility -ne 'Visible') { Set-STWindowPage 'Home' }
+}
+
+# ------------------------------------------------------------------ what starts by itself (Autostart.psm1)
+function Initialize-Autostart {
+    (Get-El 'AutoRefresh').add_Click({ Start-AutoCheck })
+    # The buttons are in the lines: their clicks arrive at the list.
+    foreach ($x in $script:AutoGroups) { $l = "AutoList$x"
+        (Get-El $l).AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{ param($s, $e) if ($e.OriginalSource.DataContext -is [SpyCut.Core.AutoRow]) { $e.Handled = $true; Open-AutoMenu $e.OriginalSource.DataContext $e.OriginalSource } })
+        (Get-El $l).add_PreviewMouseRightButtonUp({ param($s, $e) if ($e.OriginalSource -is [Windows.FrameworkElement] -and $e.OriginalSource.DataContext -is [SpyCut.Core.AutoRow]) { $e.Handled = $true; Open-AutoMenu $e.OriginalSource.DataContext } })
+    }
+    (Get-El 'QuarantineList').AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{ param($s, $e) $r = $e.OriginalSource.DataContext; if ($r -is [STFileRow]) { $e.Handled = $true; $script:W.AutoPick = $r; Invoke-Safely { Invoke-PutBack $script:W.AutoPick } } })
+    foreach ($d in 'Know', 'Folder', 'Freeze', 'End', 'Off', 'Delete') { $b = Get-El "AutoDo$d"; $b.Tag = $d; $b.add_Click({ param($s, $e) $script:W.Job = $s.Tag; (Get-El 'AutoMenu').IsOpen = $false; Invoke-Safely { Invoke-AutoAction ([string]$script:W.Job) } }) }
+    (Get-El 'AutoMenuBox').add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { (Get-El 'AutoMenu').IsOpen = $false; $e.Handled = $true } })
+    foreach ($c in 'Name', 'Sign', 'Type', 'Since', 'Now') { $b = Get-El "AutoSort$c"; $b.Tag = $c; $b.add_Click({ param($s, $e) Set-AutoSort $s.Tag }) }
+    (Get-El 'AutoSearch').add_TextChanged({ Set-Shown (Get-El 'AutoSearchHint') (-not (Get-El 'AutoSearch').Text); Update-Autostart })
+    (Get-El 'AutoWindows').add_Click({ $script:W.AutoWindows = -not $script:W.AutoWindows; Update-Autostart })
+    foreach ($x in $script:AutoGroups) { $f = Get-El "AutoFold$x"; $f.Tag = $x; foreach ($ev in 'Checked', 'Unchecked') { $f."add_$ev"({ param($s, $e) Set-Shown (Get-El "Auto$($s.Tag)") ([bool]$s.IsChecked) }) } }
+    foreach ($d in 1, 3, 7, 30) { $b = Get-El "AutoDays$d"; $b.Tag = $d; $b.add_Click({ param($s, $e) Set-AutoDays $s.Tag }) }
+    (Get-El 'AutoDays').add_Click({ $n = Get-AutoDays; (Get-El 'AutoDaysInput').Text = $(if ($n -in 1, 3, 7, 30) { '' } else { "$n" }); $m = Get-El 'AutoDaysMenu'; $m.IsOpen = $false; $m.IsOpen = $true; [void](Get-El 'AutoDays1').Focus() })
+    (Get-El 'AutoDaysInput').add_TextChanged({ (Get-El 'AutoDaysOk').IsEnabled = [bool]((Get-El 'AutoDaysInput').Text -match '^0*[1-9][0-9]*$') })
+    (Get-El 'AutoDaysOk').IsEnabled = $false
+    (Get-El 'AutoDaysOk').add_Click({ Set-AutoDays (Get-El 'AutoDaysInput').Text })
+    (Get-El 'AutoDaysBox').add_PreviewKeyDown({ param($s, $e)
+        if ($e.Key -eq 'Escape') { (Get-El 'AutoDaysMenu').IsOpen = $false; $e.Handled = $true }
+        elseif ($e.Key -eq 'Return' -and (Get-El 'AutoDaysInput').IsKeyboardFocusWithin) { $e.Handled = $true; if ((Get-El 'AutoDaysOk').IsEnabled) { Set-AutoDays (Get-El 'AutoDaysInput').Text } } })
+    Update-Autostart
+}
+
+function Get-AutoDays { if ($script:W.AutoDays -ge 1) { return $script:W.AutoDays }; return 1 }
+
+function Set-AutoDays($Days) {
+    <# What counts as new: the last N days. Remembered for the next time. #>
+    $n = 0; if (-not [int]::TryParse([string]$Days, [ref]$n) -or $n -lt 1 -or $n -gt 999) { return }
+    (Get-El 'AutoDaysMenu').IsOpen = $false; $script:W.AutoDays = $n
+    Update-Autostart
+    try { [void](Invoke-AutoWork 'AutostartSetDays' @{ Days = $n }) } catch { Write-STLog WARN "restore window: number of days not saved: $($_.Exception.Message)" }
+}
+
+function Open-Autostart {
+    <# The list of the last look is there at once; a new look runs behind it unless that one is only minutes old. #>
+    if (-not $script:W.AutoDays) { $script:W.AutoDays = 1; try { $script:W.AutoDays = [int]@(Invoke-AutoWork 'AutostartDays')[0] } catch { Write-STLog WARN "autostart: choices not read: $($_.Exception.Message)" } }
+    if (-not $script:W.Auto) {
+        try { $script:W.Auto = @(Invoke-AutoWork 'AutostartSaved')[0] } catch { Write-STLog WARN "autostart: saved list not read: $($_.Exception.Message)" }
+        if ($script:W.Auto) { Update-Autostart }
+    }
+    $t = ConvertTo-STUtcDate (Get-Prop $script:W.Auto 'utc'); $age = if ($t) { ([datetime]::UtcNow - $t).TotalMinutes } else { -1 }
+    if ($age -lt 0 -or $age -ge $script:AutoFreshMinutes) { Start-AutoCheck }
+    if (-not $script:W.AutoNow) { $n = New-Object Windows.Threading.DispatcherTimer; $n.Interval = [TimeSpan]::FromSeconds(1); $n.add_Tick({ Step-AutoNow }); $script:W.AutoNow = $n }
+    Step-AutoNow; $script:W.AutoNow.Start()
+}
+
+function Step-AutoNow {
+    <# Once a second while the page is open: what is running. The look itself is made on another thread; here only the lines change. #>
+    if (-not $script:W.AutoRows.Count -or $script:W.Window.WindowState -eq 'Minimized') { return }
+    if ($script:W.Backend.ContainsKey('Running')) { $new = @(& $script:W.Backend['Running'] $script:W.AutoRows) }
+    else {
+        if (-not $script:W.AutoLook) {
+            Import-AutostartModule
+            $script:W.AutoLook = New-Object SpyCut.Core.RunningLook (, [SpyCut.Core.StartEntry[]]@(foreach ($r in $script:W.AutoRows) { ConvertTo-STStartEntry $r.Item }))
+        }
+        $new = $script:W.AutoLook.Take(); $script:W.AutoLook.Begin()
+    }
+    if (-not $new -or $new.Count -ne $script:W.AutoRows.Count) { return }
+    for ($i = 0; $i -lt $new.Count; $i++) { $script:W.AutoRows[$i].Row.Show($new[$i]) }
+    if ($script:W.AutoSort -eq 'Now' -and -not $script:W.AutoSorted) { $script:W.AutoSorted = $true; Update-Autostart }
+}
+
+function Import-AutostartModule { if (-not (Get-Command 'ConvertTo-STStartEntry' -ErrorAction Ignore)) { Import-Module (Join-Path $PSScriptRoot 'Autostart.psm1') -DisableNameChecking } }
+
+function Open-AutoMenu($Row, $Button) {
+    <# What can be done about this line. What cannot is grey, with the reason below. #>
+    if ($script:W.Working) { return }
+    Import-AutostartModule
+    $i = $script:W.AutoRows[$Row.Index].Item; $p = Get-STAutostartPolicy $i; $s = $Row.State
+    $script:W.AutoPick = $Row
+    $run = [bool]($s -and $s.Running); $own = [bool]($run -and -not $s.Shared -and $s.Processes.Count)
+    Set-Shown (Get-El 'AutoDoKnow') $p.Know; (Get-El 'AutoDoKnow').Content = if ((Get-Prop $i 'known') -eq 'yes') { 'Back to "To check"' } else { 'I know this' }
+    (Get-El 'AutoDoFolder').IsEnabled = $p.Folder
+    (Get-El 'AutoDoFreeze').IsEnabled = $p.Freeze -and $own; (Get-El 'AutoDoFreeze').Content = if ($run -and $s.Frozen) { 'Unfreeze' } else { 'Freeze' }
+    (Get-El 'AutoDoEnd').IsEnabled = $p.Process -and $run
+    (Get-El 'AutoDoOff').IsEnabled = $p.Off
+    (Get-El 'AutoDoDelete').IsEnabled = $p.Delete
+    (Get-El 'AutoMenuWhy').Text = $p.Why; Set-Shown (Get-El 'AutoMenuWhy') ([bool]$p.Why)
+    $m = Get-El 'AutoMenu'; $m.IsOpen = $false
+    $m.PlacementTarget = $Button; $m.Placement = if ($Button) { 'Bottom' } else { 'MousePoint' }
+    $m.HorizontalOffset = if ($Button) { $Button.ActualWidth - 226 } else { 0 }
+    $m.IsOpen = $true
+    foreach ($b in 'Folder', 'Freeze', 'End', 'Off', 'Delete') { if ((Get-El "AutoDo$b").IsEnabled) { [void](Get-El "AutoDo$b").Focus(); break } }
+}
+
+function Invoke-AutoAction([string]$What) {
+    $row = $script:W.AutoPick; $i = $script:W.AutoRows[$row.Index].Item
+    if ($What -eq 'Freeze' -and $row.State -and $row.State.Frozen) { $What = 'Thaw' }
+    if ($What -eq 'Know' -and (Get-Prop $i 'known') -eq 'yes') { $What = 'Forget' }
+    if ($What -eq 'Delete') {
+        $a = Read-Sheet @{ Kind = 'Danger'; Title = "Delete $($row.Name)?"; Program = $row.Path; Yes = 'Delete'; No = 'Cancel'
+            Text = "SpyCut ends it, turns off its autostart and moves this file to quarantine. You can put it back from there. Other files of the program stay.$(if ($i.state -eq 'signed') { "`n`nIt is signed by $(ConvertTo-STDisplayText $i.signer 80). To get rid of a normal program, uninstall it in the Windows settings instead." })" }
+        if ($a -ne 'yes') { return }
+    }
+    $wait = @{ Know = ''; Forget = ''; Folder = ''; Freeze = ''; Thaw = ''; End = 'Ending it...'; Off = 'Turning it off...'; Delete = 'Deleting...' }[$What]
+    $r = @(Invoke-Work 'AutostartDo' @{ Action = $What; Item = $i } -Text $wait)[-1]
+    if ($What -in 'Know', 'Forget' -and $r.Ok) {          # in the list as it is now: a new one may have come meanwhile
+        foreach ($o in $script:W.AutoRows) { $t = $o.Item; if ($t.type -eq $i.type -and $t.location -eq $i.location -and $t.name -eq $i.name -and $t.command -eq $i.command) { $t | Add-Member -NotePropertyName known -NotePropertyValue $(if ($What -eq 'Know') { 'yes' } else { '' }) -Force } }
+        $script:W.AutoOf = $null; Update-Autostart
+    }
+    Step-AutoNow
+    if ($r.Title) { Show-Result $r.Title -Text $r.Text -Problems $r.Problems -ProblemHead 'What went wrong' -Problem:(-not $r.Ok) }
+    if ($What -eq 'Delete') { Invoke-Reload 'Reading the data...' }
+    if ($What -in 'Off', 'Delete') { Start-AutoCheck }
+}
+
+function Invoke-PutBack($Row) {
+    <# A file the user deleted on the Autostart page. #>
+    $q = @($script:W.Data.Quarantine)[$Row.Index]
+    if ((Read-Sheet @{ Kind = 'Ask'; Title = 'Put this file back?'; Program = $Row.Path; Text = 'It returns to its old place and starts by itself again as before.'; Yes = 'Put it back'; No = 'Cancel' }) -ne 'yes') { return }
+    $r = @(Invoke-Work 'AutostartBack' @{ Record = $q.record } -Text 'Putting it back...')[-1]
+    Show-Result $(if ($r.Ok) { 'The file is back' } else { 'The file was not put back' }) -Problems $r.Problems -Problem:(-not $r.Ok)
+    Invoke-Reload 'Reading the data...'
+    $script:W.Auto = $null          # looked at again when the page is opened
+}
+
+function Invoke-AutoWork([string]$Name, [hashtable]$With = @{}) {
+    if ($script:W.Backend.ContainsKey($Name)) { return (& $script:W.Backend[$Name] $With) }
+    if (-not (Get-Command $script:Work[$Name] -ErrorAction Ignore)) { Import-Module (Join-Path $PSScriptRoot 'Autostart.psm1') -DisableNameChecking }
+    return (& $script:Work[$Name] @With)
+}
+
+function Start-AutoCheck {
+    <# In a runspace of its own: it takes seconds, and turning the network back on must not wait for it. #>
+    if ($script:W.AutoJob) { return }
+    $script:W.AutoError = ''
+    if ($script:W.Backend.ContainsKey('Autostart')) { try { $script:W.Auto = @(Invoke-AutoWork 'Autostart')[0] } catch { $script:W.AutoError = $_.Exception.Message }; Update-Autostart; return }
+    try {
+        if (-not $script:W.AutoShell) { $script:W.AutoShell = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace(); $script:W.AutoShell.Open() }
+        $ps = [PowerShell]::Create(); $ps.Runspace = $script:W.AutoShell
+        [void]$ps.AddScript({ param($Src, $Root)
+            $ErrorActionPreference = 'Stop'
+            foreach ($m in 'Common', 'Autostart') { Import-Module (Join-Path $Src "$m.psm1") -DisableNameChecking }
+            if ($Root) { Set-STInstallRootOverride $Root }
+            Enable-STFileLog
+            Update-STAutostart }).AddArgument($PSScriptRoot).AddArgument($script:W.InstallRoot)
+        $script:W.AutoJob = [pscustomobject]@{ Shell = $ps; Async = $ps.BeginInvoke() }
+    } catch { $script:W.AutoJob = $null; $script:W.AutoError = $_.Exception.Message; Update-Autostart; return }
+    if (-not $script:W.AutoTimer) { $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds(100); $t.add_Tick({ Step-AutoCheck }); $script:W.AutoTimer = $t }
+    $a = New-Object Windows.Media.Animation.DoubleAnimation -180, ([Math]::Max(300, (Get-El 'PageAutostart').ActualWidth)), ([Windows.Duration][TimeSpan]::FromMilliseconds(1400)); $a.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
+    (Get-El 'AutoRun').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $a)
+    $script:W.AutoTimer.Start()
+    Update-AutoInfo
+}
+
+function Step-AutoCheck {
+    <# Ten times a second while a look is running: how far it is, then the new list. #>
+    $j = $script:W.AutoJob; if (-not $j) { $script:W.AutoTimer.Stop(); return }
+    if (-not $j.Async.IsCompleted) { Update-AutoInfo; return }
+    $script:W.AutoTimer.Stop(); $script:W.AutoJob = $null
+    (Get-El 'AutoRun').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null)
+    try { $r = @(Receive-Pipeline $j.Shell $j.Async)[-1]; if (-not $r) { throw 'no list' }; $script:W.Auto = $r }
+    catch { $script:W.AutoError = $_.Exception.Message; Write-STLog WARN "autostart: check failed: $($_.Exception.Message)" }
+    Update-Autostart
+}
+
+function Format-Minute([string]$Utc) { $s = Format-Local $Utc; if ($s -match '^\d{4}-\d\d-\d\d \d\d:\d\d') { return $Matches[0] }; return '' }
+
+function Update-AutoInfo {
+    <# The line under the title, the bar and the button. #>
+    $on = [bool]$script:W.AutoJob; $l = $script:W.Auto
+    $last = if ($l) { "Last checked $(Format-Minute $l.utc)." } else { '' }
+    (Get-El 'AutoInfo').Text = if ($on) {
+        $b = [SpyCut.Core.SignatureBatch]::Current
+        "$(if ($b) { "Checking signatures: $($b.Done) of $($b.Total)." } else { 'Looking for what starts by itself...' }) $last".Trim()
+    } elseif ($script:W.AutoError) { "The check failed: $(ConvertTo-STDisplayText $script:W.AutoError 200) $last".Trim() }
+    elseif ($l) { "$last SpyCut also checks at every sign-in and once a day." } else { 'Not checked yet.' }
+    Set-Colour (Get-El 'AutoInfo') ([Windows.Controls.TextBlock]::ForegroundProperty) $(if ($script:W.AutoError -and -not $on) { 'Warn' } else { 'Muted' })
+    (Get-El 'AutoBar').Visibility = if ($on) { 'Visible' } else { 'Hidden' }
+    (Get-El 'AutoRefresh').IsEnabled = -not $on
+    (Get-El 'AutoRefresh').Content = if ($on) { 'Checking...' } else { 'Refresh' }
+}
+
+function Set-AutoSort([string]$By) {
+    <# Both lists at once. The same heading again turns the order round. #>
+    if ($script:W.AutoSort -eq $By) { $script:W.AutoDown = -not $script:W.AutoDown } else { $script:W.AutoSort = $By; $script:W.AutoDown = $By -in 'Since', 'Now' }
+    Update-Autostart
+}
+
+function New-AutoRow($Item) {
+    $r = New-Object SpyCut.Core.AutoRow; $s = [string]$Item.state; $who = ConvertTo-STDisplayText $Item.signer 80
+    $r.Name = Format-STOneLine ([string]$Item.title) 160; if (-not $r.Name) { $r.Name = '(no name)' }
+    $r.Path = Format-STOneLine ([string]$Item.file) 400
+    $x = switch ($s) {
+        'signed' { , @($who, 'Text', "Valid, by $who") }
+        'unsigned' { , @('Not signed', 'Warn', 'Nobody has signed this file, so nothing shows who made it.') }
+        'broken' { , @('Signature not valid', 'Err', "The signature$(if ($who) { " of $who" }) does not fit: the file was changed, or its certificate is not trusted.") }
+        'command' { , @('Runs a command', 'Warn', 'The program is a tool that does what the command says. Its own signature says nothing about that.') }
+        'missing' { , @('File not found', 'Muted', 'The file is not there, so nothing starts. Often left over from a removed program.') }
+        default { , @('Not known', 'Muted', 'SpyCut could not find out or check which file this starts.') }
+    }
+    $r.Sign = $x[0]; $r.Level = $x[1]; $r.Note = $x[2]; $k = Get-Prop $Item 'known'
+    if ($k -eq 'yes' -and $s -ne 'signed') { $r.Level = 'Muted'; $r.Note += ' You said that you know it.' }
+    elseif ($k -eq 'changed') { if ($s -eq 'unsigned') { $r.Sign = 'Changed, not signed' }; $r.Note += ' It has changed since you said that you know it, for example by an update.' }
+    $r.Type = [string]$Item.type; $r.Since = (Format-Minute $Item.firstUtc) -replace ' .*$', ''; if (-not $r.Since) { $r.Since = 'Not known' }
+    $r.Command = Format-STOneLine ([string]$Item.command) 1000; $r.Where = Format-STOneLine "$($Item.location) : $($Item.name)" 400
+    if (-not $r.Path) { $r.Path = $r.Command }
+    $r.Title = "$($r.Name), $($r.Sign), $($r.Type), $($r.Since)"
+    return $r
+}
+
+function Get-AutoRowKey($Row) { return "$($Row.Title)`t$($Row.Path)`t$($Row.Command)`t$($Row.Where)`t$($Row.Note)" }
+
+function Update-Autostart {
+    <# Puts the list on the screen: filtered, sorted, not signed first. #>
+    Update-AutoInfo
+    foreach ($h in @(@('Name', 'Name'), @('Since', 'Appeared'), @('Now', 'Right now'), @('Sign', 'Signed by'), @('Type', 'Starts as'))) {
+        $on = $script:W.AutoSort -eq $h[0]; $t = Get-El "AutoHead$($h[0])"
+        $t.Text = "$($h[1])$(if ($on) { if ($script:W.AutoDown) { "  $([char]0x2193)" } else { "  $([char]0x2191)" } })"
+        if ($on) { Set-Colour $t ([Windows.Controls.TextBlock]::ForegroundProperty) 'Accent' } else { $t.ClearValue([Windows.Controls.TextBlock]::ForegroundProperty) }
+    }
+    Set-Shown (Get-El 'AutoBody') ([bool]$script:W.Auto)
+    if (-not $script:W.Auto) { return }
+    if (-not [object]::ReferenceEquals($script:W.AutoOf, $script:W.Auto)) {          # once per list: sorting and every typed letter come here, too
+        $script:W.AutoOf = $script:W.Auto; $script:W.AutoLook = $null; $script:W.AutoSorted = $false; (Get-El 'AutoMenu').IsOpen = $false; $at = 0
+        # The same entry keeps its line: that one is on the screen and has to follow what is running.
+        $old = @{}; foreach ($o in $script:W.AutoRows) { $old[(Get-AutoRowKey $o.Row)] = $o.Row }
+        $script:W.AutoRows = @(foreach ($i in $script:W.Auto.items) { if ($i) {
+            $r = New-AutoRow $i; $k = Get-AutoRowKey $r; if ($old[$k]) { $r = $old[$k]; $old.Remove($k) }; $r.Index = $at++
+            [pscustomobject]@{ Item = $i; Row = $r; Signed = $i.state -eq 'signed'; Known = (Get-Prop $i 'known') -eq 'yes'; Own = [bool](Get-Prop $i 'own'); When = (ConvertTo-STUtcDate $i.firstUtc); Windows = [bool]$i.windows; Name = $r.Name; Sign = $(if ($i.state -eq 'signed') { $r.Sign } else { [string]$i.state }); Type = $r.Type; Since = $(if ($i.firstUtc) { [string]$i.firstUtc } else { '9999' }); Text = "$($r.Name)`n$($i.name)`n$($i.file)`n$($i.command)`n$($r.Sign)`n$($r.Type)" }
+        } })
+    }
+    $all = $script:W.AutoRows; $find = (Get-El 'AutoSearch').Text.Trim()
+    $hits = @(foreach ($i in $all) { if (-not $find -or $i.Text.IndexOf($find, [StringComparison]::CurrentCultureIgnoreCase) -ge 0) { $i } })
+    # What has no date comes first when the newest come first: it may be new.
+    $by = if ($script:W.AutoSort -eq 'Now') { { if (-not $_.Row.State -or -not $_.Row.State.Known) { 0 } elseif (-not $_.Row.State.Running) { 1 } elseif ($_.Row.State.Frozen) { 2 } else { 3 } } } else { $script:W.AutoSort }
+    $sorted = @($hits | Sort-Object @{ Expression = $by; Descending = $script:W.AutoDown }, Name)
+    $win = @(foreach ($i in $sorted) { if ($i.Windows -and -not $i.Own) { $i } }).Count
+    $hide = -not $script:W.AutoWindows -and -not $find          # a search looks everywhere
+    # Every entry is in one list only: what is new on top, whoever signed it, until its days are over.
+    $days = Get-AutoDays; $from = [datetime]::UtcNow.AddDays(-$days); $in = @{}
+    foreach ($g in $script:AutoGroups) { $in[$g] = New-Object Collections.Generic.List[object] }
+    foreach ($i in $sorted) {
+        if ($hide -and $i.Windows -and -not $i.Own) { continue }
+        $in[$(if ($i.Own) { 'Own' } elseif ($i.When -and $i.When -ge $from) { 'New' } elseif ($i.Signed) { 'Signed' } elseif ($i.Known) { 'Known' } else { 'Open' })].Add($i.Row)
+    }
+    foreach ($g in $script:AutoGroups) {
+        $rows = $in[$g]
+        $list = Get-El "AutoList$g"; $was = if ($list.SelectedItem) { $list.SelectedItem.Title } else { '' }
+        Set-Rows $list $rows (@(foreach ($r in $rows) { "$($r.Index)`t$(Get-AutoRowKey $r)" }) -join "`n")
+        if ($was -and -not $list.SelectedItem) { foreach ($r in $rows) { if ($r.Title -ceq $was) { $list.SelectedItem = $r; break } } }
+        (Get-El "AutoCount$g").Text = [string]$rows.Count
+    }
+    foreach ($g in 'Known', 'Own') { Set-Shown (Get-El "AutoBlock$g") ($in[$g].Count -gt 0) }
+    $n = @(foreach ($i in $all) { if (-not $i.Signed -and -not $i.Known -and -not $i.Own) { $i } }).Count
+    (Get-El 'AutostartCount').Text = [string]$n
+    $last = if ($days -eq 1) { '24 hours' } else { "$days days" }
+    (Get-El 'AutoDaysText').Text = "Last $last"
+    (Get-El 'AutoNewText').Text = if ($in.New.Count) { 'Signed or not. Later each one moves to its list below.' } elseif ($find) { 'Nothing found here.' } else { "Nothing was added in the last $last." }
+    (Get-El 'AutoOpenText').Text = if ($in.Open.Count) { 'Nothing proves who made these. That goes for most malware, and for many small tools. If you know one, choose Actions > I know this.' } elseif ($find) { 'Nothing found here.' } else { 'Nothing left to check here.' }
+    (Get-El 'AutoKnownText').Text = 'After an update or any other change an entry goes back to "To check". This only sorts the list: SpyCut watches these like every other program.'
+    (Get-El 'AutoOwnText').Text = 'The tasks that keep your protection running.'
+    (Get-El 'AutoSignedText').Text = if ($in.Signed.Count) { 'A signature shows who made a program, not that it is harmless.' } elseif ($find) { 'Nothing found here.' } else { 'Nothing here.' }
+    Set-Shown (Get-El 'AutoWindows') ($win -gt 0 -and -not $find)
+    (Get-El 'AutoWindows').Content = if ($hide) { "Show $win parts of Windows" } else { "Hide $win parts of Windows" }
+    $bad = @($script:W.Auto.failed | Where-Object { $_ })
+    (Get-El 'AutoFoot').Text = "$(if ($bad.Count) { "Could not be read: $($bad -join ', ').`n" })SpyCut has kept this list since $((Format-Minute $script:W.Auto.since) -replace ' .*$', ''). Earlier dates are estimates from Windows' own records. Entries that are turned off and drivers are not listed."
 }
 
 # ------------------------------------------------------------------ recording a program
@@ -906,7 +1176,7 @@ function Step-Record([int]$N) {
     }
     if ($script:W.Rec.Reason) { if (-not $script:W.Working) { Invoke-Safely { Complete-Record } }; return }
     Update-Record
-    (Get-El 'RecLamp').Opacity = if ($N % 2) { 1 } else { 0.35 }
+    foreach ($l in 'RecLamp', 'NavRecordDot') { (Get-El $l).Opacity = if ($N % 2) { 1 } else { 0.35 } }
 }
 
 function Format-Clock([double]$Seconds) { $s = [int][math]::Max(0, [math]::Floor($Seconds)); return ('{0}:{1:00}' -f [math]::Floor($s / 60), ($s % 60)) }
@@ -928,7 +1198,7 @@ function Complete-Record([switch]$Quick) {
     if ($script:W.RecTimer) { $script:W.RecTimer.Stop(); $script:W.RecTimer = $null }
     try { $r = @(Invoke-Work 'RecordEnd' @{ Quick = [bool]$Quick } -Text $(if ($Quick) { 'Windows is shutting down: saving the recording...' } else { 'Looking through the recording...' }))[0] }
     finally {
-        $script:W.Rec = $null; $script:W.Window.TaskbarItemInfo = $null
+        $script:W.Rec = $null; $script:W.Window.TaskbarItemInfo = $null; (Get-El 'NavRecordDot').Opacity = 1
         if ($script:W.RecGuard) { $script:W.RecGuard.Dispose(); $script:W.RecGuard = $null }
         Set-RecordView 'Idle'
     }

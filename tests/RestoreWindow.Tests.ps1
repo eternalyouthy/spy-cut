@@ -430,3 +430,113 @@ Describe 'Restore window: recording a program' {
         Click $ui 'RecDelete'; @($calls | Where-Object { $_ -like 'Delete*' }).Count | Should Be 1
     }
 }
+
+Describe 'Restore window: what starts by itself' {
+    function New-Item2($Title, $State, $Signer, $Utc, $Win = $false, $Type = 'Service') { [pscustomobject]@{ type = $Type; title = $Title; name = $Title; location = 'HKLM\x'; command = "C:\x\$Title.exe"; file = "C:\x\$Title.exe"; state = $State; signer = $Signer; windows = $Win; firstUtc = $Utc } }
+    function New-List([double]$MinutesOld = 0, $More = @()) {
+        [pscustomobject]@{ utc = [datetime]::UtcNow.AddMinutes(-$MinutesOld).ToString('o'); since = '2026-12-01T10:00:00.0000000Z'; failed = @(); items = @(
+            (New-Item2 'old' 'unsigned' '' '2024-01-01T10:00:00Z'), (New-Item2 'fresh' 'command' 'Microsoft Windows' '2026-12-01T10:00:00Z' $false 'Task'), (New-Item2 'beta' 'signed' 'Contoso' '2026-05-01T10:00:00Z'),
+            (New-Item2 'alpha' 'signed' 'Fabrikam' '2025-05-01T10:00:00Z' $false 'Task'), (New-Item2 'svc' 'signed' 'Microsoft Windows' '2026-06-01T10:00:00Z' $true)) + $More }
+    }
+    function New-AutoUi($Saved, $Now) {
+        $ui = New-Ui (New-Data @{ LockActive = $false; Recorded = $false }); $ctx.Saved = $Saved; $ctx.Now = $Now
+        $ui.Backend['AutostartSaved'] = { param($a) $calls.Add('Saved'); $ctx.Saved }; $ui.Backend['Autostart'] = { param($a) $calls.Add('Check'); if ($ctx.Now -is [string]) { throw $ctx.Now }; $ctx.Now }
+        $ui.Backend['AutostartDays'] = { param($a) $ctx.Days }; $ui.Backend['AutostartSetDays'] = { param($a) $calls.Add("Days $($a.Days)") }
+        (El $ui 'NavAutostart').IsChecked = $true; return $ui
+    }
+    function Names($Ui, $List) { @((El $Ui "AutoList$List").Items | ForEach-Object { $_.Name }) -join ',' }
+    It 'shows the saved list at once and looks again only if it is old' {
+        $ui = New-AutoUi (New-List 1) (New-List); @($calls) -join '|' | Should Be 'Saved'; (El $ui 'PageAutostart').Visibility | Should Be 'Visible'
+        [void](New-AutoUi (New-List 600) (New-List)); @($calls) -join '|' | Should Be 'Saved|Check'
+        [void](New-AutoUi $null (New-List)); @($calls) -join '|' | Should Be 'Saved|Check'
+    }
+    It 'puts what is not signed first, newest on top, and both lists are open' {
+        $ui = New-AutoUi (New-List) $null
+        Names $ui 'Open' | Should Be 'fresh,old'; Names $ui 'Signed' | Should Be 'beta,alpha'; (El $ui 'AutostartCount').Text | Should Be '2'
+        foreach ($x in 'Open', 'Signed') { (El $ui "Auto$x").Visibility | Should Be 'Visible'; (El $ui "AutoFold$x").IsChecked = $false; (El $ui "Auto$x").Visibility | Should Be 'Collapsed' }
+    }
+    It 'sorts both lists with one click, and the other way round with the next' {
+        $ui = New-AutoUi (New-List) $null
+        Click $ui 'AutoSortSince'; Names $ui 'Open' | Should Be 'old,fresh'; Names $ui 'Signed' | Should Be 'alpha,beta'
+        Click $ui 'AutoSortName'; Names $ui 'Open' | Should Be 'fresh,old'; Names $ui 'Signed' | Should Be 'alpha,beta'
+        Click $ui 'AutoSortName'; Names $ui 'Signed' | Should Be 'beta,alpha'
+        Click $ui 'AutoSortSign'; Names $ui 'Signed' | Should Be 'beta,alpha'; Click $ui 'AutoSortType'; Names $ui 'Open' | Should Be 'old,fresh'
+    }
+    It 'hides the parts of Windows, says so, and finds them in a search' {
+        $ui = New-AutoUi (New-List) $null; (El $ui 'AutoWindows').Content | Should Match '^Show 1 '
+        Click $ui 'AutoWindows'; Names $ui 'Signed' | Should Be 'svc,beta,alpha'; (El $ui 'AutoWindows').Content | Should Match '^Hide 1 '; Click $ui 'AutoWindows'
+        (El $ui 'AutoSearch').Text = 'svc'; Names $ui 'Signed' | Should Be 'svc'; Names $ui 'Open' | Should Be ''
+        (El $ui 'AutoSearch').Text = ''; Names $ui 'Open' | Should Be 'fresh,old'
+    }
+    It 'refreshes on request and keeps the list when that fails' {
+        $ui = New-AutoUi (New-List) (New-List 0 @((New-Item2 'brandnew' 'unsigned' '' ''))); (El $ui 'AutoListOpen').SelectedIndex = 1
+        Click $ui 'AutoRefresh'; Names $ui 'Open' | Should Match 'brandnew'; (El $ui 'AutoListOpen').SelectedItem.Name | Should Be 'old'
+        @((El $ui 'AutoListOpen').Items | Where-Object { $_.Name -eq 'brandnew' })[0].Since | Should Match '(?i)not known'
+        $ctx.Now = 'boom'; Click $ui 'AutoRefresh'; (El $ui 'AutoInfo').Text | Should Match 'boom'; Names $ui 'Open' | Should Match 'brandnew'
+    }
+    It 'shows hostile text as text and never says that the PC is safe' {
+        $x = New-Item2 'x' 'unsigned' '' ''; $x.title = "$bad`nSigned by Microsoft"; $x.command = $bad
+        $ui = New-AutoUi (New-List 0 @($x)) $null; $r = @((El $ui 'AutoListOpen').Items | Where-Object { $_.Name -like '*Binding*' })[0]; $r.Name.Contains("`n") | Should Be $false; $r.Name | Should Match ([regex]::Escape('{Binding x}'))
+        (@(Texts (El $ui 'PageAutostart')) -join ' ') -match '\b(safe|clean|no threats?)\b' | Should Be $false
+    }
+    function New-Now([bool]$Run, [bool]$Frozen, $Known = $true) { $s = New-Object SpyCut.Core.RunState; $s.Known = $Known; $s.Running = $Run; $s.Frozen = $Frozen; if ($Run) { $p = New-Object SpyCut.Core.RunProcess; $p.Pid = 4242; $s.Processes = @($p) }; return $s }
+    function New-RunUi { $ui = New-AutoUi (New-List) (New-List); $ui.Backend['Running'] = { param($rows) foreach ($r in $rows) { $ctx.Run[$r.Name] } }; $ui.Backend['AutostartDo'] = { param($a) $calls.Add("Do $($a.Action) $($a.Item.title)"); $ctx.Did }; InModuleScope RestoreWindow { Step-AutoNow }; return $ui }
+    function Menu($Ui, $Name) { $ctx.Pick = @((El $Ui 'AutoListOpen').Items) + @((El $Ui 'AutoListSigned').Items) | Where-Object { $_.Name -eq $Name }; $global:pick = $ctx.Pick; InModuleScope RestoreWindow { Open-AutoMenu $global:pick }; Remove-Variable pick -Scope Global }
+    $ctx.Run = @{ old = (New-Now $true $false); fresh = (New-Now $false $false); beta = (New-Now $true $true); alpha = (New-Now $false $false $false); svc = (New-Now $true $false) }; $ctx.Did = [pscustomobject]@{ Ok = $true; Title = ''; Text = ''; Problems = @() }
+    It 'shows what is running right now, in the lines that are on the screen, also after a refresh' {
+        $ui = New-RunUi; $by = @{}; foreach ($r in @((El $ui 'AutoListOpen').Items) + @((El $ui 'AutoListSigned').Items)) { $by[$r.Name] = $r }
+        $by['old'].Now | Should Be 'Running'; $by['old'].Process | Should Match 'PID 4242'; $by['fresh'].Now | Should Be 'Not running'; $by['beta'].Now | Should Be 'Frozen'; $by['alpha'].Now | Should Be 'Not known'
+        Click $ui 'AutoRefresh'; $ctx.Run['old'] = New-Now $false $false; InModuleScope RestoreWindow { Step-AutoNow }; $ctx.Run['old'] = New-Now $true $false
+        @((El $ui 'AutoListOpen').Items | Where-Object { $_.Name -eq 'old' })[0].Now | Should Be 'Not running'
+        InModuleScope RestoreWindow { Step-AutoNow }; Click $ui 'AutoSortNow'; Names $ui 'Open' | Should Be 'old,fresh'
+    }
+    It 'offers only what makes sense for the line, and hands the click on' {
+        $ui = New-RunUi; Menu $ui 'old'; (El $ui 'AutoDoFreeze').IsEnabled | Should Be $true; (El $ui 'AutoDoFreeze').Content | Should Be 'Freeze'; (El $ui 'AutoDoFolder').IsEnabled | Should Be $false          # there is no such file
+        Click $ui 'AutoDoFreeze'; $calls[$calls.Count - 1] | Should Be 'Do Freeze old'; (El $ui 'AutoMenu').IsOpen | Should Be $false
+        Menu $ui 'beta'; (El $ui 'AutoDoFreeze').Content | Should Be 'Unfreeze'; Click $ui 'AutoDoFreeze'; $calls[$calls.Count - 1] | Should Be 'Do Thaw beta'
+        Menu $ui 'fresh'; (El $ui 'AutoDoEnd').IsEnabled | Should Be $false
+        Click $ui 'AutoWindows'; Menu $ui 'svc'; foreach ($x in 'Freeze', 'End', 'Off', 'Delete') { (El $ui "AutoDo$x").IsEnabled | Should Be $false }; (El $ui 'AutoMenuWhy').Text | Should Match 'part of Windows'
+    }
+    It 'asks before it deletes, and does nothing without a yes' {
+        $ui = New-RunUi; $ctx.Did = [pscustomobject]@{ Ok = $true; Title = 'Deleted'; Text = 'x'; Problems = @() }
+        Menu $ui 'old'; Click $ui 'AutoDoDelete'; @($calls | Where-Object { $_ -like 'Do *' }).Count | Should Be 0; $sheets[0].Kind | Should Be 'Danger'; $sheets[0].No | Should Be 'Cancel'
+        $ctx.Answers = @('yes'); Menu $ui 'old'; Click $ui 'AutoDoDelete'; @($calls | Where-Object { $_ -like 'Do *' }) -join '|' | Should Be 'Do Delete old'; $sheets[$sheets.Count - 1].Title | Should Be 'Deleted'
+    }
+    It 'offers "Put back" only for files the user deleted' {
+        $q = foreach ($by in 'user', $null) { [pscustomobject]@{ originalPath = "C:\x\$by.exe"; sha256 = 'AB'; signature = 'NotSigned'; status = 'quarantined'; incidentId = ''; inQuarantine = $true; stillInPlace = $false; record = [pscustomobject]@{ by = $by } } }
+        $ui = New-Ui (New-Data @{ Quarantine = @($q) }); @((El $ui 'QuarantineList').Items | ForEach-Object { $_.Back }) -join ',' | Should Be 'True,False'
+        $ui.Backend['AutostartBack'] = { param($a) $calls.Add("Back $($a.Record.by)"); [pscustomobject]@{ Ok = $true; Problems = @() } }; $ctx.Answers = @('yes'); $global:pick = @((El $ui 'QuarantineList').Items)[0]
+        InModuleScope RestoreWindow { Invoke-PutBack $global:pick }; Remove-Variable pick -Scope Global; $calls -contains 'Back user' | Should Be $true
+    }
+    function Ago([double]$Days) { [datetime]::UtcNow.AddDays(-$Days).ToString('o') }
+    It 'shows on top what is new, signed or not, each entry in one list only' {
+        $more = @((New-Item2 'n1' 'unsigned' '' (Ago 0.5)), (New-Item2 'n2' 'signed' 'Contoso' (Ago 0.2)), (New-Item2 'n3' 'signed' 'Contoso' (Ago 2)), (New-Item2 'n4' 'unsigned' '' (Ago 12)), (New-Item2 'nw' 'signed' 'Microsoft Windows' (Ago 0.1) $true))
+        $ui = New-AutoUi (New-List 0 $more) $null
+        Names $ui 'New' | Should Be 'n2,n1'; Names $ui 'Open' | Should Be 'n4,fresh,old'; Names $ui 'Signed' | Should Be 'n3,beta,alpha'; (El $ui 'AutoDaysText').Text | Should Be 'Last 24 hours'
+        (El $ui 'AutostartCount').Text | Should Be '4'          # a new one has to be checked, too
+        Click $ui 'AutoWindows'; Names $ui 'New' | Should Be 'nw,n2,n1'; Click $ui 'AutoWindows'
+        Click $ui 'AutoDays3'; Names $ui 'New' | Should Be 'n2,n1,n3'; Names $ui 'Signed' | Should Be 'beta,alpha'; $calls -contains 'Days 3' | Should Be $true
+        (El $ui 'AutoDaysInput').Text = '14'; Click $ui 'AutoDaysOk'; Names $ui 'New' | Should Be 'n2,n1,n3,n4'; (El $ui 'AutoDaysText').Text | Should Be 'Last 14 days'
+        foreach ($x in '', '0', 'x', '-1', '1.5') { (El $ui 'AutoDaysInput').Text = $x; (El $ui 'AutoDaysOk').IsEnabled | Should Be $false }
+        $ctx.Days = 7; try { $ui = New-AutoUi (New-List 0 $more) $null; (El $ui 'AutoDaysText').Text | Should Be 'Last 7 days' } finally { $ctx.Remove('Days') }
+    }
+    It 'moves an entry the user knows to a list of its own, and back' {
+        $ui = New-RunUi; (El $ui 'AutoBlockKnown').Visibility | Should Be 'Collapsed'; (El $ui 'AutostartCount').Text | Should Be '2'
+        Menu $ui 'old'; (El $ui 'AutoDoKnow').Content | Should Be 'I know this'; Click $ui 'AutoDoKnow'; $calls[$calls.Count - 1] | Should Be 'Do Know old'
+        Names $ui 'Known' | Should Be 'old'; Names $ui 'Open' | Should Be 'fresh'; (El $ui 'AutoBlockKnown').Visibility | Should Be 'Visible'; (El $ui 'AutostartCount').Text | Should Be '1'
+        $ctx.Pick = @((El $ui 'AutoListKnown').Items)[0]; $ctx.Pick.Level | Should Be 'Muted'; $global:pick = $ctx.Pick; InModuleScope RestoreWindow { Open-AutoMenu $global:pick }; Remove-Variable pick -Scope Global
+        (El $ui 'AutoDoKnow').Content | Should Match 'To check'; Click $ui 'AutoDoKnow'; $calls[$calls.Count - 1] | Should Be 'Do Forget old'; Names $ui 'Open' | Should Be 'fresh,old'
+        Menu $ui 'beta'; (El $ui 'AutoDoKnow').Visibility | Should Be 'Collapsed'
+        $ctx.Did = [pscustomobject]@{ Ok = $false; Title = 'no'; Text = ''; Problems = @('x') }; Menu $ui 'old'; Click $ui 'AutoDoKnow'; Names $ui 'Open' | Should Be 'fresh,old'
+    }
+    It 'brings back what has changed, and shows SpyCut on its own, but nothing that only has its name' {
+        $c = New-Item2 'tool' 'unsigned' '' '2026-01-01T10:00:00Z'; $c | Add-Member known 'changed'; $o = New-Item2 'Watcher' 'signed' 'SpyCut' (Ago 0.1); $o | Add-Member own $true
+        $ui = New-AutoUi (New-List 0 @($c, $o, (New-Item2 'SpyCut helper' 'unsigned' '' '2023-01-01T10:00:00Z'))) $null
+        Names $ui 'Own' | Should Be 'Watcher'; Names $ui 'Open' | Should Be 'fresh,tool,old,SpyCut helper'; $r = @((El $ui 'AutoListOpen').Items)[1]; $r.Sign | Should Be 'Changed, not signed'; $r.Note | Should Match 'changed since'
+    }
+    It 'opens the recording from the red dot, which is no longer among the tabs' {
+        $ui = New-Ui (New-Data); $ui.Backend['RecordList'] = { param($a) @() }; (El $ui 'NavRecord').IsChecked = $true
+        (El $ui 'PageRecord').Visibility | Should Be 'Visible'; (El $ui 'NavHome').IsChecked | Should Be $false
+        [Windows.LogicalTreeHelper]::GetParent((El $ui 'NavRecord')) -eq (El $ui 'Nav') | Should Be $false
+    }
+}

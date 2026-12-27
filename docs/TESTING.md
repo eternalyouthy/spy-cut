@@ -236,9 +236,23 @@ Then, with no report expected: `git fetch` over SSH, `ssh` to a server, GitHub D
 5. Elevated: stop the `Watcher` and disable the `Watchdog` task: red within 3 minutes. Reinstall afterwards.
 6. A second user (fast user switching) has an icon of their own. Uninstall: the icon is gone.
 
+## 3g. Autostart page (manual)
+
+1. Open SpyCut > **Autostart**. The saved list is there at once. If it is older than a few minutes, or after **Refresh**, a line moves and the number of checked signatures goes up; the window can be used meanwhile.
+2. Add an unsigned program to `HKCU\...\Run` > **Refresh**: it is under **New** with today's date. Give its file an older date and refresh: the date stays.
+3. Turn it off in the Task Manager > **Refresh**: it is gone from the list. Turn it on again: the date is that of today. Remove the entry.
+4. Click **Appeared**, **Name**, **Signed by**, **Starts as**: all lists follow. Fold and unfold each.
+5. Log off and on: `logs\` has a line `autostart: N entries`.
+6. An unsigned test program in `HKCU\...\Run`, running: the line says *Running*. **Actions** > **Freeze**: *Frozen*, the program does not react; **Unfreeze**; **End now**: *Not running* within a second.
+7. **Turn off autostart**: gone from the list, "Disabled" in the Task Manager. **Delete...** > **Cancel**: nothing happens; > **Delete**: file gone, on the Quarantine page with **Put back**, which brings file and autostart back.
+8. A service that is not part of Windows: **End now** stops it. A part of Windows: only **Open file location** is available, and the Explorer it opens has no administrator rights.
+9. The button next to **New**: 3, 7, 30 days, then an own number (Enter and **Show**): signed and unsigned entries of that time move up, the others go back to their lists. Close and open SpyCut: the number is still there.
+10. **I know this** on an unsigned entry: it moves to *Not signed, but you know it*, the number on the tab goes down. Change one byte of its file > **Refresh**: back under *To check*, *Changed, not signed*.
+11. The list **SpyCut** has its own tasks only. A task of your own named "SpyCut something" is not in it.
+
 ## 3f. Recording (manual, clean VM or Windows Sandbox)
 
-1. **Record** > choose a normal signed installer > tick > **Start and record**. The administrator prompt of the installer looks as usual. Install, start the app, use it, **Stop and show result**.
+1. The red dot at the top right > choose a normal signed installer > tick > **Start and record**. The administrator prompt of the installer looks as usual. Install, start the app, use it, **Stop and show result**.
    The verdict is not red. **INTERNET** lists the servers it contacted, with times and programs. The taskbar button of the window has the SpyCut icon, not PowerShell's. Note size of `events.jsonl`, time and lost events (`summary.json`) for the README.
 2. `tests\sim\New-TestInstaller.ps1` builds a harmless dubious installer: yellow, with the Run key, the scheduled task, the unsigned program and the unreadable PowerShell command. Undo: `-Remove`.
 3. **I will start it myself**: start it from Explorer within 5 minutes. Not started: the window says so.

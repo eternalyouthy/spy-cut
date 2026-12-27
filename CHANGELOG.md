@@ -2,6 +2,17 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.2
+
+* **New page Autostart:** what starts by itself on your PC, with the date it appeared. Newest on top; a click on a column heading sorts by name,
+  signer, kind or date. A click on an entry shows the file and the command.
+* Five lists: **New** (the last 24 hours, or as many days as you choose), **To check** (not signed), **Not signed, but you know it**, **Signed**, and SpyCut's own tasks.
+* **I know this** moves an unsigned program out of the way. It is no permission to read passwords, and if the file changes, it has to be checked again.
+* It shows **what is running right now**, and **Actions** for each entry: open the folder of the file, freeze and unfreeze, end, turn off the autostart, delete. A deleted file goes to quarantine and can be put back from there.
+  Parts of Windows and SpyCut itself are protected.
+* SpyCut looks at every sign-in and once a day, so it knows when a new entry came. **Refresh** looks at once and shows how far it is. For entries older than this version, the date is an estimate.
+* **Recording is now the red dot** at the top right, next to Dark and Light. It blinks while a recording runs.
+
 ## 1.3.1
 
 * **The open SpyCut window follows what happens.** A new alert, the cut network, a restored network or another mode shows up by itself within a few seconds. Before, the window went on saying that the network

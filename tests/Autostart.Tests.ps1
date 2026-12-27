@@ -1,0 +1,123 @@
+# What starts by itself (D79): which file an entry runs, whether it is signed, since when it is there. Synthetic entries and
+# throw-away files; the look at the real PC is read-only and writes only into TestDrive.
+$repo = Split-Path -Parent $PSScriptRoot
+foreach ($m in 'Common', 'Response', 'Autostart') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
+Import-STCore
+$sys = [Environment]::GetFolderPath('System'); $ps = "$sys\WindowsPowerShell\v1.0\powershell.exe"
+$T0 = [datetime]::new(2026, 12, 1, 10, 0, 0, [DateTimeKind]::Utc)
+$alice = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+
+function New-E([string]$Command, [hashtable]$With = @{}) {
+    $e = @{ type = 'Sign-in'; location = 'HKLM\x'; name = 'n'; title = 'n'; command = $Command; sid = ''; changedUtc = $null; files = @(); publisher = '' }
+    foreach ($k in $With.Keys) { $e[$k] = $With[$k] }; return [pscustomobject]$e
+}
+function New-Bin([string]$Path) { New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force | Out-Null; [IO.File]::WriteAllText($Path, 'MZ'); return $Path }
+function Judge($Entry, [hashtable]$Vars = @{}) {
+    $r = Resolve-STAutostartFiles $Entry -Vars $Vars; $p = [string[]]@($r.Files | ForEach-Object { $_.ToLowerInvariant() })
+    $s = @{}; if ($p.Count) { $x = (New-Object SpyCut.Core.SignatureBatch (, $p)).Run(2); for ($i = 0; $i -lt $p.Count; $i++) { $s[$p[$i]] = $x[$i] } }
+    return (Get-STAutostartVerdict $Entry $r $s)
+}
+
+Describe 'Autostart: is what starts signed' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd\SpyCut')
+    $exe = New-Bin "$TestDrive\a b\tool.exe"; $script = New-Bin "$TestDrive\s\run.ps1"
+    It 'knows a signed program and an unsigned one' {
+        $v = Judge (New-E "$sys\notepad.exe"); $v.state | Should Be 'signed'; $v.signer | Should Match 'Microsoft'
+        $v = Judge (New-E "`"$exe`" /s"); $v.state | Should Be 'unsigned'; $v.file | Should Be $exe
+    }
+    It 'judges the script, not the signed PowerShell that runs it' {
+        $v = Judge (New-E "$ps -NoProfile -File `"$script`""); $v.state | Should Be 'unsigned'; $v.file | Should Be $script
+    }
+    It 'does not call a signed tool signed when the command brings the code' {
+        foreach ($c in "$ps -enc SQBFAFgA", "powershell.exe -c `"iex x`"", "$sys\cmd.exe /c del x", "$sys\mshta.exe http://example.com/a.hta", "$sys\rundll32.exe javascript:x", "$sys\msiexec.exe /i http://example.com/a.msi", "$sys\curl.exe -o x http://example.com") {
+            "$c -> $((Judge (New-E $c)).state)" | Should Be "$c -> command"
+        }
+        # a signed file named along the way does not help
+        (Judge (New-E "$ps -Command evil; $sys\kernel32.dll")).state | Should Be 'command'
+    }
+    It 'does not call a program missing that it only does not know where to find' { (Judge (New-E 'some-tool --run')).state | Should Be 'unchecked' }
+    It 'takes rundll32 with a DLL of Windows for what it is' { (Judge (New-E 'rundll32.exe shell32.dll,Control_RunDLL')).state | Should Be 'signed' }
+    It 'says when the file is not there, and expands the variables of the user it belongs to' {
+        (Judge (New-E "`"$TestDrive\gone.exe`" -x")).state | Should Be 'missing'
+        (Judge (New-E '%LOCALAPPDATA%\tool.exe') @{ LOCALAPPDATA = "$TestDrive\a b" }).file | Should Be $exe
+    }
+    It 'judges a service by its DLL and a COM class without a file as not known' {
+        $dll = New-Bin "$TestDrive\s\svc.dll"
+        $v = Judge (New-E "$sys\svchost.exe -k netsvcs  [$dll]" @{ type = 'Service'; files = @($dll) }); $v.state | Should Be 'unsigned'; $v.file | Should Be $dll
+        (Judge (New-E 'COM class {00000000-0000-0000-0000-000000000001}' @{ type = 'Task' })).state | Should Be 'unchecked'
+    }
+    It 'trusts the package only for a Store app in the folder of Windows' {
+        (Judge (New-E $exe @{ type = 'Store app'; files = @($exe); publisher = 'CN=Contoso' })).state | Should Be 'unsigned'
+    }
+    It 'recognises its own tasks by exactly how they are registered' {
+        $own = New-Bin (Join-Path (Get-STPaths).App 'src\Watcher.ps1')
+        $v = Judge (New-E "$ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$own`"" @{ type = 'Task' }); $v.state | Should Be 'signed'; $v.signer | Should Be 'SpyCut'
+        (Judge (New-E "$ps -NoProfile -Command evil -File `"$own`"" @{ type = 'Task' })).signer | Should Not Be 'SpyCut'
+        (Judge (New-E "`"$exe`" `"$own`"")).signer | Should Not Be 'SpyCut'
+    }
+}
+
+Describe 'Autostart: since when' {
+    $key = Get-STAutostartKey (New-E 'C:\x\a.exe')
+    function Known([hashtable]$With = @{}) {
+        $k = @{ lastUtc = $T0.ToString('o'); failed = @(); sids = @($alice); entries = [pscustomobject]@{ $key = $T0.AddDays(-9).ToString('o') } }
+        foreach ($x in $With.Keys) { $k[$x] = $With[$x] }; return [pscustomobject]$k
+    }
+    $now = $T0.AddHours(5); $none = [pscustomobject]@{}
+    It 'keeps the date it noted' { Get-STAutostartSince (New-E 'x' @{ changedUtc = $T0.AddHours(1) }) $key (Known) $now $T0.AddYears(-3) | Should Be $T0.AddDays(-9) }
+    It 'dates a new entry after the last look, whatever date its file claims' {
+        Get-STAutostartSince (New-E 'x' @{ changedUtc = $T0.AddHours(1) }) $key (Known @{ entries = $none }) $now $T0.AddYears(-3) | Should Be $T0.AddHours(1)
+        Get-STAutostartSince (New-E 'x' @{ changedUtc = $T0.AddYears(-2) }) $key (Known @{ entries = $none }) $now $T0.AddYears(-3) | Should Be $now
+    }
+    It 'estimates at the first look, for a user not seen before and for a type that was unreadable' {
+        $e = New-E 'x' @{ changedUtc = $T0.AddDays(-1) }; $f = $T0.AddDays(-50)
+        Get-STAutostartSince $e $key $null $now $f | Should Be $f
+        Get-STAutostartSince (New-E 'x' @{ changedUtc = $T0.AddDays(-1); sid = 'S-1-5-21-1111111111-2222222222-3333333333-1002' }) $key (Known @{ entries = $none }) $now $f | Should Be $f
+        Get-STAutostartSince $e $key (Known @{ entries = $none; failed = @('Sign-in') }) $now $f | Should Be $f
+        Get-STAutostartSince (New-E 'x') $key $null $now $null | Should BeNullOrEmpty
+    }
+    It 'takes an update for the same entry and another program for a new one' {
+        $a = Get-STAutostartKey (New-E 'C:\x\app-1.0.9\a.exe'); Get-STAutostartKey (New-E 'C:\X\app-1.2.10\a.exe') | Should Be $a
+        Get-STAutostartKey (New-E 'C:\x\app-1.0.9\b.exe') | Should Not Be $a
+    }
+}
+
+Describe 'Autostart: the list' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd2\SpyCut'); New-Item -ItemType Directory -Path (Get-STPaths).Data -Force | Out-Null
+    $exe = New-Bin "$TestDrive\l\tool.exe"
+    function Src([object[]]$Entries, [string[]]$Failed = @(), [string[]]$Sids = @($alice)) { [pscustomobject]@{ Entries = $Entries; Failed = $Failed; Sids = $Sids } }
+    It 'has nothing before the first look and survives a damaged file' {
+        Read-STAutostart | Should BeNullOrEmpty
+        [IO.File]::WriteAllText((Get-STAutostartPath), '{ no'); Read-STAutostart | Should BeNullOrEmpty; [IO.File]::Delete((Get-STAutostartPath))
+    }
+    It 'saves what it returns, and keeps the date over later looks' {
+        $l = Update-STAutostart -Sources (Src @((New-E $exe), (New-E "$sys\notepad.exe" @{ name = 'w' })))
+        @($l.items | ForEach-Object { $_.state }) -join ',' | Should Be 'unsigned,signed'; @($l.items | ForEach-Object { $_.windows }) -join ',' | Should Be 'False,True'
+        $first = (Read-STAutostart).items[0].firstUtc; Start-Sleep -Milliseconds 30
+        $l = Update-STAutostart -Sources (Src @((New-E $exe), (New-E $exe @{ name = 'new' })))
+        $l.items[0].firstUtc | Should Be $first; $l.since | Should Be (Read-STAutostart).since
+        ((ConvertTo-STUtcDate $l.items[1].firstUtc) -gt (ConvertTo-STUtcDate $l.since)) | Should Be $true
+    }
+    It 'remembers entries it cannot see right now: a user who is logged off, a list that failed' {
+        $u = New-E $exe @{ location = "HKU\$alice\Run"; sid = $alice }; $t = New-E $exe @{ type = 'Task'; location = '\' }
+        [void](Update-STAutostart -Sources (Src @($u, $t))); $before = (Read-STAutostart).items
+        [void](Update-STAutostart -Sources (Src @() @('Task') @())); Start-Sleep -Milliseconds 30
+        $after = (Update-STAutostart -Sources (Src @($u, $t))).items
+        for ($i = 0; $i -lt 2; $i++) { $after[$i].firstUtc | Should Be $before[$i].firstUtc }
+    }
+    It 'reads this PC: every entry has a known type; what is switched off is recognised' {
+        $s = Get-STAutostartSources; @($s.Entries).Count | Should BeGreaterThan 20
+        @($s.Entries | Where-Object { $_.type -notin 'Sign-in', 'Startup folder', 'Service', 'Task', 'Store app', 'WMI' }).Count | Should Be 0
+    }
+}
+
+Describe 'Autostart: many signatures at once' {
+    It 'answers like one by one, in order, and counts' {
+        $p = [string[]]@("$sys\notepad.exe", (New-Bin "$TestDrive\u.exe"), "$TestDrive\gone.exe", $ps)
+        $b = New-Object SpyCut.Core.SignatureBatch (, $p); $r = $b.Run(3)
+        for ($i = 0; $i -lt $p.Count; $i++) { $r[$i].Status | Should Be ([SpyCut.Core.Authenticode]::Verify($p[$i]).Status) }
+        $b.Done | Should Be 4; $b.Total | Should Be 4; [SpyCut.Core.SignatureBatch]::Current | Should BeNullOrEmpty
+        (New-Object SpyCut.Core.SignatureBatch (, [string[]]@())).Run(4).Count | Should Be 0
+    }
+}
+Set-STInstallRootOverride $null

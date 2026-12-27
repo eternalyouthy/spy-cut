@@ -75,6 +75,13 @@ if ($odd.Count) {
 }
 if ($stats) { Write-Host ("SACLs: {0} newly armed, {1} re-armed, {2} removed, {3} failed." -f $stats.armed, $stats.rearmed, $stats.removed, $stats.failed) }
 
+# What starts by itself: noted at every logon and once a day, so that the window can say since when an entry is there (D79).
+try {
+    Import-Module (Join-Path $PSScriptRoot 'src\Autostart.psm1') -DisableNameChecking
+    $al = Update-STAutostart -Threads 2
+    Write-STLog INFO "autostart: $(@($al.items).Count) entries, $(@($al.items | Where-Object { $_.state -ne 'signed' }).Count) not signed or not known"
+} catch { Write-STLog WARN "autostart list not updated: $_" }
+
 # Learning mode: remind of the review once it is due (this script runs at every logon; at most one box per 8 h).
 if ([string]$cfg.mode -eq 'Learn' -and [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq (Get-STSid System)) {
     try {

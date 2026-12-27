@@ -484,6 +484,9 @@ try {
         foreach ($a in @($auto | Select-Object -First 25)) { Write-Host "    [$($a.type)] $(ConvertTo-STDisplayText $a.name 120)  ->  $(ConvertTo-STDisplayText $a.file 300)  ($($a.signature))" }
         if ($auto.Count -gt 25) { Write-Host "    ... and $($auto.Count - 25) more" }
     } else { Write-Host '  No unsigned program in a user-writable folder starts with Windows.' }
+    # From now on the window can say since when an entry is there (D79).
+    Import-Module (Join-Path $repo 'src\Autostart.psm1') -DisableNameChecking
+    [void](Update-STAutostart)
 } catch { Write-Warn "autostart check failed: $($_.Exception.Message)" }
 $def = Get-STDefenderDetections
 if (@($def.Items).Count) {

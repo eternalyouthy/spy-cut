@@ -15,7 +15,7 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.3.1. All planned functions are there and in daily use on real PCs; the protection of SSH keys is new.**
+> **Status: version 1.3.2. All planned functions are there and in daily use on real PCs; the **Autostart** page is new.**
 > It runs on the developer's own Windows 11 PC and on those of friends. On the developer's PC, version 1.2.2 has been in
 > normal use for 4 days without a single false alarm; before that, a 48 h field test of an early version found the
 > false alarms that have been fixed since.
@@ -335,7 +335,7 @@ suspicious file that is still in use stays blocked where it is (uninstall names 
   anything in it (the watcher runs code from it as SYSTEM). Users can read the code
   (`app\`, with `app\bin\SpyCut.Core.dll` compiled locally from `src\Core\*.cs`) and
   `spycut.ico` (drawn locally from `src\LogoGeometry.psd1`), which are public anyway.
-  `data\` (config and its approved copy, state, signature cache, heartbeats, signs of tampering of the last day, a small
+  `data\` (config and its approved copy, state, signature cache, the list of what starts by itself, heartbeats, signs of tampering of the last day, a small
   test file, the list of learned programs), `logs\`, `reports\` (every user's
   incidents), `quarantine\` and `recordings\` are closed to users. `user-reports\<SID>\` holds each user's
   copy of the reports, readable by that user only, opened by the `SpyCut reports` shortcut
@@ -525,9 +525,43 @@ written specifically against SpyCut can still freeze it and fake its signs of li
 change. This makes the generic ways loud, not every way impossible. The signature cache and the catalog
 (`targets.json`) are protected by the folder's permissions only.
 
+### Autostart: what starts by itself?
+
+Malware that wants to stay has to start again after a restart. The page **Autostart** lists what starts by itself on this PC: sign-in entries, Startup folders, services, scheduled tasks,
+Store apps and WMI subscriptions. Every entry is in one of five lists, the newest on top. Each list can be folded:
+
+| List | What is in it |
+|---|---|
+| **New** | everything that appeared in the last 24 hours, signed or not. The button next to it changes that to 3, 7, 30 or any number of days. |
+| **To check** | not signed, runs a command, or SpyCut could not find out what it starts. The number on the tab counts these, also those under **New**. |
+| **Not signed, but you know it** | what you marked with **Actions** > **I know this**. |
+| **Signed** | every file that runs has a valid signature. |
+| **SpyCut** | SpyCut's own tasks. They are recognised by exactly how SpyCut registers them, not by their name. |
+
+A click on a column heading (name, appeared, right now, signed by, starts as) sorts all lists, a second click turns the order round. A click on an entry shows the file, the command and where the entry is.
+
+* **"I know this" only sorts the list.** It is no permission: if such a program reads your passwords, SpyCut stops it all the same. It holds for exactly this command and these files. After an update, or if somebody swaps the file,
+  the entry is back under **To check** and says that it has changed.
+
+* **"Signed" is only said if everything that runs is signed.** A task that starts the signed `powershell.exe` with an unsigned script is not signed; one that hands it a command shows *Runs a command*.
+  A signature shows who made a program, not that it is harmless.
+* **The date.** SpyCut looks at every sign-in, once a day and when you open the page or press **Refresh**, and notes what is new. For entries that were there before SpyCut first looked, the date is an estimate from the
+  registry and the file, because Windows does not note when an entry was made.
+* Parts of Windows are hidden behind **Show ... parts of Windows**; the search finds them all the same. Drivers and entries that you turned off in the Task Manager are not listed.
+* **Right now** says whether it is running at this moment and follows once a second. Some things Windows runs inside its own processes; there it says *Not known*.
+* **Actions** (or a right click on the line):
+  * **I know this**, and back.
+  * **Open file location.**
+  * **Freeze** stops every process of it without ending it, **Unfreeze** lets it go on. Good for a look at something suspicious: it can do nothing meanwhile.
+  * **End now** ends it. Unsaved work in it is lost. A service is asked to stop.
+  * **Turn off autostart** uses the same switch as the Task Manager, the Task Scheduler or "Services". You turn it on again there.
+  * **Delete...** asks first, then ends it, turns it off and moves the file to quarantine. **Put back** on the Quarantine page undoes that. Only this one file is moved: uninstall normal programs in the Windows settings.
+* Parts of Windows and SpyCut itself cannot be frozen, ended, turned off or deleted here. Tools that other programs need (PowerShell, Python) and files in the Windows folder are not deleted.
+* It does not list every way to start by itself: browser extensions, Office add-ins, `Winlogon` entries and other rarer places are missing.
+
 ### Recording: what does this program really do?
 
-Open SpyCut, go to **Record**, choose an installer, program, script or `.msi`, and press **Start and record**. SpyCut starts it exactly as a double-click
+Open SpyCut, click the **red dot** at the top right, choose an installer, program, script or `.msi`, and press **Start and record**. SpyCut starts it exactly as a double-click
 would and writes down what it and everything it starts do: files, registry, programs and their command lines, loaded DLLs, connections (addresses, names,
 bytes). It also compares the PC before and after: what starts with Windows, Microsoft Defender's exceptions, root certificates, firewall exceptions, the
 hosts file. At the end you get a verdict and the reasons for it, from fixed rules ([`src/recording-rules.json`](src/recording-rules.json)).
