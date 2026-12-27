@@ -258,7 +258,7 @@ function Resolve-STAutostartFiles {
     }
     $win = [Environment]::GetFolderPath('Windows'); $sys = Join-Path $win 'System32'
     $expand = { param([string]$t) foreach ($v in $Vars.Keys) { $t = [regex]::Replace($t, "(?i)%$v%", $Vars[$v].Replace('$', '$$')) }; [Environment]::ExpandEnvironmentVariables($t) }
-    $files = New-Object Collections.Generic.List[string]; $missing = ''; $rest = ''
+    $files = New-Object Collections.Generic.List[string]; $missing = ''; $rest = ''; $started = $false
     $add = { param($f) if ($f -and -not ($files | Where-Object { $_ -ieq $f })) { $files.Add($f) } }
     $cmd = if ($Entry.type -eq 'Service') { [string]$Entry.command -replace '  \[.*\]$', '' } elseif ($Entry.command -like 'COM class *' -or $Entry.type -eq 'Store app') { '' } else { [string]$Entry.command }
     if ($cmd) {
@@ -266,7 +266,10 @@ function Resolve-STAutostartFiles {
         # "rundll32.exe x.dll,Start", "sc.exe start ...": bare names mean the Windows folder here.
         if ($c -match '^"?([\w.+-]+)"?(\s|$)') { $n = $Matches[1]; foreach ($d in $sys, $win, "$sys\WindowsPowerShell\v1.0") { foreach ($x in $n, "$n.exe") { if ($c -notmatch '^"?[A-Za-z]:' -and [IO.File]::Exists("$d\$x")) { $c = "$d\$x" + $c.Substring($c.IndexOf($n) + $n.Length).TrimStart('"'); break } } } }
         foreach ($f in @(Get-STCommandTargets -Command $c)) { & $add $f }
-        if (-not $files.Count) { $missing = if ($c -match '^"([^"]+)"') { $Matches[1] } elseif ($c -match '(?i)^(.+?\.(exe|com|bat|cmd|ps1|vbs|js|dll|scr))(\s|,|$)') { $Matches[1] } else { ($c -split '\s')[0] } }
+        # Is the first file the program? If that is gone, the first one found is only what it was given, perhaps the passwords of a browser.
+        $head = $c.TrimStart('"') -replace '^\\\?\?\\', '' -replace '(?i)^\\SystemRoot\\', "$win\" -replace '(?i)^system32\\', "$sys\"
+        $started = $files.Count -and $head.StartsWith(($files[0] -replace '(?i)\.exe$', ''), [StringComparison]::OrdinalIgnoreCase)
+        if (-not $started) { $missing = if ($c -match '^"([^"]+)"') { $Matches[1] } elseif ($c -match '(?i)^(.+?\.(exe|com|bat|cmd|ps1|vbs|js|dll|scr))(\s|,|$)') { $Matches[1] } else { ($c -split '\s')[0] } }
         $rest = $c
         if ($files.Count -and [SpyCut.Core.Policy]::IsInterpreter($files[0])) {
             foreach ($m in [regex]::Matches($c, '(?i)(?<![\\\w])([\w.-]+\.(dll|cpl))(?=,|\s|$)')) { if ([IO.File]::Exists("$sys\$($m.Groups[1].Value)")) { & $add "$sys\$($m.Groups[1].Value)"; $rest = $rest.Replace($m.Value, '') } }
@@ -274,6 +277,7 @@ function Resolve-STAutostartFiles {
         foreach ($f in $files) { $rest = [regex]::Replace($rest, '(?i)"?' + [regex]::Escape($f) + '"?', ' ') }
         if ($files.Count) { $rest = [regex]::Replace($rest, '(?i)^\s*"?' + [regex]::Escape(($files[0] -replace '\.exe$', '')) + '"?(?=\s|$)', ' ') }
     }
+    $told = $files.Count          # from here on: files the entry names as its own
     foreach ($f in @($Entry.files)) {
         $p = (& $expand ([string]$f)).Trim().Trim('"')
         if ($p -notmatch '^[A-Za-z]:\\' -and $p -match '^[\w.+-]+$') { $p = "$sys\$p" }
@@ -281,8 +285,8 @@ function Resolve-STAutostartFiles {
         if ($hit) { & $add $hit } elseif (-not $missing) { $missing = $p }
     }
     if ($missing -notmatch "[\\/:]") { $missing = "" }          # a bare name: Windows may find it in a folder we do not know, so do not call it missing
-    # A file that is only named (a settings file, a log) does not run.
-    $run = @(for ($i = 0; $i -lt $files.Count; $i++) { if ($i -eq 0 -or @($Entry.files).Count -or $files[$i] -match '(?i)\.(exe|dll|com|scr|cpl|ocx|sys|ps1|psm1|vbs|vbe|js|jse|wsf|hta|bat|cmd|jar|py|pyw|ahk|au3|msi)$') { $files[$i] } })
+    # A file that is only named (a settings file, a log) does not run. It is not opened either: the guard ends whoever reads a password file, SpyCut too.
+    $run = @(for ($i = 0; $i -lt $files.Count; $i++) { if (($i -eq 0 -and $started) -or $i -ge $told -or $files[$i] -match '(?i)\.(exe|dll|com|scr|cpl|ocx|sys|ps1|psm1|vbs|vbe|js|jse|wsf|hta|bat|cmd|jar|py|pyw|ahk|au3|msi)$') { $files[$i] } })
     return [pscustomobject]@{ Files = $run; Missing = $missing; Rest = $rest.Trim() }
 }
 

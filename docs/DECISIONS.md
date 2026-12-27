@@ -1903,6 +1903,7 @@ Considered and rejected: a `FileSystemWatcher` (its events come on another threa
   An entry that was turned off or removed and comes back is new.
 * **"Signed" only if everything that runs is signed.** The script or DLL counts, not the host. A script host or a tool that is given a command, an address or an encoded script is *Runs a command* and stands with
   the unsigned ones. A program in a Store package counts as signed by its package, but only in `WindowsApps` and if no ordinary user can write there. SpyCut's own tasks are recognised only in the exact form in which it registers them.
+* **Only what runs is opened** (since 1.3.4). A task named a password file as an argument and its program was gone, so the look took the first file it found for the program and checked its signature. The watcher saw `powershell.exe` read passwords and ended the setup. A file counts as the program only if the command starts with it; any other needs the ending of something that can run, or has to be named by the entry itself (the DLL of a service).
 * **What cannot be judged says so:** *File not found*, *Not checked* (a COM class without a file we can find). Both stand with the unsigned ones. A bare program name that is not in the folders of Windows is not
   checked rather than called missing, because Windows may find it elsewhere.
 * **Left out:** drivers (until D84), entries turned off in the Task Manager, the per-logon copies of per-user services. Parts of Windows are hidden behind a button with their number; a search finds them.

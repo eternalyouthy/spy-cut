@@ -6,6 +6,7 @@ One section per version. GitHub Actions copies it into the release of that versi
 
 * **About SpyCut** closes with a click on the title bar, too. Before, only a click below it worked.
 * The record button has its first size and place back: larger, level with Dark and Light.
+* **Fixed: SpyCut could stop itself.** If something in the autostart named a file with passwords, for example a scheduled task whose program is gone, the look at the autostart opened that file to check its signature. The guard took this for a theft, ended the setup and cut the network.
 
 ## 1.3.3
 

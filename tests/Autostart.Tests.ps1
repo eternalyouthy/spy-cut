@@ -41,6 +41,16 @@ Describe 'Autostart: is what starts signed' {
         (Judge (New-E "`"$TestDrive\gone.exe`" -x")).state | Should Be 'missing'
         (Judge (New-E '%LOCALAPPDATA%\tool.exe') @{ LOCALAPPDATA = "$TestDrive\a b" }).file | Should Be $exe
     }
+    It 'never opens a file a program is only given: reading the passwords of a browser would get SpyCut itself killed' {
+        $pw = New-Bin "$TestDrive\User Data\Default\Login Data"; $key = New-Bin "$TestDrive\.ssh\id_rsa"
+        foreach ($d in $pw, $key) {
+            # the program is gone (in quarantine), is there, is one Windows would have to look for, and a service
+            foreach ($c in "$TestDrive\gone.exe read `"$d`" 30", "`"$TestDrive\gone.exe`" `"$d`"", "`"$exe`" `"$d`"", "some-tool `"$d`"", "$ps -File `"$script`" `"$d`"") { @((Resolve-STAutostartFiles (New-E $c @{ type = 'Task' })).Files) -contains $d | Should Be $false }
+            $r = Resolve-STAutostartFiles (New-E "`"$exe`" `"$d`"  [$TestDrive\s\run.ps1]" @{ type = 'Service'; files = @($script) }); $r.Files -join '|' | Should Be "$exe|$script"
+        }
+        $v = Judge (New-E "$TestDrive\gone.exe read `"$pw`" 30"); $v.state | Should Be 'missing'; $v.file | Should Be "$TestDrive\gone.exe"
+        (Judge (New-E "$TestDrive\gone.exe `"$script`"")).file | Should Be $script          # what may run is still looked at
+    }
     It 'judges a service by its DLL and a COM class without a file as not known' {
         $dll = New-Bin "$TestDrive\s\svc.dll"
         $v = Judge (New-E "$sys\svchost.exe -k netsvcs  [$dll]" @{ type = 'Service'; files = @($dll) }); $v.state | Should Be 'unsigned'; $v.file | Should Be $dll

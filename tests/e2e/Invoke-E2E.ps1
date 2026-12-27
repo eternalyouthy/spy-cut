@@ -68,6 +68,17 @@ $failures = New-Object Collections.Generic.List[string]
 function Check([bool]$Ok, [string]$What) {
     if ($Ok) { Write-Host "  ok   $What" -ForegroundColor Green } else { Write-Host "  FAIL $What" -ForegroundColor Red; $failures.Add($What) }
 }
+function Show-Trouble([datetime]$SinceUtc, [int]$Code) {
+    <# Why did a script of ours end? Its exit code, what SpyCut logged and reported since then, and crashes Windows noted. #>
+    # The watcher kills first and writes its report afterwards.
+    if ($Code -eq 0xC0DE5719) { Start-Sleep -Seconds 12 }
+    Write-Host ("  exit code 0x{0:X8}; what happened since {1:HH:mm:ss.fff}Z:" -f $Code, $SinceUtc) -ForegroundColor Yellow
+    try {
+        foreach ($l in [IO.File]::ReadAllLines((Join-Path (Get-STPaths).Logs 'spycut.log'))) { if ($l -match '^(\S+) \[' -and [datetimeoffset]::Parse($Matches[1]).UtcDateTime -ge $SinceUtc) { Write-Host "  log| $l" } }
+        foreach ($r in @([IO.Directory]::GetFiles((Get-STPaths).Reports, '*.txt') | Where-Object { [IO.File]::GetCreationTimeUtc($_) -ge $SinceUtc })) { Write-Host "  report $r"; [IO.File]::ReadAllLines($r) | Select-Object -First 90 | ForEach-Object { Write-Host "  rep| $_" } }
+    } catch { Write-Host "  $_" }
+    foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', '.NET Runtime'; StartTime = $SinceUtc.ToLocalTime() } -ErrorAction SilentlyContinue)) { Write-Host "  crash| $($e.TimeCreated.ToUniversalTime().ToString('HH:mm:ss.fff')) $($e.Message -replace '\s+', ' ')" }
+}
 function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Get-Pct([double[]]$Values, [double]$P) {
     if (-not $Values -or $Values.Count -eq 0) { return $null }
@@ -689,11 +700,13 @@ public sealed class E2ESink
 
     # ------------------------------------------------------------------ 5c. learning mode
     Step 'Learning mode: reinstall with -LearnDays 9'
+    $began = [datetime]::UtcNow
     $ErrorActionPreference = 'Continue'
     $out = & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'install.ps1') -LearnDays 9 -NonInteractive '-SecurityLogSizeMB:-1' 2>&1
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $out | Select-Object -Last 30 | ForEach-Object { Write-Host "  | $_" }
+    if ($code -ne 0) { Show-Trouble $began $code }
     Check ($code -eq 0) 'learn: reinstall exit code 0'
     Check ((Read-STJson $paths.Config).mode -eq 'Learn') 'learn: mode Learn'
     $ll = Read-STLearning
