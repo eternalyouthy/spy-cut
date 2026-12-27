@@ -11,6 +11,8 @@ One section per version. GitHub Actions copies it into the release of that versi
 * It shows **what is running right now**, and **Actions** for each entry: open the folder of the file, freeze and unfreeze, end, turn off the autostart, delete. A deleted file goes to quarantine and can be put back from there.
   Parts of Windows and SpyCut itself are protected.
 * SpyCut looks at every sign-in and once a day, so it knows when a new entry came. **Refresh** looks at once and shows how far it is; until a look was made since you opened SpyCut, the button and the time stand out. For entries older than this version, the date is an estimate.
+* An update works while the SpyCut window is open; the setup says that the window has to be opened again. Uninstalling closes the window.
+* The setup shows its notes in full: what Microsoft Defender found is named, each threat once, and technical errors are under "Show details".
 * **Recording is now the red dot** at the top right, next to Dark and Light. It blinks while a recording runs.
 
 ## 1.3.1

@@ -1947,6 +1947,14 @@ Considered and rejected: deleting for good (a mistake could not be undone); endi
 
 Considered and rejected: pinning only path and name (a swapped file would stay hidden); letting "I know this" write to the whitelist.
 
+## D82: An update or uninstall with the SpyCut window open
+
+*Version 1.3.2* (`src/Build-Core.ps1`, `Stop-STRestoreWindow`, `tools/installer/Setup.cs`). The open window has `SpyCut.Core.dll` loaded, and Windows does not delete a loaded file. An update then went on without the compiled file (the watcher compiled it in memory: it protects, but starts later), and an uninstall could stop halfway, with the folder left behind.
+
+* **Update:** the old file is renamed, which Windows allows, and the new one takes its name. The window goes on with the old one until it is closed; the setup says so. The next build deletes the renamed file. Rejected: closing the window, because the user may be reading a report in it.
+* **Uninstall:** the window is asked to close, may finish what it is doing for up to ten seconds, and is then ended. It is recognised by the installed `Restore.ps1` on its command line, so no other PowerShell is touched.
+* **Notes of the setup:** a note keeps the lines that belong to it (before, "Defender found 14 threats:" ended at the colon), Defender's threats are listed once each with their number and last date, and the text of a technical error is only in the details.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

@@ -47,6 +47,7 @@ try { Unregister-STTasks } catch { $problems.Add("tasks: $_") }
 Start-Sleep -Seconds 1
 
 Step 'Removing the status icon'
+try { if (Stop-STRestoreWindow) { Write-Host '  the open SpyCut window was closed' } } catch { $problems.Add("SpyCut window: $_") }
 try { [void](Stop-STTray); Remove-STTraySettings } catch { $problems.Add("status icon: $_") }
 
 $state = $null

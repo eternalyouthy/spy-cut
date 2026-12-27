@@ -7,6 +7,7 @@
 Set-StrictMode -Version 2.0
 Import-Module (Join-Path $PSScriptRoot 'Common.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'Response.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'Restore.psm1') -DisableNameChecking     # ConvertTo-STDisplayText
 
 $script:RunnableRx = '(?i)\.(exe|dll|com|scr|cpl|ps1|psm1|vbs|vbe|js|jse|wsf|hta|bat|cmd|jar|py|pyw|ahk|au3)$'
 
@@ -94,4 +95,17 @@ function Get-STDefenderDetections {
     return $r
 }
 
-Export-ModuleMember -Function Get-STCommandTargets, Get-STAutostartAudit, Get-STDefenderDetections
+function Format-STDefenderDetections {
+    <# One line for each threat, however often it was found, the latest first. #>
+    param([object[]]$Items = @(), [int]$Max = 5)
+    $g = @($Items | Where-Object { $_ } | Group-Object name | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Count = $_.Count; Last = (@($_.Group | ForEach-Object { [string]$_.utc } | Sort-Object)[-1]); Open = @($_.Group | Where-Object { -not $_.removed }).Count }
+    } | Sort-Object Last -Descending)
+    foreach ($x in @($g | Select-Object -First $Max)) {
+        $day = ([datetime]::Parse($x.Last, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd')
+        "$(ConvertTo-STDisplayText $x.Name 120), $(if ($x.Count -eq 1) { $day } else { "$($x.Count) times, last on $day" })$(if ($x.Open) { ' (NOT completely removed)' })"
+    }
+    if ($g.Count -gt $Max) { "and $($g.Count - $Max) more" }
+}
+
+Export-ModuleMember -Function Get-STCommandTargets, Get-STAutostartAudit, Get-STDefenderDetections, Format-STDefenderDetections

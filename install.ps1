@@ -250,9 +250,11 @@ try {
     if ("$probe" -notmatch 'SpyCut\.Core\.Pump') { throw "the compiled DLL could not be loaded: $probe" }
 } catch {
     Write-STLog WARN "core DLL not usable, falling back to in-memory compile: $_"
-    Write-Host "Warning: the compiled core is not usable ($($_.Exception.Message)); the watcher will compile in memory at start." -ForegroundColor Yellow
+    Write-Warn 'A part of SpyCut could not be prepared in advance. Protection works, it only starts a few seconds later. Running this setup again usually fixes it.'
+    Write-Host "  Reason: $(ConvertTo-STDisplayText $_.Exception.Message 300)"
     $core.loadMode = 'inmemory'; $core.note = $_.Exception.Message
 }
+if (@([IO.Directory]::GetFiles((Split-Path -Parent $paths.CoreDll), 'SpyCut.Core.old-*.dll')).Count) { Write-Warn 'The SpyCut window was open during the update and still shows the old version. Close it and open it again.' }
 Set-STConfigCore $core      # an update cut off from here on still starts
 Import-STCore      # in-memory copy for this installer session
 
@@ -490,8 +492,8 @@ try {
 } catch { Write-Warn "autostart check failed: $($_.Exception.Message)" }
 $def = Get-STDefenderDetections
 if (@($def.Items).Count) {
-    Write-Warn "Microsoft Defender found $(@($def.Items).Count) threat(s) in the last 30 days:"
-    foreach ($d in @($def.Items | Select-Object -First 10)) { Write-Host "    $(([datetime]::Parse($d.utc, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd'))  $(ConvertTo-STDisplayText $d.name 120)$(if (-not $d.removed) { '  (action NOT completed)' })" }
+    Write-Warn 'What Microsoft Defender has stopped in the last 30 days:'
+    foreach ($l in @(Format-STDefenderDetections $def.Items)) { Write-Host "    $l" }
     Write-Host '    If one of them was a password stealer, change your passwords from another device.'
 } elseif ($def.Available) { Write-Host '  Microsoft Defender reported no detection in the last 30 days.' }
 Write-Host '  Recommended once, before you rely on SpyCut: a Microsoft Defender Offline scan (Windows Security >' -ForegroundColor Cyan

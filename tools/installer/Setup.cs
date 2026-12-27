@@ -509,10 +509,21 @@ namespace SpyCut.Setup
             return last ?? "The installer stopped. The details below say why.";
         }
 
-        List<string> Warnings()
+        /// <summary>The warnings in the output, each with the lines that belong to it (four spaces in front).</summary>
+        public static List<string> Warnings(string log)
         {
-            var w = new List<string>();
-            foreach (string l in log.ToString().Split('\n')) { string t = l.Trim(); if (t.StartsWith("WARNING:", StringComparison.OrdinalIgnoreCase)) w.Add(t.Substring(8).Trim()); }
+            const int Max = 6;
+            var w = new List<string>(); int more = -1;          // -1: the last line did not belong to a warning
+            foreach (string raw in log.Split('\n'))
+            {
+                string l = raw.TrimEnd(), t = l.Trim();
+                if (t.StartsWith("WARNING:", StringComparison.OrdinalIgnoreCase)) { w.Add(t.Substring(8).Trim()); more = 0; }
+                else if (more >= 0 && t.Length > 0 && l.StartsWith("    "))
+                {
+                    if (++more <= Max) w[w.Count - 1] += "\n    " + t; else if (more == Max + 1) w[w.Count - 1] += "\n    ... the rest is under Show details";
+                }
+                else more = -1;
+            }
             return w;
         }
 
@@ -526,8 +537,9 @@ namespace SpyCut.Setup
                                 : "SpyCut reports what it sees and stops nothing. Run this setup again to turn protection on." });
             if (i.Mode != "Test") f.Add(new[] { "If the network is cut", "Double-click \"" + (i.Shortcut == "" ? "SpyCut" : i.Shortcut) + "\" on your Desktop, read the report, then restore the network." + (i.RandomShortcut ? " Remember this name: it is not shown again." : "") });
             f.Add(new[] { "Recommended once", "Run a Microsoft Defender Offline scan (Windows Security > Virus & threat protection > Scan options). SpyCut does not look for malware that is already on the disk." });
-            var w = Warnings();
-            if (w.Count > 0) f.Add(new[] { w.Count == 1 ? "1 note from the installer" : w.Count + " notes from the installer", string.Join("\n", w), "Warn" });
+            string all; lock (log) all = log.ToString();
+            var w = Warnings(all);
+            if (w.Count > 0) f.Add(new[] { w.Count == 1 ? "1 note from the installer" : w.Count + " notes from the installer", string.Join("\n\n", w), "Warn" });
             Finish(i.WatcherRunning, i.WatcherRunning ? "SpyCut is running" : "Installed, but not running", i.WatcherRunning ? "You can close this window. SpyCut works in the background." : "The watcher did not start. The details show what happened.", f);
         }
 

@@ -36,6 +36,24 @@ Describe 'Restore.ps1 source' {
         $s | Should Match "'RunAs|-Verb RunAs"; $s | Should Match 'Global\\SpyCut\.RestoreUI'; $s | Should Match 'ExpectedSha256 \$cfg\.core\.sha256'
     }
 }
+Describe 'Uninstall and the open window' {
+    It 'ends the window of this install and no other PowerShell' {
+        Set-STInstallRootOverride (Join-Path $TestDrive 'win\SpyCut')
+        $mine = $other = $null
+        try {
+            $f = (Get-STRestoreCommand).Script; New-File $f 'Start-Sleep 60'; $o = Join-Path $TestDrive 'win\other.ps1'; New-File $o 'Start-Sleep 60'
+            $mine = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$f`""
+            $other = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$o`""
+            Stop-STRestoreWindow -WaitMs 500 | Should Be 1
+            $mine.HasExited | Should Be $true; $other.HasExited | Should Be $false
+            Stop-STRestoreWindow -WaitMs 500 | Should Be 0
+        } finally {
+            foreach ($p in $mine, $other) { if ($p -and -not $p.HasExited) { $p.Kill() } }
+            Set-STInstallRootOverride $null
+        }
+    }
+}
+
 Describe 'Shortcut name' {
     It 'is two different words plus two digits' {
         $rnd = New-Object Random 42

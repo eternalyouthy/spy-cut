@@ -150,6 +150,7 @@ Build with `tools\installer\build-installer.ps1` (`-WorkingTree` for uncommitted
 7. Install again and double-click the SpyCut shortcut several times meanwhile. Expected: one message that SpyCut is being
    installed or updated, not one per click. After the install, two double-clicks open one window.
 8. `SpyCut-Setup.exe /quiet /mode:test /log:<file>`: no window, exit code 0, the installer's output is in the file. (CI does this and the uninstall on every push: `tests\e2e\Invoke-SetupE2E.ps1`.)
+9. Update with the SpyCut window open: the installation ends without "could not be prepared", and a note says that the window has to be opened again. Uninstall with the window open: it closes, and `%ProgramData%\SpyCut` is gone.
 
 ## 3b. A lockdown that cannot be undone by accident (manual, clean VM)
 

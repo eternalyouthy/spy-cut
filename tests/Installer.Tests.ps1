@@ -30,6 +30,25 @@ Describe 'Setup settings to install.ps1 parameters' {
     }
 }
 
+Describe 'Compiled core' {
+    It 'is replaced while an open window still holds the old one' {
+        $d = Join-Path $TestDrive 'core'; $src = Join-Path $d 'src'; [void](New-Item -ItemType Directory $src -Force); $dll = Join-Path $d 'Some.Core.dll'
+        $build = { param($Value) [IO.File]::WriteAllText((Join-Path $src 'a.cs'), "public class CoreProbe { public const int V = $Value; }"); & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'src\Build-Core.ps1') -SourceDir $src -OutputAssembly $dll 2>&1 | Out-Null; $LASTEXITCODE }
+        $version = { [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll)).GetType('CoreProbe').GetField('V').GetRawConstantValue() }
+        & $build 1 | Should Be 0
+        $ready = Join-Path $d 'ready'
+        $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -Command `"[void][Reflection.Assembly]::LoadFrom('$dll'); [IO.File]::WriteAllText('$ready', ''); Start-Sleep 60`""
+        try {
+            for ($i = 0; $i -lt 100 -and -not (Test-Path $ready); $i++) { Start-Sleep -Milliseconds 100 }
+            { [IO.File]::Delete($dll) } | Should Throw          # it really is held
+            & $build 2 | Should Be 0; & $version | Should Be 2
+            @(Get-ChildItem $d -Filter 'Some.Core.old-*.dll').Count | Should Be 1
+        } finally { if (-not $p.HasExited) { $p.Kill() }; $p.WaitForExit() }
+        & $build 3 | Should Be 0; & $version | Should Be 3
+        @(Get-ChildItem $d -Filter 'Some.Core.old-*.dll').Count | Should Be 0          # the next build clears up
+    }
+}
+
 Describe 'SpyCut-Setup.exe' {
     $exe = Join-Path ([IO.Path]::GetTempPath()) ('spycut-setup-test-' + [guid]::NewGuid().ToString('N') + '.exe')
     $build = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\installer\build-installer.ps1') -WorkingTree -OutFile $exe 2>&1
@@ -65,6 +84,11 @@ Describe 'SpyCut-Setup.exe' {
         $i.Installed | Should Be $true; $i.LearnDays | Should Be 21; $i.Quarantine | Should Be $false; $i.Accepted[0] | Should Be 'dropbox'; $i.Readers[0].Id | Should Be 'dropbox'; $i.RemoteTools[0] | Should Be 'Anydesk'
         $n = [SpyCut.Setup.PcInfo]::Parse('{"version":"1.2.3","installed":null,"readers":[],"remoteTools":null}')
         $n.Installed | Should Be $false; $n.Readers.Count | Should Be 0; $n.SecurityLogMB | Should Be 256
+    }
+    It 'shows a warning with the lines that belong to it, not half of it' {
+        $log = "==> Step`r`n  WARNING: first:`r`n    one`r`n    two`r`n  other text`r`n    not part of it`r`nWarning: second`r`n`r`n    neither`r`n  WARNING: long`r`n" + (@(1..9 | ForEach-Object { "    n$_`r`n" }) -join '')
+        $w = [SpyCut.Setup.SetupWindow]::Warnings($log); $w.Count | Should Be 3
+        $w[0] | Should Be "first:`n    one`n    two"; $w[1] | Should Be 'second'; $w[2] | Should Match 'n6\n    \.\.\. the rest'; $w[2] | Should Not Match 'n7'
     }
     It 'offers 3, 7 and 14 days, 7 preset, and keeps the mode of an installed copy' {
         if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'run the tests with powershell -STA (the default)' }

@@ -420,6 +420,11 @@ Describe 'install-time look at what is already there' {
         @($r | ForEach-Object { $_.name }) | Should Be @('A', '\B')
         $r[1].file | Should Be "$TestDrive\s\run.ps1"; $r[0].signature | Should Be 'NotSigned'
     }
+    It 'names each threat of Defender once, the latest first' {
+        $i = @(1..13 | ForEach-Object { [pscustomobject]@{ utc = "2026-12-1$([Math]::Min(7, $_))T12:00:00.0000000Z"; name = 'HackTool:Win32/Example'; removed = $true } }) + [pscustomobject]@{ utc = '2026-12-20T12:00:00.0000000Z'; name = 'Trojan:Win32/Example'; removed = $false }
+        $l = @(Format-STDefenderDetections $i); $l.Count | Should Be 2; $l[0] | Should Be 'Trojan:Win32/Example, 2026-12-20 (NOT completely removed)'; $l[1] | Should Be 'HackTool:Win32/Example, 13 times, last on 2026-12-17'
+        @(Format-STDefenderDetections @()).Count | Should Be 0; @(Format-STDefenderDetections $i -Max 1)[1] | Should Be 'and 1 more'
+    }
     It 'never fails without Defender' { (Get-STDefenderDetections).PSObject.Properties['Items'] | Should Not BeNullOrEmpty }
 }
 

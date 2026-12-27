@@ -79,6 +79,21 @@ function Get-STRestoreCommand {
     }
 }
 
+function Stop-STRestoreWindow {
+    <# Uninstall: closes the open window, which holds files in the install folder. It may finish what it is doing; then it is ended. Returns how many. #>
+    param([int]$WaitMs = 10000)
+    $cmd = Get-STRestoreCommand; $n = 0
+    foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
+        if ([int]$c.ProcessId -eq $PID -or ([string]$c.CommandLine).IndexOf("-File `"$($cmd.Script)`"", [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        try {
+            $p = [Diagnostics.Process]::GetProcessById([int]$c.ProcessId)
+            if (-not ($p.CloseMainWindow() -and $p.WaitForExit($WaitMs))) { $p.Kill(); [void]$p.WaitForExit(5000) }
+            $n++
+        } catch { }
+    }
+    return $n
+}
+
 function Set-STLinkRunAsFlag {
     <# Sets SLDF_RUNAS_USER (0x2000) in the ShellLinkHeader's LinkFlags: Explorer then asks for elevation. #>
     param([Parameter(Mandatory)][byte[]]$Bytes)
@@ -910,7 +925,7 @@ function Add-STFalsePositiveWhitelist {
     return [pscustomobject]@{ Entry = $entry; Policy = $pol; Signature = "$($sig.Status)$(if ($sig.SignerName) { " ($($sig.SignerName))" })" }
 }
 
-Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Set-STLinkRunAsFlag,
+Export-ModuleMember -Function ConvertTo-STDisplayText, New-STShortcutName, Test-STShortcutName, Get-STRestoreCommand, Stop-STRestoreWindow, Set-STLinkRunAsFlag,
     Test-STLinkRunAsFlag, Test-STSameLink, Get-STDefaultShortcutName, New-STRestoreLinkBytes,
     Get-STReportsShortcutName, New-STFolderLinkBytes, Test-STOurReportsShortcut, Install-STReportShortcuts, Sync-STReportShortcutsForSessions, Remove-STReportShortcuts, Get-STShortcutTargets, Write-STShortcutFile, Install-STRestoreShortcuts, Sync-STRestoreShortcutsForSessions, Test-STOurShortcut,
     Remove-STRestoreShortcuts, Get-STAlertHistory, Get-STNewestReportFile, Get-STQuarantineList, Get-STConfirmWord, Test-STConfirmationWord, Get-STFalsePositivePolicy,
