@@ -61,6 +61,7 @@ D49 (when one app may read another app's data).
 * [D26](#d26--the-restore-shortcut-random-name-elevated-written-safely) The Restore shortcut: random name, elevated, written safely
 * [D27](#d27--restore-window-read-first-revert-exactly-what-was-changed) Restore window: read first, revert exactly what was changed
 * [D58](#d58-the-restore-window-in-the-look-of-the-setup-window) The Restore window in the look of the setup window
+* [D78](#d78-the-open-window-follows-what-happens) The open window follows what happens
 * [D59](#d59-further-reads-of-a-program-wait-for-the-response-to-the-first-one) Further reads of a program wait for the response to the first one
 * [D60](#d60-a-restart-of-the-watcher-does-not-report-the-same-reads-twice) A restart of the watcher does not report the same reads twice
 * [D29](#d29--restore-from-quarantine) Restore from quarantine
@@ -1869,6 +1870,22 @@ starts, so it counts from the next logon on.
   "tampered or wrongly signed" and the network was cut. Found with `ssh-keygen` and a key with a name of its own; a browser right after an update could run into it as well.
 * **The file was looked at twice.** Whoever read it could put a harmless file in its place while the signature was being checked. Now each read keeps what the first look found, and the second verdict uses that.
   So accepting *drop* opens no gap: it is only reached by a program whose signature was good, or if the file is not protected any more.
+
+## D78: The open window follows what happens
+
+*Version 1.3.1.* The Restore window read its data when it was opened, after a click that changed something, and when it came to the front and there was a new report. Left open, it said "Your network is not blocked"
+while the network was off. A lockdown that ended elsewhere (`emergency-restore`) or another mode never showed.
+
+* **A look every 2 seconds at times and sizes**, not at contents: state, settings, learning log, and the folders of reports and quarantine. Every report is replaced by renaming, which changes the time of the folder, so the
+  look costs the same with any number of reports. Only if something differs is the data read. Once a minute it is read in any case: sensors that fall silent change no file.
+* **Read in the background, shown when nothing else is going on.** Reading must not swallow a click. While a question is open or something is running, the result waits; a click that needs the background runspace drops
+  it, and it is read again afterwards. If reading fails, the window keeps what it shows and the log says so.
+* **What the user is doing stays:** the selected alert, the tick, the place in the lists, a field they are copying from.
+* **Except when there is something new to read.** If the lockdown has a new alert, or the network has just been cut, the window goes to that alert and takes the tick back: "I have read the report" was said about another one.
+* **Seen is still only what was in front of the user.** A refresh behind other windows leaves the icon next to the clock red.
+* **Known gap:** an alert that arrives while the question "Turn the network back on?" is open is not shown until it is answered. The message box announces it all the same.
+
+Considered and rejected: a `FileSystemWatcher` (its events come on another thread and may be lost, so the regular look would be needed anyway); letting the watcher signal the window (a new way into an elevated process).
 
 ## Open items
 

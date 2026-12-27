@@ -97,6 +97,7 @@ That is what test 4 measures.
    * **Restore network** asks once more. While it works the window cannot be closed.
    * **Restore network** brings the network back. `status.ps1` then shows no active lockdown.
    * The report (install folder) ends with a "DECISION (Restore window)" block.
+   * Leave the window open, without clicking it, and raise another alert: it shows the new alert within a few seconds, and the tick is gone.
 4. Repeat with an unsigned program: build one with
    `tests\sim\New-SuspectExe.ps1 -Directory $env:TEMP\x`, then run
    `suspect.exe read "<path to Login Data>" 30`. Expected: killed and quarantined.

@@ -15,7 +15,7 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.3.0. All planned functions are there and in daily use on real PCs; the protection of SSH keys is new.**
+> **Status: version 1.3.1. All planned functions are there and in daily use on real PCs; the protection of SSH keys is new.**
 > It runs on the developer's own Windows 11 PC and on those of friends. On the developer's PC, version 1.2.2 has been in
 > normal use for 4 days without a single false alarm; before that, a 48 h field test of an early version found the
 > false alarms that have been fixed since.
@@ -274,7 +274,8 @@ name is never replaced. At logon, a missing shortcut is put back for logged-on u
 Double-click it and confirm the UAC prompt. If the network is off, the first page says what happened and
 shows the way back in three steps: **Open report**, read it, tick **"I have read the report"**,
 **Restore network**. **Alerts** lists all alerts with their details, **Quarantine** the files SpyCut moved
-away (original path, SHA-256, signature). The window is dark; **Dark | Light** at the top changes that. A click on
+away (original path, SHA-256, signature). An open window follows by itself: a new alert or a change of the network block shows up within a few seconds, and
+a new alert has to be read and ticked again. The window is dark; **Dark | Light** at the top changes that. A click on
 the SpyCut name at the top shows the version and where new ones are published: SpyCut never goes online, so it does not
 update itself.
 

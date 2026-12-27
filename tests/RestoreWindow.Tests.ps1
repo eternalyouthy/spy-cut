@@ -284,6 +284,81 @@ Describe 'Restore window: what counts as seen' {
     }
 }
 
+Describe 'Restore window: changes while it is open' {
+    $mod = Get-Module RestoreWindow
+    $live = Join-Path ([IO.Path]::GetTempPath()) "spycut-live-$([guid]::NewGuid().ToString('N'))"
+    foreach ($d in 'reports', 'data', 'quarantine', 'logs') { [void][IO.Directory]::CreateDirectory((Join-Path $live $d)) }
+    function Tick { & $mod { Step-Watch } }
+    function Touch([string]$Name, [string]$Text = 'x') { [IO.File]::WriteAllText((Join-Path $live $Name), $Text) }
+    $calm = @{ LockActive = $false; Recorded = $false; LockIds = @() }
+    Set-STInstallRootOverride $live
+    try {
+        It 'reads nothing again while nothing has changed, and at least once a minute' {
+            $ui = New-Ui (New-Data $calm); & $mod { Invoke-Reload }; $calls.Clear()
+            Tick; Tick; $calls.Count | Should Be 0
+            & $mod { $script:MaxAgeSeconds = 0 }; try { Tick } finally { & $mod { $script:MaxAgeSeconds = 60 } }
+            @($calls) -join '|' | Should Be 'Load'
+        }
+        It 'shows a new alert and the cut network by itself, and does not take it for seen' {
+            $ui = New-Ui (New-Data ($calm + @{ Alerts = @() })); $ui.Backend.Seen = { param($a) $calls.Add('Seen') }; & $mod { Invoke-Reload }; $calls.Clear()
+            (El $ui 'HeroTitle').Text | Should Match 'not blocked'
+            $ctx.Data = New-Data @{ Alerts = @((New-Alert 0)); LockIds = @('SpyCut_ALERT_20261201-100000'); ReadUtc = $T0 }; Touch 'reports\SpyCut_ALERT_20261201-100000.txt'
+            Tick
+            (El $ui 'HeroTitle').Text | Should Be 'Your network is off'; (El $ui 'AlertsCount').Text | Should Be '1'
+            @($calls) -join '|' | Should Be 'Load'                               # never shown, so never active
+            & $mod { Update-Seen }; @($calls) -join '|' | Should Be 'Load|Seen'
+        }
+        It 'notices a lockdown that ended elsewhere, another mode, and a file that went to quarantine' {
+            $ui = New-Ui (New-Data); & $mod { Invoke-Reload }
+            $ctx.Data = New-Data $calm; Touch 'data\state.json' 'aa'; Tick
+            (El $ui 'HeroTitle').Text | Should Match 'not blocked'
+            $ctx.Data = New-Data ($calm + @{ Mode = 'Test' }); Touch 'data\config.json'; Tick
+            (El $ui 'ModeTitle').Text | Should Be 'Test'
+            $ctx.Data = New-Data ($calm + @{ Quarantine = @([pscustomobject]@{ originalPath = 'C:\x\a.exe'; signature = 'NotSigned'; sha256 = 'AB'; inQuarantine = $true; stillInPlace = $false; incidentId = 'none' }) }); Touch 'quarantine\ab.bin'; Tick
+            (El $ui 'QuarantineCount').Text | Should Be '1'
+        }
+        It 'leaves the selected alert, the tick and the lists alone when nothing new has to be read' {
+            $ui = New-Ui (New-Data); & $mod { Invoke-Reload }
+            (El $ui 'AlertList').SelectedIndex = 0; (El $ui 'ReadBox').IsChecked = $true; $ui.Opened = $true
+            $rows = (El $ui 'AlertList').ItemsSource; $field = (El $ui 'DetFields').Children[0]
+            $ctx.Data = New-Data; Touch 'data\state.json' 'bbb'; $calls.Clear(); Tick
+            @($calls) -join '|' | Should Be 'Load'
+            $ui.Alert.id | Should Be 'SpyCut_ALERT_20261201-100000'; (El $ui 'ReadBox').IsChecked | Should Be $true; $ui.Opened | Should Be $true
+            [object]::ReferenceEquals((El $ui 'AlertList').ItemsSource, $rows) | Should Be $true; [object]::ReferenceEquals((El $ui 'DetFields').Children[0], $field) | Should Be $true
+            # a report of little weight, not part of this lockdown: one more row, the same selection
+            $ctx.Data = New-Data @{ Alerts = @((New-Alert 5 @{ severity = 'low' }), (New-Alert 0), (New-Alert 1)) }; Touch 'reports\SpyCut_ALERT_20261201-100005.txt'; Tick
+            (El $ui 'AlertList').SelectedIndex | Should Be 1; $ui.Alert.id | Should Be 'SpyCut_ALERT_20261201-100000'; (El $ui 'ReadBox').IsChecked | Should Be $true
+        }
+        It 'asks for the tick again when the lockdown has a new alert, or the network is cut again' {
+            $ui = New-Ui (New-Data); & $mod { Invoke-Reload }
+            (El $ui 'ReadBox').IsChecked = $true; $ui.Opened = $true; (El $ui 'RestoreBtn').IsEnabled | Should Be $true
+            $ctx.Data = New-Data @{ Alerts = @((New-Alert 7), (New-Alert 0), (New-Alert 1)); LockIds = @('SpyCut_ALERT_20261201-100001', 'SpyCut_ALERT_20261201-100007') }; Touch 'reports\SpyCut_ALERT_20261201-100007.txt'; Tick
+            $ui.Alert.id | Should Be 'SpyCut_ALERT_20261201-100007'; (El $ui 'ReadBox').IsChecked | Should Be $false; (El $ui 'RestoreBtn').IsEnabled | Should Be $false; $ui.Opened | Should Be $false
+            $ctx.Data = New-Data $calm; Touch 'data\state.json' 'cccc'; Tick; (El $ui 'ReadBox').IsChecked = $true
+            $ctx.Data = New-Data; Touch 'data\state.json' 'ddddd'; Tick                # the record is there before the report
+            (El $ui 'ReadBox').IsChecked | Should Be $false
+        }
+        It 'waits while a question is open or something is running, and then catches up' {
+            $ui = New-Ui (New-Data); & $mod { Invoke-Reload }; $calls.Clear()
+            $ctx.Data = New-Data $calm; Touch 'data\state.json' 'eeeeee'
+            Set-STWindowSheet -Kind Ask -Title 'q' -Yes 'y' -No 'n'; Tick; $calls.Count | Should Be 0; & $mod { Hide-STWindowSheet }
+            $ui.Working = $true; Tick; $calls.Count | Should Be 0; $ui.Working = $false
+            Tick; @($calls) -join '|' | Should Be 'Load'; (El $ui 'HeroTitle').Text | Should Match 'not blocked'
+        }
+        It 'keeps what it shows when reading fails, without a message' {
+            $ui = New-Ui (New-Data); & $mod { Invoke-Reload }; $sheets.Clear()
+            $ui.Backend.Load = { param($a) throw 'locked' }; Touch 'data\state.json' 'fffffff'; Tick
+            $sheets.Count | Should Be 0; $ui.Working | Should Be $false; (El $ui 'HeroTitle').Text | Should Be 'Your network is off'
+        }
+        It 'leaves the learning page when learning has ended elsewhere' {
+            $ui = New-Ui (New-Data ($calm + @{ Mode = 'Learn'; Learning = [pscustomobject]@{ days = 7 }; Progress = [pscustomobject]@{ Chosen = 7; Days = 1.0; Due = $false; Open = 0 } })); & $mod { Invoke-Reload }
+            Set-STWindowPage 'Learning'; (El $ui 'PageLearning').Visibility | Should Be 'Visible'
+            $ctx.Data = New-Data $calm; Touch 'data\config.json' 'yy'; Tick
+            (El $ui 'PageLearning').Visibility | Should Be 'Collapsed'; (El $ui 'PageHome').Visibility | Should Be 'Visible'
+        }
+    } finally { Set-STInstallRootOverride $null; Remove-Item -LiteralPath $live -Recurse -Force }
+}
+
 Describe 'Restore window: its icon on the taskbar' {
     It 'names itself to Windows before the window exists, or the taskbar shows the icon of PowerShell' {
         $src = [IO.File]::ReadAllText((Join-Path $repo 'src\Restore.ps1'))

@@ -9,6 +9,8 @@
 
     Slow work runs in a runspace of its own, so the window keeps painting. One thing at a time: while something is
     running or a question is open, every other button does nothing and the window does not close.
+
+    An open window follows what happens (D78): every 2 seconds Step-Watch looks for changed files and reads the data again.
 #>
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -21,6 +23,8 @@ class STFileRow { [string]$Name; [string]$Path; [string]$Signature; [string]$Sha
 
 $script:W = $null                       # the window being shown
 $script:LearnDays = 3, 7, 14            # the only lengths offered
+$script:WatchMs = 2000                  # how often the open window looks for changes
+$script:MaxAgeSeconds = 60              # read again after that long in any case: some things change without a file (the sensors fall silent)
 # What the window asks for -> the function that does it (RestoreActions.psm1, Learning.psm1).
 $script:Work = @{ Load = 'Get-STRestoreData'; Seen = 'Set-STAlertsSeen'; Restore = 'Invoke-STWindowRestore'; Keep = 'Invoke-STKeepOffline'; Case = 'Get-STFalsePositiveCase'; Trust = 'Invoke-STFalsePositive'
                   Days = 'Set-STLearningDays'; Rows = 'Get-STLearningReview'; Review = 'Invoke-STReviewDecision'; Open = 'Open-STReport'; Theme = 'Save-STWindowTheme'; Link = 'Open-STLink'
@@ -56,6 +60,7 @@ function New-STRestoreWindow {
         Working = $false; Busy = $false; CloseAfter = $false; Sheet = $null; Reply = 'no'; Frame = $null; Poll = $null; Job = $null
         Shell = $null; Starting = $null; Local = $false; FocusBefore = $null
         RecFile = $null; Rec = $null; RecTimer = $null; RecGuard = $null; RecShown = $null; RecEnding = $false; Recordings = $null; Newest = ''; Unseen = $false
+        Watch = $null; Refresh = $null; Stamp = ''; Age = [Diagnostics.Stopwatch]::StartNew()
     }
     if ($Start) { Start-Background }
     $w = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RestoreWindow.xaml')))
@@ -112,9 +117,10 @@ function Show-STRestoreWindow {
     $w.Topmost = $true          # once in front of whatever is open
     $w.add_ContentRendered({ Invoke-Safely { Invoke-Reload -Seen; $script:W.Window.Topmost = $false; [void]$script:W.Window.Activate()
         # after the activation is through: Windows gives the focus to the first tab otherwise
-        [void]$script:W.Window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ if (-not $script:W.Working) { Set-FirstFocus } }) } })
+        [void]$script:W.Window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{ if (-not $script:W.Working) { Set-FirstFocus } })
+        $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds($script:WatchMs); $t.add_Tick({ Step-Watch }); $script:W.Watch = $t; $t.Start() } })
     $w.add_Activated({ Update-Seen })
-    try { [void]$w.ShowDialog() } finally { if ($script:W.RecTimer) { $script:W.RecTimer.Stop() }; if ($script:W.Rec) { $script:W.Rec.Dispose() }; if ($script:W.Shell) { try { $script:W.Shell.Dispose() } catch { } } }
+    try { [void]$w.ShowDialog() } finally { foreach ($t in $script:W.Watch, $script:W.RecTimer) { if ($t) { $t.Stop() } }; if ($script:W.Rec) { $script:W.Rec.Dispose() }; if ($script:W.Shell) { try { $script:W.Shell.Dispose() } catch { } } }
 }
 
 # ------------------------------------------------------------------ look
@@ -186,8 +192,12 @@ function Get-QuarantineOf($Alert) {
 }
 
 function Update-STWindowData {
-    <# Puts what Get-STRestoreData returned on the screen. #>
+    <#
+        Puts what Get-STRestoreData returned on the screen. It also runs while the user is reading: the selected alert, the
+        tick and the place in the lists stay, unless there is a new alert to read or the network has just been cut.
+    #>
     param([Parameter(Mandatory)]$Data)
+    $old = $script:W.Data
     $script:W.Data = $Data
     $alerts = @($Data.Alerts); $files = @($Data.Quarantine)
 
@@ -250,9 +260,19 @@ function Update-STWindowData {
     }
     if ($first -lt 0 -and $alerts.Count) { $first = 0 }                                  # ... or simply the newest
     $script:W.DefaultAlert = $first
-    $script:W.Filling = $true
+    $pick = $first
+    if ($old) {
+        $known = @(@($old.Alerts) | Where-Object { $_ } | ForEach-Object { $_.id })
+        if (($first -ge 0 -and $known -notcontains $alerts[$first].id) -or ($off -and -not $old.LockActive)) {
+            # "I have read the report" was said about another alert.
+            $script:W.Opened = $false; (Get-El 'ReadBox').IsChecked = $false
+        } elseif ($script:W.Alert) {
+            for ($i = 0; $i -lt $alerts.Count; $i++) { if ($alerts[$i].id -eq $script:W.Alert.id) { $pick = $i; break } }
+        }
+    }
     $list = Get-El 'AlertList'
-    try { $list.ItemsSource = $rows; $list.SelectedIndex = $first } finally { $script:W.Filling = $false }
+    $script:W.Filling = $true
+    try { Set-Rows $list $rows; $list.SelectedIndex = $pick } finally { $script:W.Filling = $false }
 
     # quarantine
     (Get-El 'QuarantineCount').Text = [string]$files.Count
@@ -266,15 +286,27 @@ function Update-STWindowData {
         $r.Title = "$($r.Name), $($r.Status), $($r.Path)"
         $rows.Add($r)
     }
-    (Get-El 'QuarantineList').ItemsSource = $rows
+    Set-Rows (Get-El 'QuarantineList') $rows
     Select-Alert
+}
+
+function Set-Rows($List, $Rows) {
+    <# New rows only if they differ: the list would jump to its top and lose the keyboard focus. #>
+    $key = @($Rows | ForEach-Object { $r = $_; @($r.PSObject.Properties | ForEach-Object { [string]$_.Value }) -join "`t" }) -join "`n"
+    if ($null -ne $List.ItemsSource -and $List.Tag -ceq $key) { return }
+    $focus = $List.IsKeyboardFocusWithin
+    $List.ItemsSource = $Rows; $List.Tag = $key
+    if ($focus) { [void]$List.Focus() }
 }
 
 function Update-Learning($Data) {
     $lp = $Data.Progress; $learning = $Data.Mode -eq 'Learn' -and $lp; $open = if ($lp) { $lp.Open } else { 0 }
     $show = [bool]($learning -or $open)
     Set-Shown (Get-El 'NavLearning') $show; Set-Shown (Get-El 'CalmLearning') $show
-    if (-not $show) { return }
+    if (-not $show) {
+        if (-not $script:W.Review -and (Get-El 'NavLearning').IsChecked) { Set-STWindowPage 'Home' }          # its tab is gone
+        return
+    }
     (Get-El 'LearningCount').Text = if ($open) { [string]$open } else { '' }
     $day = [int][math]::Floor($lp.Days)
     if ($learning -and $lp.Due) {
@@ -332,10 +364,14 @@ function Select-Alert {
     (Get-El 'DetVerdict').Text = if (-not $a) { 'No alert selected.' } elseif ($a.error) { 'This report could not be read' } else { $verdict }
     (Get-El 'DetError').Text = if ($a) { ConvertTo-STDisplayText $a.error 300 } else { '' }
     Set-Shown (Get-El 'DetErrorBox') ([bool]($a -and $a.error))
-    $f = Get-El 'DetFields'; $f.Children.Clear()
-    if ($a) {
+    $fields = @(if ($a) {
         foreach ($x in @(@('Program', $a.image, 400), @('Signature', (Format-Signature $a.signature), 200), @('SHA-256', $a.sha256, 80), @('Quarantine', (Format-Quarantine $q), 200),
-                         @('Mode', $a.mode, 20), @('Severity', $a.severity, 20), @('Report', $a.txt, 400))) { if ($x[1]) { Add-Field $f $x[0] (ConvertTo-STDisplayText $x[1] $x[2]) } }
+                         @('Mode', $a.mode, 20), @('Severity', $a.severity, 20), @('Report', $a.txt, 400))) { if ($x[1]) { [pscustomobject]@{ Label = $x[0]; Value = (ConvertTo-STDisplayText $x[1] $x[2]) } } }
+    })
+    $f = Get-El 'DetFields'; $key = @($fields | ForEach-Object { "$($_.Label)`t$($_.Value)" }) -join "`n"
+    if ($f.Tag -cne $key) {                    # unchanged fields stay: the user may be copying from one
+        $f.Children.Clear(); $f.Tag = $key
+        foreach ($x in $fields) { Add-Field $f $x.Label $x.Value }
     }
     Update-Steps
 }
@@ -569,6 +605,11 @@ function Invoke-Work {
             Wait-Async $s.Async
             try { $first = Receive-Pipeline $s.Shell $s.Async; if ($Name -eq 'Load') { return $first } } catch { Write-STLog WARN "restore window: background runspace not usable: $($_.Exception.Message)"; $script:W.Shell = $null }
         }
+        if (-not $Here -and $script:W.Refresh) {          # the runspace does one thing at a time; what was being read may be out of date after this
+            $s = $script:W.Refresh; $script:W.Refresh = $null; $script:W.Stamp = ''
+            Wait-Async $s.Async
+            try { [void](Receive-Pipeline $s.Shell $s.Async) } catch { Write-STLog WARN "restore window: background read failed: $($_.Exception.Message)" }
+        }
         if ($Here -or -not $script:W.Shell) {
             if (-not $script:W.Local) { foreach ($m in 'RestoreActions', 'Recording', 'Tray') { Import-Module (Join-Path $PSScriptRoot "$m.psm1") -DisableNameChecking }; Initialize-STRestoreActions -InstallRoot $script:W.InstallRoot; $script:W.Local = $true }
             return (& $script:Work[$Name] @With)
@@ -596,8 +637,12 @@ function Invoke-Safely([scriptblock]$Action) {
 function Invoke-Reload([string]$Text, [switch]$Seen) {
     # Only what the user can have looked at counts as seen: not a reload behind other windows.
     $see = [bool]($Seen -or $script:W.Window.IsActive)
-    $script:W.Newest = Get-NewestAlert; $script:W.Unseen = $true
-    Update-STWindowData (@(Invoke-Work 'Load' -Text $Text)[0])
+    # Taken before reading: what changes meanwhile is read again. The first data was read while the window was being built: look once more.
+    $early = [bool]$script:W.Starting
+    $stamp = if ($early) { '' } else { Get-DataStamp }; $newest = if ($early) { '' } else { Get-NewestAlert }
+    $data = @(Invoke-Work 'Load' -Text $Text)[0]
+    $script:W.Stamp = $stamp; $script:W.Age.Restart(); $script:W.Newest = $newest; $script:W.Unseen = $true
+    Update-STWindowData $data
     if ($see) { Confirm-Seen }
 }
 
@@ -609,11 +654,71 @@ function Confirm-Seen {
 }
 
 function Update-Seen {
-    <# The window came to the front: show what is new, and take it for seen. #>
-    if ($script:W.Working -or $script:W.Sheet -or -not $script:W.Data) { return }
-    if ((Get-NewestAlert) -ne $script:W.Newest) { Invoke-Safely { Invoke-Reload -Seen } }
+    <# The window came to the front: look for changes at once, and take what it shows for seen. #>
+    if ($script:W.Working -or $script:W.Sheet -or $script:W.Refresh -or -not $script:W.Data) { return }
+    if ((Get-DataStamp) -cne $script:W.Stamp) { Step-Watch }
     elseif ($script:W.Unseen) { Invoke-Safely { Confirm-Seen } }
 }
+
+# ------------------------------------------------------------------ changes while the window is open
+function Get-NewestAlert { try { return [string](Get-STNewestReportFile) } catch { return '' } }
+
+function Get-DataStamp {
+    <# Changes when a file behind the window changes: reports, lockdown and quarantine, settings, learning. Times and sizes only; no file is opened. #>
+    $p = Get-STPaths
+    $out = @(foreach ($f in $p.State, $p.Config, (Get-STLearningPath)) {
+        try { $i = New-Object IO.FileInfo $f; if ($i.Exists) { "$($i.LastWriteTimeUtc.Ticks):$($i.Length)" } else { '-' } } catch { '?' }
+    })
+    foreach ($d in $p.Reports, $p.Quarantine) {
+        # Reports are replaced by renaming, never written in place: each time changes that of the folder. However many there are, this stays one look.
+        try { $out += [string][IO.Directory]::GetLastWriteTimeUtc($d).Ticks } catch { $out += '?' }
+    }
+    return ($out -join '|')
+}
+
+function Set-WatchPace([int]$Ms) { if ($script:W.Watch) { $script:W.Watch.Interval = [TimeSpan]::FromMilliseconds($Ms) } }
+
+function Step-Watch {
+    <#
+        Every 2 seconds, and when the window comes to the front: reads the data again if something changed, in the background,
+        so clicks are not lost. The result waits while something else is running or a question is open.
+    #>
+    if ($script:W.Working -or $script:W.Busy -or $script:W.Sheet -or -not $script:W.Data) { return }
+    if ($script:W.Refresh) {
+        if ($script:W.Refresh.Async.IsCompleted) { Set-WatchPace $script:WatchMs; Invoke-Safely { Complete-Refresh } }
+        return
+    }
+    Set-WatchPace $script:WatchMs
+    $stamp = Get-DataStamp
+    if ($stamp -ceq $script:W.Stamp -and $script:W.Age.Elapsed.TotalSeconds -lt $script:MaxAgeSeconds) { return }
+    $script:W.Stamp = $stamp; $script:W.Age.Restart()          # also if reading fails: not again every 2 seconds
+    $s = [pscustomobject]@{ Shell = $null; Async = $null; Newest = (Get-NewestAlert) }
+    if ($script:W.Shell -and -not $script:W.Starting -and -not $script:W.Backend.ContainsKey('Load')) {
+        try {
+            $s.Shell = [PowerShell]::Create(); $s.Shell.Runspace = $script:W.Shell
+            [void]$s.Shell.AddCommand($script:Work['Load'])
+            $s.Async = $s.Shell.BeginInvoke()
+            $script:W.Refresh = $s
+            Set-WatchPace 200                                  # show it as soon as it is there
+        } catch { Write-STLog WARN "restore window: background read not started: $($_.Exception.Message)"; $s.Shell.Dispose() }
+        return
+    }
+    $script:W.Refresh = $s
+    Invoke-Safely { Complete-Refresh }
+}
+
+function Complete-Refresh {
+    <# Shows what was read. Nobody asked for it, so a failure goes to the log, not on the screen; it is tried again within a minute. #>
+    $s = $script:W.Refresh; $script:W.Refresh = $null
+    try {
+        $data = @(if ($s.Shell) { Receive-Pipeline $s.Shell $s.Async } else { Invoke-Work 'Load' })[0]
+        if (-not $data) { throw 'no data' }
+        if ($s.Newest -ne $script:W.Newest) { $script:W.Newest = $s.Newest; $script:W.Unseen = $true }
+        Update-STWindowData $data
+        if ($script:W.Unseen -and $script:W.Window.IsActive) { Confirm-Seen }
+    } catch { Write-STLog WARN "restore window: refresh failed: $($_.Exception.Message)" }
+}
+
 function Get-AlertId { if ($script:W.Alert) { return [string]$script:W.Alert.id }; return '' }
 
 # ------------------------------------------------------------------ actions
@@ -781,7 +886,7 @@ function Start-Record([switch]$Wait) {
     $min = if ((Get-El 'Rec15').IsChecked) { 15 } elseif ((Get-El 'Rec30').IsChecked) { 30 } else { 60 }
     $r = @(Invoke-Work 'RecordStart' @{ Path = $script:W.RecFile; Minutes = $min; NoLaunch = [bool]$Wait } -Text 'Noting how Windows is set up now...')[0]
     if (-not $r.Ok) { Show-Result 'The recording did not start' -Text (ConvertTo-STDisplayText $r.Error 600) -Problem; return }
-    $script:W.Rec = $r.Session; $script:W.RecEnding = $false; $script:W.Newest = Get-NewestAlert
+    $script:W.Rec = $r.Session; $script:W.RecEnding = $false
     (Get-El 'RecRunName').Text = Get-LeafName $script:W.RecFile
     (Get-El 'RecOk').IsChecked = $false
     Set-RecordView 'Running'; Update-Record
@@ -791,8 +896,6 @@ function Start-Record([switch]$Wait) {
     $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds(500); $t.Tag = 0
     $t.add_Tick({ param($s, $e) $s.Tag = $s.Tag + 1; Step-Record ([int]$s.Tag) }); $t.Start(); $script:W.RecTimer = $t
 }
-
-function Get-NewestAlert { try { return [string](Get-STNewestReportFile) } catch { return '' } }
 
 function Step-Record([int]$N) {
     <# Twice a second while recording. #>
@@ -804,10 +907,6 @@ function Step-Record([int]$N) {
     if ($script:W.Rec.Reason) { if (-not $script:W.Working) { Invoke-Safely { Complete-Record } }; return }
     Update-Record
     (Get-El 'RecLamp').Opacity = if ($N % 2) { 1 } else { 0.35 }
-    if ($N % 6 -eq 0 -and -not $script:W.Working) {          # the tripwire may strike meanwhile: the other pages have to show it
-        $new = Get-NewestAlert
-        if ($new -ne $script:W.Newest) { Invoke-Safely { Invoke-Reload } }
-    }
 }
 
 function Format-Clock([double]$Seconds) { $s = [int][math]::Max(0, [math]::Floor($Seconds)); return ('{0}:{1:00}' -f [math]::Floor($s / 60), ($s % 60)) }

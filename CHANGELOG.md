@@ -2,6 +2,12 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.1
+
+* **The open SpyCut window follows what happens.** A new alert, the cut network, a restored network or another mode shows up by itself within a few seconds. Before, the window went on saying that the network
+  was not blocked until you clicked it, and some changes only appeared after opening it again.
+* If a new alert comes while the window is open, or the network is cut again, "I have read the report" has to be ticked again. The tick for an older alert used to stay.
+
 ## 1.3.0
 
 * **SSH keys are protected.** SpyCut watches the private keys in the `.ssh` folder of every user, whatever they are called, and new ones from the moment they are made. Public keys, `config` and `known_hosts`
