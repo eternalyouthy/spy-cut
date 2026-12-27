@@ -68,7 +68,7 @@
           </StackPanel></RadioButton>
           <RadioButton x:Name="ModeLearn" Style="{DynamicResource Choice}" GroupName="mode" IsChecked="True"><StackPanel>
             <TextBlock Style="{DynamicResource T}"><Run Text="Learn this PC first"/><Run Text="  recommended" FontSize="12" Foreground="{DynamicResource Accent}"/></TextBlock>
-            <TextBlock Style="{DynamicResource D}" Text="Unsigned programs and scripts are stopped from the first minute. Unknown signed programs are only noted: you decide later which to trust."/>
+            <TextBlock Style="{DynamicResource D}" Text="Unsigned programs and scripts are stopped from the first minute. Unknown signed programs are only noted, for you to decide. Then full protection comes on by itself."/>
             <StackPanel x:Name="DaysRow" Orientation="Horizontal" Margin="0,12,0,2">
               <RadioButton x:Name="Days3" Style="{DynamicResource Chip}" Content="3 days"/>
               <RadioButton x:Name="Days7" Style="{DynamicResource Chip}" Content="7 days" IsChecked="True"/>

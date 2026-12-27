@@ -212,7 +212,8 @@ Nothing is trusted without you. If SpyCut trusted whatever it saw in the first d
 already on the PC would be trusted forever. And if something unsigned is caught while learning, it may
 have been there before SpyCut: the report says so and starts with what to do about your passwords.
 
-When the time is up, a message box asks you to open the Restore window (the `SpyCut` shortcut) and
+When the time you chose is up and SpyCut recorded no program, it switches to Armed by itself and a message box says so.
+If it did record some, you have two more days: a message box names the time of the switch and asks you to open the Restore window (the `SpyCut` shortcut) and
 choose **Learning > Review learned programs**. You do not have to wait for that: the same button works
 from the first day, and below it you can pick another length (3, 7 or 14 days).
 The review shows each program, its publisher, and whose data it read:
@@ -224,8 +225,9 @@ The review shows each program, its publisher, and whose data it read:
   the alert itself.
 
 A program you trust may read **only the apps it was seen reading**. A backup tool learned with
-Chrome that one day reads Telegram is an alert. SpyCut never switches to Armed by itself; until you
-decide, it keeps learning, and reminds you at logon.
+Chrome that one day reads Telegram is an alert. During the two days SpyCut
+reminds you at logon and once a day. Then it switches to Armed, whether you decided or not. **It trusts nothing by itself:** a backup program you did not decide about is stopped
+at its next read, and the network is cut. You can still review the list afterwards. Need more time? Choose a longer period on the same page.
 
 Tools that read browser cookies by design (cookie exporters, `yt-dlp --cookies-from-browser`) behave
 exactly like a stealer. Learning mode does not try to tell them apart: they are stopped. A standalone

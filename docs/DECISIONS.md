@@ -75,6 +75,7 @@ D49 (when one app may read another app's data).
 
 * [D56](#d56--learning-mode-as-built-and-a-length-the-user-chooses) Learning mode as built, and a length the user chooses
 * [D43](#d43--rediscovery-keeps-the-system-readers-readers-trusted-for-one-app-only) Rediscovery keeps the system readers; readers trusted for one app only
+* [D85](#d85-learning-mode-ends-by-itself) Learning mode ends by itself
 * [D44](#d44--learning-mode-a-supervised-baseline-never-a-blind-one) Learning mode: a supervised baseline, never a blind one
 * [D37](#d37--low-severity-reads-are-grouped-per-program-app-not-per-process) Low-severity reads are grouped per (program, app), not per process
 * [D48](#d48--reports-about-windows-programs-and-script-hosts-point-at-what-used-them) Reports about Windows programs and script hosts point at what used them
@@ -938,7 +939,7 @@ Chosen design (`-Mode Learn`, the default for a fresh install):
   learned backup tool that later reads another app's data is a normal alert.
 * **At least 7 days.** Two days miss weekly backups, monthly tasks and update cycles. The review is
   proposed after 7 days with the last 3 quiet, or after 14 days at the latest. Learn never switches
-  to Armed by itself; until the user reviews, unsigned stealers are still stopped.
+  to Armed by itself (changed by D85); until the user reviews, unsigned stealers are still stopped.
 * **Install-time hygiene:** recommend a Microsoft Defender Offline scan, show recent Defender
   detections, and list unsigned images in user-writable folders that are referenced by an autostart
   entry. Nothing is removed automatically.
@@ -1379,13 +1380,13 @@ D44 is the design. These points were settled while building it:
 `install.ps1 -LearnDays` / `-Mode Armed`, or later in the Restore window. A short period may miss a weekly backup, and Armed without
 learning means more false positives at the start; the installer says so. Neither weakens the protection:
 Learn already stops unsigned programs and scripts, Armed stops more. A chosen length only decides when SpyCut **asks**;
-it still never arms itself.
+since D85 Armed mode follows by itself.
 
 **Install-time look.** Unsigned programs in user-writable folders that start with Windows, and Defender's detections of the last
 30 days, are listed once. Both are read-only and only hints; nothing is stored or removed.
 
 Considered and rejected: letting the period end in Armed by itself (nobody would have looked at the list, so
-the first weekly backup afterwards could cut the network); a separate "ask me each time" mode (a box per reader
+the first weekly backup afterwards could cut the network; D85 does it after all, with two days of warning); a separate "ask me each time" mode (a box per reader
 trains people to click yes, and a stealer's box looks the same).
 
 ## D57: A setup window around the scripts, not a second installer
@@ -1977,6 +1978,21 @@ Considered and rejected: pinning only path and name (a swapped file would stay h
 * **No actions but "Open file location" and "I know this".** Without its driver a device, or Windows, may not start any more. It is removed by uninstalling the program it belongs to.
 * **First look after an update:** the drivers that are there already get an estimated date, like all entries at the first look, instead of turning up under New together. An update in the driver store (its folder is named after the content) stays the same entry.
 * **Limit:** the list shows what is registered at the moment. A driver that is loaded for a minute and removed again is not seen, and neither is one that hides itself. Which signed drivers have holes is not known to SpyCut; Windows has a block list of its own.
+
+## D85: Learning mode ends by itself
+
+*Version 1.3.5* (`src/Learning.psm1`, called by the watcher). Changes D44 and D56, where only the user could switch to Armed mode.
+
+People forget a program that works quietly. Then learning mode stays for good, and in it an unknown program with a valid signature (a stolen certificate, a signed program with a malicious DLL) is only recorded.
+
+* **The length the user chose counts**, from 1 to 60 days, and a new choice in the window counts at once. The 7 to 14 days apply only to the automatic length.
+* **Nothing recorded: Armed at once**, with a message. There is nothing to decide. A program left unticked in an earlier review counts as recorded, and so does a signed program that asked a browser for its key, because that is only
+  reported while learning (D64).
+* **Something recorded: two more days.** The first message names the time of the switch. It is repeated once a day and at logon (at most every 8 hours), and the icon and the window show the time. The two days start when that message was really
+  shown, not when the period ended: nobody is switched without a warning, not even a PC whose period ran out long before this version. New programs do not move the time any more.
+* **Then Armed, decided or not.** Nothing recorded is trusted by itself: a stealer could be among it. The price is that a forgotten backup program is stopped and cuts the network. The messages say so, and the list can still be reviewed afterwards.
+* **Only while somebody is logged on**, so that the message reaches a person. Otherwise the watcher tries again 10 minutes later.
+* **Limits:** the period and the two days are calendar time, also while the PC is off. A program that runs less often than the period is not seen and is stopped at its first read.
 
 ## Open items
 

@@ -1188,6 +1188,12 @@ function Send-STUserMessage {
     return $n
 }
 
+function Test-STUserPresent {
+    <# Would a message box reach anybody right now? #>
+    if (-not $script:MessageBoxEnabled) { return $false }
+    return @([SpyCut.Core.Sessions]::List() | Where-Object { $_.State -eq 'Active' }).Count -gt 0
+}
+
 function Send-STIncidentAlert {
     <# One non-blocking message box per active session (WTSSendMessage from the SYSTEM watcher). #>
     param([Parameter(Mandatory)]$Incident, [string]$RestoreHint)
@@ -1532,7 +1538,7 @@ function Write-STSystemAlert {
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
     Get-STIncidents, Reset-STIncidents, Get-STReportedReads, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
-    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STSharedImage, Get-STCommandLineFiles, Get-STScriptFile, Get-STLogonInfo, Invoke-STIncidentFileFacts,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STUserPresent, Test-STSharedImage, Get-STCommandLineFiles, Get-STScriptFile, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Test-STBrowserBoxDue, Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
     ConvertFrom-STGuardAttempt, Add-STLockdownAttempt, Format-STBytes, Format-STOneLine, ConvertFrom-STLeak, Update-STIncidentNetwork, Get-STLeakVerdict, Get-STLeakText

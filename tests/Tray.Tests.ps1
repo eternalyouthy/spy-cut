@@ -26,6 +26,7 @@ Describe 'What the icon shows (pure)' {
         (Get-STTrayStatus -Mode Armed -AlertUtc $now -SeenUtc $now.AddMinutes(1) -Sensors $ok).light | Should Be 'green'
         (Get-STTrayStatus -Mode Test -Sensors $ok).light | Should Be 'yellow'
         (Get-STTrayStatus -Mode Learn -Sensors $ok -Learning ([pscustomobject]@{ Due = $true; Days = 8 })).light | Should Be 'yellow'
+        $at = [datetime]::UtcNow; (Get-STTrayStatus -Mode Learn -Sensors $ok -Learning ([pscustomobject]@{ Due = $true; Days = 8; ArmUtc = $at })).text | Should Match ([regex]::Escape((Format-STArmTime $at)))
     }
     It 'never claims that the PC is clean' {
         foreach ($m in 'Armed', 'Learn', 'Test') { $s = Get-STTrayStatus -Mode $m -Sensors $ok -Learning ([pscustomobject]@{ Due = $false; Days = 1 }); "$($s.title) $($s.text)" | Should Not Match '(?i)no threats|clean|safe|no stealers' }

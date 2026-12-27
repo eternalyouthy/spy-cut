@@ -300,10 +300,17 @@ try {
             try { [void]$pump.Map.Prune() } catch { Write-STLog WARN "PID map prune failed: $_" }
         }
 
-        # Learning mode: propose the review once it is due (later reminders come at logon, from rediscover.ps1).
+        # The learning period is over: ask for the review and name the time (reminders also at logon, from rediscover.ps1),
+        # then switch to Armed mode; at once if nothing was recorded. A candidate may still wait in the queue.
         if ($now -ge $nextLearnCheck) {
             $nextLearnCheck = $now.AddMinutes(10)
-            if ($mode -eq 'Learn') { try { if (Send-STLearningProposal -First -ShortcutName ([string]$options.restoreShortcut)) { Write-Out INFO 'learning: review proposed to the user' } } catch { Write-STLog WARN "learning review check failed: $_" } }
+            if ($mode -eq 'Learn') {
+                try {
+                    if ($pump.Queue.Count) { $nextLearnCheck = $now.AddSeconds(30) }
+                    elseif (Complete-STLearningByItself -ShortcutName ([string]$options.restoreShortcut)) { $nextCfgCheck = $now; Write-Out INFO 'learning: period over, switched to Armed mode' }
+                    elseif (Send-STLearningProposal -Daily -ShortcutName ([string]$options.restoreShortcut)) { Write-Out INFO 'learning: review proposed to the user' }
+                } catch { Write-STLog WARN "learning review check failed: $_" }
+            }
         }
 
         if (-not $flushWarned -and $flusher.StoppedReason) {

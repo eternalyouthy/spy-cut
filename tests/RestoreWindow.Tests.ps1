@@ -191,6 +191,12 @@ Describe 'Restore window: learning' {
         $ui = New-Ui (New-Learn 7 @{ Mode = 'Armed' }); (El $ui 'NavLearning').Visibility | Should Be 'Visible'; (El $ui 'DaysBox').Visibility | Should Be 'Collapsed'
         (New-Ui (New-Learn 7 @{ Mode = 'Armed'; Progress = [pscustomobject]@{ Chosen = 7; Days = 9.0; Due = $true; Open = 0 } })) | ForEach-Object { (El $_ 'NavLearning').Visibility | Should Be 'Collapsed' }
     }
+    It 'names the time at which full protection comes on by itself' {
+        $p = @{ Chosen = 3; Days = 3.5; Due = $true; Open = 1; Recorded = 1; ArmUtc = $T0 }
+        (El (New-Ui (New-Learn 3 @{ Progress = [pscustomobject]$p })) 'LearnText').Text | Should Match ([regex]::Escape((Format-STArmTime $T0)))
+        $p.ArmUtc = $null; (El (New-Ui (New-Learn 3 @{ Progress = [pscustomobject]$p })) 'LearnText').Text | Should Match 'will tell you when'
+        $p.Open = 0; (El (New-Ui (New-Learn 3 @{ Progress = [pscustomobject]$p })) 'LearnText').Text | Should Match 'by itself soon'
+    }
     It 'takes the review through to the decision; "Decide later" changes nothing' {
         $ctx.Rows = @([pscustomobject]@{ Image = 'C:\Program Files\Contoso\agent.exe'; Name = 'Contoso'; Signer = 'Contoso Ltd'; UserWritable = $false; Windows = $false; Exists = $true; Checked = $true; Note = 'n'; Apps = @(); AppText = 'x'; Count = 1; FirstUtc = ''; LastUtc = ''; Parent = '' })
         $ui = New-Ui (New-Learn 7); Click $ui 'ReviewBtn'; @($calls) -join '|' | Should Be 'Rows'; (El $ui 'PageReview').Visibility | Should Be 'Visible'; (El $ui 'Nav').IsEnabled | Should Be $false

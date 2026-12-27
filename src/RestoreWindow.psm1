@@ -343,7 +343,9 @@ function Update-Learning($Data) {
     $day = [int][math]::Floor($lp.Days)
     if ($learning -and $lp.Due) {
         $title = 'Learning is ready to finish'
-        $text = if ($open) { "SpyCut has been learning for $day days. $open signed program(s) wait for your decision." } else { "SpyCut has been learning for $day days. There is nothing to decide: finish and switch to full protection." }
+        $at = Get-Prop $lp 'ArmUtc'
+        $text = if ($open) { "SpyCut has been learning for $day days. $open signed program(s) wait for your decision." } else { "SpyCut has been learning for $day days. There is nothing new to decide." }
+        $text += if ($at) { " Full protection comes on by itself on $(Format-STArmTime $at) and stops programs you did not trust." } elseif ($open) { ' SpyCut will tell you when full protection comes on by itself.' } else { ' Full protection comes on by itself soon.' }
     } elseif ($learning) {
         $title = "Learning: day $($day + 1)"
         $text = "$(if ($open) { "$open signed program(s) recorded so far" } else { 'No unknown signed program recorded so far' }). You do not have to wait: switch to full protection whenever you like."
@@ -365,7 +367,7 @@ function Update-Learning($Data) {
         [void]$track.Children.Add($b)
     }
     foreach ($d in $script:LearnDays) { (Get-El "Days$d").IsChecked = $d -eq $lp.Chosen }
-    (Get-El 'DaysText').Text = if ($script:LearnDays -contains $lp.Chosen) { 'SpyCut then asks you to finish. It never switches to full protection by itself.' } else { "Now: $(Format-STLearningDays $lp.Chosen). It stays like this unless you pick another length." }
+    (Get-El 'DaysText').Text = if ($script:LearnDays -contains $lp.Chosen) { 'Then SpyCut asks you about the programs it recorded, and switches to full protection by itself two days later. Nothing recorded: at once.' } else { "Now: $(Format-STLearningDays $lp.Chosen). It stays like this unless you pick another length." }
 }
 
 function Select-Alert {

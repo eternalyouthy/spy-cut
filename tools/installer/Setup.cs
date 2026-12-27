@@ -547,7 +547,7 @@ namespace SpyCut.Setup
         {
             var f = new List<string[]>();
             string mode = i.Mode == "Learn" ? "Learning, " + (i.LearnDays == 0 ? "7 to 14 days" : i.LearnDays == 1 ? "1 day" : i.LearnDays + " days") : i.Mode == "Armed" ? "Full protection" : "Only watching";
-            f.Add(new[] { mode, i.Mode == "Learn" ? "Unsigned programs and scripts are stopped now. A message tells you when the list of signed programs is ready for you to look at. You can also switch to full protection at any time."
+            f.Add(new[] { mode, i.Mode == "Learn" ? "Unsigned programs and scripts are stopped now. When the time is up, a message asks you about the signed programs SpyCut noted. Two days later it switches to full protection by itself."
                                 : i.Mode == "Armed" ? "A program that reads your saved passwords without permission is stopped and the network is cut."
                                 : "SpyCut reports what it sees and stops nothing. Run this setup again to turn protection on." });
             if (i.Mode != "Test") f.Add(new[] { "If the network is cut", "Double-click \"" + (i.Shortcut == "" ? "SpyCut" : i.Shortcut) + "\" on your Desktop, read the report, then restore the network." + (i.RandomShortcut ? " Remember this name: it is not shown again." : "") });

@@ -24,8 +24,9 @@
 .PARAMETER Mode
     Learn = the default for a first install. Unsigned programs, scripts and script hosts that read your
             credentials get the full response, exactly as in Armed mode. Unknown programs with a valid
-            signature are only recorded. After one to two weeks SpyCut asks you to review them in the
-            Restore window; you decide which to trust, and switch to Armed there.
+            signature are only recorded. When the time is up SpyCut asks you to review them in the Restore
+            window; you decide which to trust. Two days later it switches to Armed by itself, or at once if
+            it recorded none.
     Armed = full response to everything that is not trusted: freeze + kill the offender (and an unsigned
             parent in a user-writable folder), block the network, quarantine the unsigned image.
     Test  = detect, report, alert; no kill, no lockdown, no quarantine. Learns nothing.
@@ -39,7 +40,7 @@
     30 minutes, comes with other tampering, or the watcher cannot be started again; 'always' at the first time; 'never' only
     alerts. A reinstall without this parameter keeps the setting.
 .PARAMETER LearnDays
-    How long Learn mode runs before SpyCut asks for the review: 1 to 60 days, or 0 = automatic (7 days if
+    How long Learn mode runs before SpyCut asks for the review (Armed follows two days later): 1 to 60 days, or 0 = automatic (7 days if
     the last 3 brought nothing new, at most 14). Means -Mode Learn. Without it a reinstall keeps the length.
 .PARAMETER KeepRdpFromLan
     Lockdown rules leave TCP/UDP 3389 from private address ranges open, so an RDP session from the
@@ -469,8 +470,8 @@ if ($Mode -eq 'Armed') {
     Write-Host "Mode: Learn. SpyCut gets to know this PC first; length: $(Format-STLearningDays $(if ($learning) { $learning.days } else { 0 }))." -ForegroundColor Green
     Write-Host "  An unsigned program or a script that reads your passwords is KILLED and the network BLOCKED$(if ($resp.quarantine) { ', its file QUARANTINED' }): as in Armed mode."
     Write-Host '  An unknown program with a valid signature is only recorded. Nothing is trusted without you.'
-    Write-Host '  Then SpyCut asks you to review the list in the Restore window and to switch to Armed. There you can also'
-    Write-Host '  change the length or switch at once. Skip learning: install.ps1 -Mode Armed'
+    Write-Host '  Then SpyCut asks you to review the list in the Restore window. Two days later it switches to Armed by itself,'
+    Write-Host '  or at once if the list is empty. In that window you can also change the length or switch now. Skip learning: install.ps1 -Mode Armed'
     Write-Host '  Only want to watch? install.ps1 -Mode Test (reports only, nothing is killed or blocked).'
 } else {
     Write-Host "Mode: Test. Detections are reported (report behind the 'SpyCut reports' Desktop shortcut + message box), nothing is killed or blocked. Protect this PC with: install.ps1 -Mode Learn (or -Mode Armed)" -ForegroundColor Green

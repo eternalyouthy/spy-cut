@@ -38,7 +38,7 @@ if ($sensors.Level -ne 'ok' -and $hb -and $hb.PSObject.Properties['sensors'] -an
 $learn = Read-STLearning
 if ($learn) {
     $lp = Get-STLearningProgress $learn
-    if ([string]$cfg.mode -eq 'Learn') { Write-Host ("  learning: day {0:N1}, {1} program(s) waiting for your review{2}" -f $lp.Days, $lp.Open, $(if ($lp.Due) { ': REVIEW DUE (Restore window > Review learned programs)' } else { " ($($lp.Reason))" })) -ForegroundColor $(if ($lp.Due) { 'Yellow' } else { 'Gray' }) }
+    if ([string]$cfg.mode -eq 'Learn') { Write-Host ("  learning: day {0:N1}, {1} program(s) waiting for your review{2}" -f $lp.Days, $lp.Open, $(if ($lp.Due) { ": REVIEW DUE (Restore window > Review learned programs)$(if ($lp.ArmUtc) { "; Armed by itself on $(Format-STArmTime $lp.ArmUtc)" })" } else { " ($($lp.Reason))" })) -ForegroundColor $(if ($lp.Due) { 'Yellow' } else { 'Gray' }) }
     elseif ($lp.Open) { Write-Host "  learning: ended; $($lp.Open) recorded program(s) were never reviewed (Restore window > Review learned programs)" -ForegroundColor Yellow }
     if ($learn.PSObject.Properties['dropped'] -and $learn.dropped) { Write-Host '  learning: the list is full; further programs that read your data were not recorded. Review it to make room.' -ForegroundColor Yellow }
     foreach ($c in @($learn.candidates | Where-Object { -not $_.skippedUtc } | Select-Object -First 10)) { Write-Host "    $(Show $c.image)  [$(Show $c.signer)]  reads $(@($c.apps | ForEach-Object { $_.name }) -join ', ') ($($c.count)x)" }

@@ -9,7 +9,9 @@
     may read only the apps it was seen reading.
 
     The review is proposed after 7 days if the last 3 brought nothing new, at the latest after 14 days; or
-    after the number of days the user chose (install, Restore window). Learn mode never arms itself.
+    after the number of days the user chose (install, Restore window). Then SpyCut
+    switches to Armed mode by itself (D85): at once if nothing was recorded, otherwise two days after it told the
+    user, who can decide until then.
 
     Everything in learning.json comes from audit events and file version resources: untrusted text, only shown
     or compared.
@@ -26,6 +28,7 @@ $script:MaxDays = 14
 $script:MaxChosenDays = 60
 $script:MaxCandidates = 300
 $script:MaxItemsPerApp = 20
+$script:GraceDays = 2                 # from the first message that names the date to Armed mode
 $script:RemindHours = 8              # rediscover.ps1 runs at logon and daily: one reminder per logon, not per run
 
 function Get-Prop($o, [string]$n, $d = $null) { if ($null -ne $o -and $o -isnot [string] -and $o.PSObject.Properties[$n]) { return $o.$n }; return $d }
@@ -38,14 +41,14 @@ function Get-STLearningPath { return (Join-Path (Get-STPaths).Data 'learning.jso
 
 function New-STLearning {
     param([datetime]$Now = [datetime]::UtcNow, [int]$Days = 0)
-    [pscustomobject][ordered]@{ schemaVersion = 1; startedUtc = $Now.ToString('o'); days = $Days; lastNewUtc = $null; reviewedUtc = $null; proposedUtc = $null; endedUtc = $null; candidates = @() }
+    [pscustomobject][ordered]@{ schemaVersion = 1; startedUtc = $Now.ToString('o'); days = $Days; lastNewUtc = $null; reviewedUtc = $null; proposedUtc = $null; armUtc = $null; endedUtc = $null; candidates = @() }
 }
 
 function Read-STLearning {
     <# The learning log, or $null if there is none (or it is damaged). #>
     try { $l = Read-STJson (Get-STLearningPath) } catch { Write-STLog WARN "learning.json unreadable: $($_.Exception.Message)"; return $null }
     if ($null -eq $l -or -not (ConvertTo-STUtc (Get-Prop $l 'startedUtc'))) { return $null }
-    foreach ($n in 'lastNewUtc', 'reviewedUtc', 'proposedUtc', 'endedUtc') { if (-not $l.PSObject.Properties[$n]) { $l | Add-Member -NotePropertyName $n -NotePropertyValue $null } }
+    foreach ($n in 'lastNewUtc', 'reviewedUtc', 'proposedUtc', 'armUtc', 'endedUtc') { if (-not $l.PSObject.Properties[$n]) { $l | Add-Member -NotePropertyName $n -NotePropertyValue $null } }
     $days = 0
     if (-not [int]::TryParse([string](Get-Prop $l 'days' 0), [ref]$days) -or $days -lt 0 -or $days -gt $script:MaxChosenDays) { $days = 0 }
     $l | Add-Member -NotePropertyName days -NotePropertyValue $days -Force
@@ -78,7 +81,7 @@ function Set-STLearningDays {
     Invoke-STLocked {
         $l = Read-STLearning
         if (-not $l) { $l = New-STLearning }
-        if ($l.days -ne $Days) { $l.days = $Days; $l.proposedUtc = $null; Save-STLearning $l; Write-STLog INFO "learning period set to $(Format-STLearningDays $Days)" }
+        if ($l.days -ne $Days) { $l.days = $Days; $l.proposedUtc = $null; $l.armUtc = $null; Save-STLearning $l; Write-STLog INFO "learning period set to $(Format-STLearningDays $Days)" }
     }
 }
 
@@ -174,6 +177,8 @@ function Get-STLearningProgress {
         Where the learning period stands: { Days; QuietDays; Due; Reason; Open }. Due after MinDays if the last
         QuietDays brought nothing new, at the latest after MaxDays; with a length chosen by the user, after exactly
         that. A review that kept learning on starts the count again. Open = candidates waiting for a decision.
+        Recorded = every program seen, also those left unchecked in a review or no longer fitting on the list.
+        ArmUtc = when Armed mode comes by itself, once the user was told; from then on the period is over.
     #>
     param([Parameter(Mandatory)]$Learning, [datetime]$Now = [datetime]::UtcNow)
     $start = ConvertTo-STUtc $Learning.startedUtc
@@ -184,37 +189,105 @@ function Get-STLearningProgress {
     $days = ($Now - $start).TotalDays; $quiet = ($Now - $last).TotalDays
     $chosen = [int](Get-Prop $Learning 'days' 0)
     $due = if ($chosen) { $days -ge $chosen } else { $days -ge $script:MaxDays -or ($days -ge $script:MinDays -and $quiet -ge $script:QuietDays) }
+    $arm = ConvertTo-STUtc $Learning.armUtc
+    if ($arm) { $due = $true }
     $why = if ($chosen) { if ($due) { "learning for $([math]::Floor($days)) days, $(Format-STLearningDays $chosen) chosen" } else { "the review comes after $(Format-STLearningDays $chosen)" } }
            elseif ($days -ge $script:MaxDays) { "learning for $([math]::Floor($days)) days" }
            elseif ($due) { "learning for $([math]::Floor($days)) days, nothing new for $([math]::Floor($quiet))" }
            elseif ($days -lt $script:MinDays) { "the review comes after at least $($script:MinDays) days" }
            else { "something new was seen $([math]::Round($quiet, 1)) day(s) ago" }
-    [pscustomobject]@{ Chosen = $chosen; Days = [math]::Max(0, $days); QuietDays = [math]::Max(0, $quiet); Due = $due; Reason = $why; Open = @($Learning.candidates | Where-Object { -not (Get-Prop $_ 'skippedUtc') }).Count }
+    [pscustomobject]@{ Chosen = $chosen; Days = [math]::Max(0, $days); QuietDays = [math]::Max(0, $quiet); Due = $due; Reason = $why; Open = @($Learning.candidates | Where-Object { -not (Get-Prop $_ 'skippedUtc') }).Count
+                       Recorded = @($Learning.candidates).Count + [int](Get-Prop $Learning 'dropped' 0); ArmUtc = $arm }
 }
 
+function Format-STArmTime { param([Parameter(Mandatory)][datetime]$Utc) return $Utc.ToLocalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+
 function Get-STLearningProposalText {
-    param([int]$Open, [double]$Days, [string]$ShortcutName)
+    param([int]$Open, [double]$Days, [string]$ShortcutName, [Parameter(Mandatory)][datetime]$ArmUtc)
     $where = if ($ShortcutName) { "double-click '$ShortcutName' on your Desktop" } else { 'open the SpyCut Restore window' }
-    $what = if ($Open) { "It recorded $Open signed program(s) that read your saved passwords or session data. Decide which of them you trust." } else { 'It saw no unknown signed program reading your passwords, so there is nothing to decide.' }
+    $what = if ($Open) { "It recorded $Open signed program(s) that read your saved passwords or session data. Decide which of them you trust." } else { 'There is nothing new to decide, but it noticed signed programs that full protection stops: see the learned programs and the alerts.' }
     return @{ Title = 'SpyCut: finish the learning phase'
-              Text = "SpyCut has been learning for $([math]::Floor($Days)) days.`n`n$what`n`nTo finish: $where and choose 'Review learned programs'. There you can switch to full protection (Armed).`n`nUntil then SpyCut keeps learning: it stops unknown unsigned programs and scripts, but only records signed ones." }
+              Text = "SpyCut has been learning for $([math]::Floor($Days)) days.`n`n$what`n`nTo decide: $where and choose 'Review learned programs'.`n`nOn $(Format-STArmTime $ArmUtc) SpyCut switches to full protection (Armed) by itself. From then on every program you did not trust is stopped when it reads this data, and the network is cut. If your backup or sync program is among them, decide before that." }
 }
 
 function Send-STLearningProposal {
     <#
-        Shows the review proposal if it is due. -First (watcher): only the first time. Otherwise (rediscover, at
-        logon) a reminder, at most one per $RemindHours. Returns $true if a box was shown.
+        Shows the review proposal if it is due: the first one names the time at which Armed mode comes by itself,
+        $GraceDays later. Reminders: -Daily (watcher) one per day, otherwise (rediscover, at logon) at most one per
+        $RemindHours. Returns $true if a box was shown. With nothing recorded there is nothing to propose
+        (Complete-STLearningByItself).
     #>
-    param([switch]$First, [string]$ShortcutName, [datetime]$Now = [datetime]::UtcNow)
+    param([switch]$Daily, [string]$ShortcutName, [datetime]$Now = [datetime]::UtcNow)
     $l = Read-STLearning
     if (-not $l -or $l.endedUtc) { return $false }
     $p = Get-STLearningProgress -Learning $l -Now $Now
-    if (-not $p.Due) { return $false }
+    if (-not $p.Due -or (Test-STNothingLearned $l)) { return $false }
     $at = ConvertTo-STUtc $l.proposedUtc
-    if ($at -and ($First -or ($Now - $at).TotalHours -lt $script:RemindHours)) { return $false }
-    $t = Get-STLearningProposalText -Open $p.Open -Days $p.Days -ShortcutName $ShortcutName
+    if ($at -and ($Now - $at).TotalHours -lt $(if ($Daily) { 24 } else { $script:RemindHours })) { return $false }
+    $arm = if ($p.ArmUtc) { $p.ArmUtc } else { $Now.AddDays($script:GraceDays) }
+    if ($arm -le $Now) { return $false }          # the watcher switches any moment now
+    $t = Get-STLearningProposalText -Open $p.Open -Days $p.Days -ShortcutName $ShortcutName -ArmUtc $arm
     if (-not (Send-STUserMessage -Title $t.Title -Text $t.Text)) { return $false }         # nobody logged on: try again later
-    Invoke-STLocked { $x = Read-STLearning; if ($x) { $x.proposedUtc = $Now.ToString('o'); Save-STLearning $x } }
+    Invoke-STLocked { $x = Read-STLearning; if ($x) { $x.proposedUtc = $Now.ToString('o'); $x.armUtc = $arm.ToString('o'); Save-STLearning $x } }
+    return $true
+}
+
+# ------------------------------------------------------------------ the end of the period (D85)
+function Test-STNothingLearned {
+    <#
+        $true if Armed mode would stop nothing that was noticed in this period: no recorded program at all (one the
+        user left unchecked counts, it may still be in use), and no signed program that asked a browser for its key
+        (while learning only a report, D64).
+    #>
+    param([Parameter(Mandatory)]$Learning)
+    if (@($Learning.candidates).Count -or [int](Get-Prop $Learning 'dropped' 0)) { return $false }
+    $start = ConvertTo-STUtc $Learning.startedUtc
+    foreach ($a in @(Get-STAlertHistory -Max 200)) {
+        if ($a.kind -ne 'browser-key' -or $a.severity -ne 'low') { continue }
+        $at = ConvertTo-STUtc $a.utc
+        if (-not $at -or $at -ge $start) { return $false }
+    }
+    return $true
+}
+
+function Get-STLearningDoneText {
+    param([int]$Open, [double]$Days, [string]$ShortcutName)
+    $where = if ($ShortcutName) { "double-click '$ShortcutName' on your Desktop" } else { 'open the SpyCut Restore window' }
+    $what = if ($Open) { "$Open signed program(s) that read your saved passwords or session data are still not reviewed. SpyCut does not trust them: they are stopped the next time.`n`nIf you use one of them: $where and choose 'Review learned programs'." }
+            else { "If it ever stops a program you trust: $where and choose 'False positive'." }
+    return @{ Title = 'SpyCut: full protection is on'
+              Text = "SpyCut has been learning for $([math]::Floor($Days)) days and has now switched to full protection (Armed). It also stops signed programs it does not know when they read your passwords, and cuts the network.`n`n$what" }
+}
+
+function Complete-STLearningByItself {
+    <#
+        Switches to Armed mode when the period (the length the user chose, or the automatic one) is over: at once if
+        nothing was recorded, otherwise at the time the user was told (Send-STLearningProposal). Nothing recorded gets
+        trusted. Only the watcher calls this. -UserPresent: can anybody read the message? If not, it waits.
+        Returns $true if it switched.
+    #>
+    param([string]$ShortcutName, [datetime]$Now = [datetime]::UtcNow, [bool]$UserPresent = (Test-STUserPresent))
+    if (-not $UserPresent) { return $false }
+    $l = Read-STLearning
+    if (-not $l -or $l.endedUtc -or -not (Get-STLearningProgress -Learning $l -Now $Now).Due) { return $false }
+    $empty = Test-STNothingLearned $l
+    $p = Invoke-STLocked {
+        $x = Read-STLearning          # the user may have decided or chosen another length meanwhile
+        if (-not $x -or $x.endedUtc) { return $null }
+        $q = Get-STLearningProgress -Learning $x -Now $Now
+        if (-not $q.Due -or -not (($q.ArmUtc -and $q.ArmUtc -le $Now) -or ($empty -and -not $q.Recorded))) { return $null }
+        $cfg = Read-STJson (Get-STPaths).Config
+        if (-not $cfg -or [string]$cfg.mode -ne 'Learn') { return $null }
+        $cfg.mode = 'Armed'
+        Save-STConfig -Config $cfg -By 'learning ended'
+        $x.endedUtc = $Now.ToString('o')
+        Save-STLearning $x
+        return $q
+    }
+    if (-not $p) { return $false }
+    Write-STLog ALERT "learning period over after $([math]::Floor($p.Days)) days, $($p.Open) recorded program(s) not reviewed: mode is now Armed"
+    $t = Get-STLearningDoneText -Open $p.Open -Days $p.Days -ShortcutName $ShortcutName
+    [void](Send-STUserMessage -Title $t.Title -Text $t.Text)
     return $true
 }
 
@@ -298,7 +371,7 @@ function Complete-STLearningReview {
             $done = @($good | ForEach-Object { $_.Entry.image }); $shown = @(if ($l) { $l.candidates | ForEach-Object { [string]$_.image } })
             $x.candidates = @($x.candidates | Where-Object { $done -notcontains [string]$_.image })
             foreach ($c in $x.candidates) { if ($shown -contains [string]$c.image -and $Trust -notcontains [string]$c.image) { $c | Add-Member -NotePropertyName skippedUtc -NotePropertyValue $now -Force } }
-            if ($problems.Count -eq 0) { $x.reviewedUtc = $now; $x.proposedUtc = $null }
+            if ($problems.Count -eq 0) { $x.reviewedUtc = $now; $x.proposedUtc = $null; $x.armUtc = $null }
             if ($doArm) { $x.endedUtc = $now }
             Save-STLearning $x
         }
@@ -308,4 +381,4 @@ function Complete-STLearningReview {
 }
 
 Export-ModuleMember -Function Get-STLearningPath, New-STLearning, Read-STLearning, Save-STLearning, Start-STLearning, Stop-STLearning, Set-STLearningDays, Format-STLearningDays, ConvertFrom-STLearnAnswer, Add-STLearningCandidate,
-    Add-STLearningItem, Get-STLearningProgress, Get-STLearningProposalText, Send-STLearningProposal, Get-STLearningReview, Complete-STLearningReview
+    Add-STLearningItem, Get-STLearningProgress, Get-STLearningProposalText, Format-STArmTime, Send-STLearningProposal, Test-STNothingLearned, Get-STLearningDoneText, Complete-STLearningByItself, Get-STLearningReview, Complete-STLearningReview

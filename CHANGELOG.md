@@ -2,6 +2,13 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.5
+
+* **Learning mode ends by itself.** When the days you chose are over, SpyCut asks you about the signed programs it recorded and names the time, two days later, at which it switches to full protection. Until then it reminds you
+  once a day and when you sign in. If it recorded nothing, it switches at once and tells you. Before, it stayed in learning mode until you thought of it.
+* It still trusts nothing without you. A program you did not decide about, your backup for example, is stopped after the switch; the list stays open for review.
+* If your learning time ran out before this update, the two days start with the first message.
+
 ## 1.3.4
 
 * **About SpyCut** closes with a click on the title bar, too. Before, only a click below it worked.

@@ -85,7 +85,7 @@ function Get-STTrayStatus {
     if ($AlertUtc -and (-not $SeenUtc -or $AlertUtc -gt $SeenUtc)) { return (& $r 'red' 'New alert' 'Something suspicious happened. Click to read what it was.') }
     if ($Sensors -and [string]$Sensors.Level -eq 'failed') { return (& $r 'red' 'SpyCut cannot see everything' ([string]$Sensors.Text)) }
     if ($Mode -eq 'Test') { return (& $r 'yellow' 'Test mode' 'SpyCut only reports. It stops nothing.') }
-    if ($Learning -and $Learning.Due) { return (& $r 'yellow' 'Learning is finished' 'Click to look through the programs it found and to switch on full protection.') }
+    if ($Learning -and $Learning.Due) { return (& $r 'yellow' 'Learning is finished' "Click to look through the programs it found.$(if (Get-Prop $Learning 'ArmUtc') { " Full protection comes on by itself on $(Format-STArmTime $Learning.ArmUtc)." })") }
     if ($Sensors -and [string]$Sensors.Level -ne 'ok') { return (& $r 'yellow' 'SpyCut is checking itself' ([string]$Sensors.Text)) }
     $x = if ($Sensors) { [string]$Sensors.Text } else { '' }
     if ($Mode -eq 'Learn') { return (& $r 'green' "Learning, day $([int][math]::Floor([double]$Learning.Days) + 1)" $x) }

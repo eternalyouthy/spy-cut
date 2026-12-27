@@ -132,8 +132,10 @@ That is what test 4 measures.
 5. Review: the buttons need "I have read the list". A program in a user-writable folder is unchecked and asks once
    more. **Trust ticked, switch to full protection**: the program from step 3 reads the same file without an
    alert, and is stopped when it reads another app's file.
-6. Proposal: set the length to 1 day, wait a day (or set the VM's clock forward). Expected: one message box, and a
-   reminder at the next logon, at most one per 8 hours.
+6. Proposal: set the length to 1 day, wait a day (or set the VM's clock forward). Expected with a program on the list: a message box that
+   names a time two days later; reminders once a day and at logon, at most one per 8 hours; the icon and the window show the same time. After it: a message box that
+   full protection is on, the window says Armed, and the list can still be reviewed.
+7. The same with an empty list. Expected: within 10 minutes one message box that full protection is on.
 7. Uninstall, install again and answer `A`. Expected: Armed at once.
 
 ## 3aa. Setup window (manual, clean VM or Windows Sandbox)

@@ -338,8 +338,76 @@ Describe 'review and whitelist (synthetic install folder)' {
             Reset-Install
             Send-STLearningProposal | Should Be $false
             (Read-STLearning).proposedUtc | Should BeNullOrEmpty
-            $t = Get-STLearningProposalText -Open 2 -Days 8.3 -ShortcutName 'SpyCut'
-            $t.Text | Should Match '2 signed program'; $t.Text | Should Match "double-click 'SpyCut'"; $t.Text | Should Match 'learning for 8 days'
+            $t = Get-STLearningProposalText -Open 2 -Days 8.3 -ShortcutName 'SpyCut' -ArmUtc $T0
+            $t.Text | Should Match '2 signed program'; $t.Text | Should Match "double-click 'SpyCut'"; $t.Text | Should Match 'learning for 8 days'; $t.Text | Should Match ([regex]::Escape("On $(Format-STArmTime $T0) SpyCut switches"))
+        }
+        # ---- D85: the period ends by itself
+        function Reset-Period([int]$Days, [double]$Ago, [string]$Mode = 'Learn', [switch]$Program) {
+            Reset-Install $Mode
+            if ([IO.Directory]::Exists($paths.Reports)) { [IO.Directory]::Delete($paths.Reports, $true) }
+            $l = New-STLearning -Now ([datetime]::UtcNow.AddDays(-$Ago)) -Days $Days
+            if ($Program) { [void](Add-STLearningCandidate -Learning $l -Image $signed -Signer 'Microsoft Windows' -AppId 'chrome' -AppName 'Google Chrome' -Items 'Login Data' -Utc ([datetime]::UtcNow.AddDays(-$Ago))) }
+            Save-STLearning $l
+        }
+        function Get-Mode { return [string](Read-STJson $paths.Config).mode }
+        function Complete-Now([double]$InHours = 0) { return Complete-STLearningByItself -UserPresent $true -Now ([datetime]::UtcNow.AddHours($InHours)) }
+        It 'nothing recorded: switches to Armed exactly when the chosen days are over' {
+            Mock -ModuleName Learning Send-STUserMessage { 1 }
+            foreach ($d in 3, 7, 14, 21) {
+                Reset-Period $d ($d - 0.1); Complete-Now | Should Be $false; Get-Mode | Should Be 'Learn'
+                Reset-Period $d ($d + 0.1); Send-STLearningProposal | Should Be $false
+                Complete-Now | Should Be $true; Get-Mode | Should Be 'Armed'
+                (Read-STLearning).endedUtc | Should Not BeNullOrEmpty; @((Read-STJson $paths.Config).whitelist.acceptedReaders) | Should Be @('x')
+                Complete-Now | Should Be $false
+            }
+            Reset-Period 0 6.9; Complete-Now | Should Be $false          # automatic: not before 7
+            Reset-Period 0 7.1; Complete-Now | Should Be $true
+            Reset-Period 14 4; Set-STLearningDays 3; Complete-Now | Should Be $true      # changed in the window
+        }
+        It 'something recorded: names the time, reminds, and switches two days later without trusting anything' {
+            Mock -ModuleName Learning Send-STUserMessage { 1 }
+            Reset-Period 3 2.9 -Program; Send-STLearningProposal -Daily | Should Be $false
+            Reset-Period 3 40 -Program; $now = [datetime]::UtcNow           # forgotten long ago: the two days start with the message
+            Complete-Now | Should Be $false
+            Send-STLearningProposal -Daily -Now $now | Should Be $true
+            [math]::Round(((Get-STLearningProgress (Read-STLearning)).ArmUtc - $now).TotalHours, 1) | Should Be 48
+            Send-STLearningProposal -Now $now.AddHours(7) | Should Be $false; Send-STLearningProposal -Daily -Now $now.AddHours(23) | Should Be $false
+            Send-STLearningProposal -Now $now.AddHours(9) | Should Be $true; Send-STLearningProposal -Daily -Now $now.AddHours(34) | Should Be $true
+            [math]::Round(((Get-STLearningProgress (Read-STLearning)).ArmUtc - $now).TotalHours, 1) | Should Be 48
+            Complete-Now 47 | Should Be $false; Get-Mode | Should Be 'Learn'
+            Complete-Now 49 | Should Be $true; Get-Mode | Should Be 'Armed'
+            @((Read-STJson $paths.Config).whitelist.user).Count | Should Be 0; (Get-STLearningProgress (Read-STLearning)).Open | Should Be 1
+            (Start-STLearning).armUtc | Should BeNullOrEmpty                 # learning again: a new period, a new warning
+        }
+        It 'starts the two days only with a message that was shown, and drops them when the user acts' {
+            Mock -ModuleName Learning Send-STUserMessage { 0 }                 # nobody saw it
+            Reset-Period 3 4 -Program; Send-STLearningProposal | Should Be $false; (Read-STLearning).armUtc | Should BeNullOrEmpty
+            Mock -ModuleName Learning Send-STUserMessage { 1 }
+            Send-STLearningProposal | Should Be $true; Set-STLearningDays 14; (Read-STLearning).armUtc | Should BeNullOrEmpty; Complete-Now 72 | Should Be $false
+            Reset-Period 3 4 -Program; [void](Send-STLearningProposal); [void](Complete-STLearningReview -Trust @())
+            (Read-STLearning).armUtc | Should BeNullOrEmpty; Complete-Now 49 | Should Be $false
+            Complete-Now 96 | Should Be $false                               # left unchecked is still recorded: warned again first
+            (Get-STLearningProgress (Read-STLearning)).Recorded | Should Be 1; Get-Mode | Should Be 'Learn'
+        }
+        It 'keeps the named time in the automatic length, whatever is recorded meanwhile' {
+            Mock -ModuleName Learning Send-STUserMessage { 1 }
+            Reset-Period 0 8 -Program; Send-STLearningProposal | Should Be $true
+            $l = Read-STLearning; [void](Add-STLearningCandidate -Learning $l -Image 'C:\P\late.exe' -Signer 'S' -AppId 'chrome' -AppName 'C' -Items 'i'); Save-STLearning $l
+            (Get-STLearningProgress (Read-STLearning)).Due | Should Be $true; Complete-Now 49 | Should Be $true
+        }
+        It 'warns first if a signed program asked a browser for its key in this period' {
+            foreach ($c in @(1, 'browser-key', $false), @(9, 'browser-key', $true), @(1, 'crossapp', $true)) {
+                Reset-Period 3 4; New-Item -ItemType Directory -Path $paths.Reports -Force | Out-Null
+                New-File "$($paths.Reports)\SpyCut_ALERT_20261201-100000.json" (ConvertTo-Json @{ kind = $c[1]; severity = 'low'; mode = 'Learn'; verdict = 'v'; firstUtc = [datetime]::UtcNow.AddDays(-$c[0]).ToString('o') })
+                Complete-Now | Should Be $c[2]
+            }
+        }
+        It 'does nothing without a user, in another mode, or with a damaged log' {
+            Reset-Period 3 4; Complete-STLearningByItself -UserPresent $false | Should Be $false; Complete-STLearningByItself | Should Be $false; Get-Mode | Should Be 'Learn'
+            foreach ($m in 'Test', 'Armed') { Reset-Period 3 4 $m; Complete-Now | Should Be $false; Get-Mode | Should Be $m }
+            Reset-Period 3 4; [IO.File]::WriteAllText((Get-STLearningPath), '{ broken'); Complete-Now | Should Be $false; Get-Mode | Should Be 'Learn'
+            (Get-STLearningDoneText -Days 3.2 -ShortcutName 'SpyCut').Text | Should Match 'learning for 3 days'
+            (Get-STLearningDoneText -Open 2 -Days 3.2).Text | Should Match 'does not trust them'
         }
         It 'records a pump item end to end' {
             Reset-Install; [IO.File]::Delete((Get-STLearningPath))

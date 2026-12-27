@@ -17,7 +17,7 @@ You turn the network back on yourself, with one click after reading the report.
 
 Free, open source, no telemetry. SpyCut never goes online.
 
-> Status: version 1.3.4. In daily use on a few real PCs.
+> Status: version 1.3.5. In daily use on a few real PCs.
 
 ## Install
 
@@ -38,7 +38,7 @@ The same file updates SpyCut and uninstalls it.
 | **Armed** | stopped, network cut | stopped, network cut |
 | **Test** | only reported | only reported |
 
-Start with Learn: it finds your backup, antivirus or sync program before Armed would stop it. SpyCut never switches to Armed by itself.
+Start with Learn: it finds your backup, antivirus or sync program before Armed would stop it. When the days you chose are over, SpyCut asks you about the programs it noted and switches to Armed by itself two days later (at once if it noted none).
 
 ## What it protects
 
