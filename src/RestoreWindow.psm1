@@ -97,7 +97,7 @@ function New-STRestoreWindow {
     Initialize-Autostart
     (Get-El 'SheetYes').add_Click({ Close-Sheet 'yes' }); (Get-El 'SheetNo').add_Click({ Close-Sheet 'no' })
     (Get-El 'AboutBtn').add_Click({ Show-STWindowAbout }); (Get-El 'AboutClose').add_Click({ Hide-STWindowAbout })
-    (Get-El 'About').add_MouseLeftButtonDown({ param($s, $e) if ($e.OriginalSource -eq $s) { Hide-STWindowAbout } })          # a click next to the card
+    (Get-El 'About').add_MouseLeftButtonDown({ param($s, $e) if ($e.OriginalSource -eq $s -or $e.OriginalSource -eq (Get-El 'AboutTop')) { Hide-STWindowAbout } })          # a click next to the card, also on the title bar
     foreach ($p in 'Repo', 'Releases', 'Author') { $b = Get-El "About$p"; $b.Tag = $p; $b.add_Click({ param($s, $e) Invoke-Link $s.Tag }) }
     (Get-El 'MinBtn').add_Click({ $script:W.Window.WindowState = 'Minimized' })
     (Get-El 'MaxBtn').add_Click({ $script:W.Window.WindowState = if ($script:W.Window.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' } })
@@ -137,6 +137,7 @@ function Update-Maximized {
     $max = $script:W.Window.WindowState -eq 'Maximized'; $b = Get-El 'MaxBtn'
     [Windows.Shell.WindowChrome]::GetWindowChrome($script:W.Window).ResizeBorderThickness = New-Object Windows.Thickness $(if ($max) { 0 } else { 6 })
     (Get-El 'Frame').BorderThickness = New-Object Windows.Thickness $(if ($max) { 0 } else { 1 })
+    (Get-El 'AboutTop').Margin = New-Object Windows.Thickness $(if ($max) { 0 } else { 5, 5, 5, 0 })
     (Get-El 'MaxMark').Data = [Windows.Media.Geometry]::Parse($(if ($max) { 'M0,2.5 L6.5,2.5 L6.5,9 L0,9 Z M2.5,2.5 L2.5,0 L9,0 L9,6.5 L6.5,6.5' } else { 'M0,0 L9,0 L9,9 L0,9 Z' }))
     [Windows.Automation.AutomationProperties]::SetName($b, $(if ($max) { 'Restore down' } else { 'Maximize' }))
 }

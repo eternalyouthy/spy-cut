@@ -151,6 +151,25 @@ Describe 'Restore window: About' {
         (El $ui 'AboutNote').Text | Should Match 'https://github\.com/eternalyouthy/spy-cut/releases$'
         { Get-STLinkAddress 'https://example.com' } | Should Throw; { Open-STLink 'C:\x.exe' } | Should Throw
     }
+    It 'closes with a click next to the card, also on the title bar, where the window is moved otherwise' {
+        if (-not ('SpyCutTest.Hit' -as [type])) { Add-Type -Namespace SpyCutTest -Name Hit -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);' }
+        $ui = New-Ui (New-Data @{ LockActive = $false; Recorded = $false }); $w = $ui.Window; $w.WindowStartupLocation = 'Manual'; $w.Left = -6000; $w.Top = 0; $w.ShowActivated = $false; $w.ShowInTaskbar = $false; $w.Show()
+        try {
+            $h = (New-Object Windows.Interop.WindowInteropHelper $w).Handle
+            # what Windows is told about this place: 1 = inside (a click arrives), 2 = title (Windows moves the window), 12 = upper edge (resize)
+            function Hit([double]$X, [double]$Y) { $p = $w.PointToScreen((New-Object Windows.Point $X, $Y)); [int][SpyCutTest.Hit]::SendMessage($h, 0x84, [IntPtr]::Zero, [IntPtr]([int](([int]$p.Y -shl 16) -bor ([int]$p.X -band 0xFFFF)))) }
+            $w.UpdateLayout(); Hit 600 26 | Should Be 2
+            Click $ui 'AboutBtn'; $w.UpdateLayout()
+            foreach ($x in 20, 90, 300, 600, 780, 900) { foreach ($y in 8, 26, 51, 56, 60) { Hit $x $y | Should Be 1 } }; Hit 600 2 | Should Be 12
+            foreach ($n in 'AboutTop', 'About') {
+                Click $ui 'AboutBtn'; (El $ui 'About').IsHitTestVisible | Should Be $true
+                $e = New-Object Windows.Input.MouseButtonEventArgs ([Windows.Input.Mouse]::PrimaryDevice), 0, 'Left'; $e.RoutedEvent = [Windows.Input.Mouse]::MouseDownEvent
+                (El $ui 'AboutCard').RaiseEvent($e); (El $ui 'About').IsHitTestVisible | Should Be $true          # on the card: stays
+                $e = New-Object Windows.Input.MouseButtonEventArgs ([Windows.Input.Mouse]::PrimaryDevice), 0, 'Left'; $e.RoutedEvent = [Windows.Input.Mouse]::MouseDownEvent
+                (El $ui $n).RaiseEvent($e); ((El $ui 'About').Visibility -eq 'Visible' -and (El $ui 'About').IsHitTestVisible) | Should Be $false
+            }
+        } finally { $w.Close() }
+    }
     It 'stays closed while something is at work' {
         $ui = New-Ui (New-Data); $ui.Working = $true; Click $ui 'AboutBtn'; (El $ui 'About').Visibility | Should Be 'Collapsed'
     }

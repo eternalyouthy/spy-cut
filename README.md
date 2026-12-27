@@ -15,7 +15,7 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.3.3. All planned functions are there and in daily use on real PCs; the **Autostart** page is new.**
+> **Status: version 1.3.4. All planned functions are there and in daily use on real PCs; the **Autostart** page is new.**
 > It runs on the developer's own Windows 11 PC and on those of friends. On the developer's PC, version 1.2.2 has been in
 > normal use for 4 days without a single false alarm; before that, a 48 h field test of an early version found the
 > false alarms that have been fixed since.

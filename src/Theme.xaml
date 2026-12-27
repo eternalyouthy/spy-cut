@@ -199,7 +199,7 @@
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
       <Grid x:Name="g" Background="Transparent">
         <!-- ring and dot have one centre: two ellipses would be rounded to whole pixels one by one. 15.95: WPF draws a circle a little too far down and right -->
-        <Path x:Name="ring" Stroke="{DynamicResource Muted}" StrokeThickness="1.5" Fill="Transparent"><Path.Data><EllipseGeometry Center="15.95,15.95" RadiusX="8.25" RadiusY="8.25"/></Path.Data></Path>
+        <Path x:Name="ring" Stroke="{DynamicResource Muted}" StrokeThickness="1.5" Fill="Transparent"><Path.Data><EllipseGeometry Center="15.95,15.95" RadiusX="9.25" RadiusY="9.25"/></Path.Data></Path>
         <ContentPresenter/>
       </Grid>
       <ControlTemplate.Triggers>

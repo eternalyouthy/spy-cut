@@ -2,6 +2,11 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.4
+
+* **About SpyCut** closes with a click on the title bar, too. Before, only a click below it worked.
+* The record button has its first size and place back: larger, level with Dark and Light.
+
 ## 1.3.3
 
 * **The Autostart page shows drivers**, in two lists of their own: **Drivers, not signed** and **Drivers, signed**, with their maker, the date they appeared and whether they are loaded. A new one also shows up under **New**.
