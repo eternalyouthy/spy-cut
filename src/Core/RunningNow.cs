@@ -175,7 +175,7 @@ namespace SpyCut.Core
         static extern bool EnumServicesStatusExW(IntPtr scm, int level, uint type, uint state, IntPtr buf, int size, out int needed, out int count, ref int resume, string group);
         [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr h);
 
-        /// <summary>Service name -> process ID; 0 = stopped, -1 = running in an unknown process. Empty if it cannot be read.</summary>
+        /// <summary>Service or driver -> process ID; 0 = stopped, -1 = running in an unknown process, or a driver. Empty if it cannot be read.</summary>
         static Dictionary<string, int> Services()
         {
             var d = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -187,7 +187,7 @@ namespace SpyCut.Core
                 int needed, count, resume = 0; bool more;
                 do
                 {
-                    more = !EnumServicesStatusExW(scm, 0, 0x30, 0x3, buf, size, out needed, out count, ref resume, null);
+                    more = !EnumServicesStatusExW(scm, 0, 0x3B, 0x3, buf, size, out needed, out count, ref resume, null);
                     if (more && Marshal.GetLastWin32Error() != 234) break;          // ERROR_MORE_DATA
                     int step = Marshal.SizeOf(typeof(ENUM_SERVICE_STATUS_PROCESS));
                     for (int i = 0; i < count; i++)

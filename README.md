@@ -15,7 +15,7 @@ that process, cuts the network and leaves a report you open with the `SpyCut rep
 Pure Windows PowerShell 5.1 plus a small C# layer compiled locally. No third-party
 modules, no internet access, no telemetry. Every line is readable in this repository.
 
-> **Status: version 1.3.2. All planned functions are there and in daily use on real PCs; the **Autostart** page is new.**
+> **Status: version 1.3.3. All planned functions are there and in daily use on real PCs; the **Autostart** page is new.**
 > It runs on the developer's own Windows 11 PC and on those of friends. On the developer's PC, version 1.2.2 has been in
 > normal use for 4 days without a single false alarm; before that, a 48 h field test of an early version found the
 > false alarms that have been fixed since.
@@ -527,8 +527,8 @@ change. This makes the generic ways loud, not every way impossible. The signatur
 
 ### Autostart: what starts by itself?
 
-Malware that wants to stay has to start again after a restart. The page **Autostart** lists what starts by itself on this PC: sign-in entries, Startup folders, services, scheduled tasks,
-Store apps and WMI subscriptions. Every entry is in one of five lists, the newest on top. Each list can be folded; **Signed** and **SpyCut** are folded at first, and a search opens all:
+Malware that wants to stay has to start again after a restart. The page **Autostart** lists what starts by itself on this PC: sign-in entries, Startup folders, services, drivers, scheduled tasks,
+Store apps and WMI subscriptions. Every entry is in one of seven lists, the newest on top. Each list can be folded; the signed ones and **SpyCut** are folded at first, and a search opens all:
 
 | List | What is in it |
 |---|---|
@@ -536,6 +536,8 @@ Store apps and WMI subscriptions. Every entry is in one of five lists, the newes
 | **To check** | not signed, runs a command, or SpyCut could not find out what it starts. The number on the tab counts these, also those under **New**. |
 | **Not signed, but you know it** | what you marked with **Actions** > **I know this**. |
 | **Signed** | every file that runs has a valid signature. |
+| **Drivers, not signed** | drivers without a valid signature or without a file, and signed ones in a folder where every program can write: malware brings genuine drivers with a hole along. |
+| **Drivers, signed** | the drivers of your devices and programs, with their maker. Those of Windows itself (about 400) are only counted. |
 | **SpyCut** | SpyCut's own tasks. They are recognised by exactly how SpyCut registers them, not by their name. |
 
 A click on a column heading (name, appeared, right now, signed by, starts as) sorts all lists, a second click turns the order round. A click on an entry shows the file, the command and where the entry is.
@@ -547,7 +549,8 @@ A click on a column heading (name, appeared, right now, signed by, starts as) so
   A signature shows who made a program, not that it is harmless.
 * **The date.** SpyCut looks at every sign-in, once a day and when you open the page or press **Refresh**, and notes what is new. For entries that were there before SpyCut first looked, the date is an estimate from the
   registry and the file, because Windows does not note when an entry was made.
-* Parts of Windows are hidden behind **Show ... parts of Windows**; the search finds them all the same. Drivers and entries that you turned off in the Task Manager are not listed.
+* Parts of Windows are hidden behind **Show ... parts of Windows**; the search finds them all the same. The drivers of Windows and entries that you turned off in the Task Manager are not listed.
+* SpyCut does not end, turn off or delete drivers: without one, a device or Windows itself may not start. Uninstall the program it belongs to. A driver that is loaded for a moment and removed again is not seen.
 * **Right now** says whether it is running at this moment and follows once a second. Some things Windows runs inside its own processes; there it says *Not known*.
 * **Actions** (or a right click on the line):
   * **I know this**, and back.

@@ -1905,7 +1905,7 @@ Considered and rejected: a `FileSystemWatcher` (its events come on another threa
   the unsigned ones. A program in a Store package counts as signed by its package, but only in `WindowsApps` and if no ordinary user can write there. SpyCut's own tasks are recognised only in the exact form in which it registers them.
 * **What cannot be judged says so:** *File not found*, *Not checked* (a COM class without a file we can find). Both stand with the unsigned ones. A bare program name that is not in the folders of Windows is not
   checked rather than called missing, because Windows may find it elsewhere.
-* **Left out:** drivers (Windows loads only signed ones), entries turned off in the Task Manager, the per-logon copies of per-user services. Parts of Windows are hidden behind a button with their number; a search finds them.
+* **Left out:** drivers (until D84), entries turned off in the Task Manager, the per-logon copies of per-user services. Parts of Windows are hidden behind a button with their number; a search finds them.
 * **The list itself changes nothing.** What the user can do about an entry is D80.
 * **Recording moved to a red dot in the title bar.** It is an action, not a view of the state. The dot blinks while a recording runs. The window's smallest width is now 960, so that tabs and dot never overlap.
 
@@ -1962,6 +1962,18 @@ Considered and rejected: pinning only path and name (a swapped file would stay h
 * The place Windows is about to give the maximized window is changed (`WM_WINDOWPOSCHANGING`): the work area of its screen, less two pixels at an edge where a taskbar hides. The size limits of `WM_GETMINMAXINFO` were not used: Windows converts them from the main screen, which goes wrong with screens of different sizes. The setup window uses the same code.
 * Measured with the real window on a PC with a hidden taskbar: before, the taskbar stayed away with the mouse at the edge; now it comes out.
 * **The blue frame around the focused control** is seen only after the Tab key and goes at the next click. WPF shows it whenever the last input was a key, so it kept turning up in normal use. It was not removed altogether: without it, nobody can use the window by keyboard.
+
+## D84: Drivers on the Autostart page
+
+*Version 1.3.3* (`src/Autostart.psm1`, two lists in the window). D79 left drivers out because Windows loads only signed ones. That is not enough of a reason: a driver starts without any other entry, and a common trick of malware is to bring a genuine signed driver with a known hole.
+
+* **Listed:** every driver that is not turned off, also those Windows loads only on demand: that is how programs install theirs. The path is worked out as the kernel does it (`\SystemRoot\`, `\??\`, from the Windows folder on, or none at all).
+* **The drivers of Windows itself are only counted** (about 400 on a normal PC). They would bury the rest, and a replaced file no longer has the signature of Windows, so it appears in the list.
+* **Two lists, as with programs.** Not signed, file missing or not known: *Drivers, not signed*. So is a signed driver in a folder where every program can write. An installed driver is never there.
+* **Maker:** Microsoft signs most drivers of other makers in its own name. The list then shows the company named in the file and says where that comes from. A file that names Microsoft there is not believed: the list then says "Microsoft" and the details name the real signer.
+* **No actions but "Open file location" and "I know this".** Without its driver a device, or Windows, may not start any more. It is removed by uninstalling the program it belongs to.
+* **First look after an update:** the drivers that are there already get an estimated date, like all entries at the first look, instead of turning up under New together. An update in the driver store (its folder is named after the content) stays the same entry.
+* **Limit:** the list shows what is registered at the moment. A driver that is loaded for a minute and removed again is not seen, and neither is one that hides itself. Which signed drivers have holes is not known to SpyCut; Windows has a block list of its own.
 
 ## Open items
 

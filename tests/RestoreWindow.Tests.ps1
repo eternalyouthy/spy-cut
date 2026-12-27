@@ -455,12 +455,21 @@ Describe 'Restore window: what starts by itself' {
         Names $ui 'Open' | Should Be 'fresh,old'; Names $ui 'Signed' | Should Be 'beta,alpha'; (El $ui 'AutostartCount').Text | Should Be '2'
     }
     It 'opens with Signed and SpyCut folded; a search opens all lists and gives them back' {
-        $ui = New-AutoUi (New-List) $null; $open = { @('New', 'Open', 'Known', 'Signed', 'Own' | Where-Object { [bool](El $ui "AutoFold$_").IsChecked }) -join ',' }
-        & $open | Should Be 'New,Open,Known'; (El $ui 'AutoSigned').Visibility | Should Be 'Collapsed'; (El $ui 'AutoOwn').Visibility | Should Be 'Collapsed'; (El $ui 'AutoOpen').Visibility | Should Be 'Visible'
+        $ui = New-AutoUi (New-List) $null; $open = { @('New', 'Open', 'Known', 'Signed', 'DrvOpen', 'DrvSigned', 'Own' | Where-Object { [bool](El $ui "AutoFold$_").IsChecked }) -join ',' }
+        & $open | Should Be 'New,Open,Known,DrvOpen'; (El $ui 'AutoSigned').Visibility | Should Be 'Collapsed'; (El $ui 'AutoOwn').Visibility | Should Be 'Collapsed'; (El $ui 'AutoOpen').Visibility | Should Be 'Visible'
         (El $ui 'AutoFoldOpen').IsChecked = $false; (El $ui 'AutoOpen').Visibility | Should Be 'Collapsed'
-        (El $ui 'AutoSearch').Text = 'be'; (El $ui 'AutoSearch').Text = 'beta'; & $open | Should Be 'New,Open,Known,Signed,Own'; (El $ui 'AutoSigned').Visibility | Should Be 'Visible'
-        (El $ui 'AutoSearch').Text = ''; & $open | Should Be 'New,Known'
-        Click $ui 'AutoWindows'; & $open | Should Be 'New,Known,Signed'
+        (El $ui 'AutoSearch').Text = 'be'; (El $ui 'AutoSearch').Text = 'beta'; & $open | Should Be 'New,Open,Known,Signed,DrvOpen,DrvSigned,Own'; (El $ui 'AutoSigned').Visibility | Should Be 'Visible'
+        (El $ui 'AutoSearch').Text = ''; & $open | Should Be 'New,Known,DrvOpen'
+        Click $ui 'AutoWindows'; & $open | Should Be 'New,Known,Signed,DrvOpen'
+    }
+    It 'keeps drivers in two lists of their own; an unsigned one counts as to check' {
+        $new = { param($t, $s, $w, $m, $st) $i = New-Item2 $t $s $w '2025-01-01T10:00:00Z' $false 'Driver'; $i | Add-Member maker $m; $i | Add-Member start $st; $i }
+        $l = New-List 0 @((& $new 'gpu' 'signed' 'Contoso' '' 'windows'), (& $new 'tap' 'signed' 'Microsoft Windows Hardware Compatibility Publisher' 'Fabrikam' 'demand'), (& $new 'bad' 'unsigned' '' '' 'windows'), (& $new 'hole' 'loose' 'Contoso' '' 'demand'))
+        $l | Add-Member windowsDrivers 405; $ui = New-AutoUi $l $null
+        Names $ui 'DrvOpen' | Should Be 'bad,hole'; Names $ui 'DrvSigned' | Should Be 'gpu,tap'; Names $ui 'Signed' | Should Be 'beta,alpha'; (El $ui 'AutostartCount').Text | Should Be '4'
+        $tap = (El $ui 'AutoListDrvSigned').Items[1]; $tap.Sign | Should Be 'Fabrikam'; $tap.Note | Should Match 'Microsoft signed this driver for its maker'; $tap.Type | Should Be 'Driver, on demand'
+        (El $ui 'AutoFoot').Text | Should Match 'the 405 drivers of Windows itself'; (El $ui 'AutoDrvSigned').Visibility | Should Be 'Collapsed'; (El $ui 'AutoDrvOpen').Visibility | Should Be 'Visible'
+        (El (New-AutoUi (New-List) $null) 'AutoBlockDrvOpen').Visibility | Should Be 'Collapsed'          # a list saved by an older version
     }
     It 'draws the blue frame only for somebody who uses Tab' {
         $ui = New-AutoUi (New-List) $null; $ring = { $ui.Window.FindResource('FocusRing').Color.A }; $set = { param($on) Set-FocusRing $on }

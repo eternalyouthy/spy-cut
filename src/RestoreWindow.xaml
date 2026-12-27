@@ -21,7 +21,7 @@
     </DataTemplate>
     <DataTemplate x:Key="AutoRow"><StackPanel>
       <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="106"/><ColumnDefinition Width="108"/><ColumnDefinition Width="168"/><ColumnDefinition Width="112"/><ColumnDefinition Width="86"/></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="106"/><ColumnDefinition Width="108"/><ColumnDefinition Width="168"/><ColumnDefinition Width="132"/><ColumnDefinition Width="86"/></Grid.ColumnDefinitions>
         <StackPanel Margin="0,0,18,0"><TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Path}" FontSize="12.5" Foreground="{DynamicResource Muted}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/></StackPanel>
         <TextBlock Grid.Column="1" Text="{Binding Since}" Margin="0,1,0,0"/>
         <TextBlock x:Name="Now" Grid.Column="2" Text="{Binding Now}" Foreground="{DynamicResource Muted}" Margin="0,1,8,0"/>
@@ -54,7 +54,7 @@
             <RadioButton x:Name="ThemeLight" Style="{DynamicResource Segment}" GroupName="theme" AutomationProperties.Name="Light theme"><TextBlock Text="Light" FontSize="12.5"/></RadioButton>
           </UniformGrid>
         </Border>
-        <RadioButton x:Name="NavRecord" DockPanel.Dock="Right" Style="{DynamicResource RecordDot}" Margin="0,0,14,0" VerticalAlignment="Center" AutomationProperties.Name="Record a program" ToolTip="Record what a program does"><Ellipse x:Name="NavRecordDot" Width="8" Height="8" Fill="#F03A3E"/></RadioButton>
+        <RadioButton x:Name="NavRecord" DockPanel.Dock="Right" Style="{DynamicResource RecordDot}" Margin="0,0,9,0" VerticalAlignment="Center" AutomationProperties.Name="Record a program" ToolTip="Record what a program does"><Path x:Name="NavRecordDot" Fill="#F03A3E"><Path.Data><EllipseGeometry Center="15.95,15.95" RadiusX="4" RadiusY="4"/></Path.Data></Path></RadioButton>
         <Button x:Name="AboutBtn" Style="{DynamicResource Brand}" Padding="10,5,12,5" Margin="0,0,20,0" VerticalAlignment="Center" AutomationProperties.Name="About SpyCut" ToolTip="About SpyCut"><StackPanel Orientation="Horizontal"><Viewbox Width="26" Height="26" Margin="0,0,10,0"><Canvas Width="64" Height="64">
           <Path Fill="{DynamicResource LogoTop}" Data="M55,19.5 L55,13 L32,5 L9,13 L9,30 C9,34.259 9.806,38.034 11.258,41.371 Z"/>
           <Path Fill="#0090FF" Data="M55,25.5 L55,30 C55,45 45,54 32,59 C24.535,56.129 18.059,51.939 13.898,46.051 Z"/>
@@ -212,7 +212,7 @@
           </DockPanel>
           <Border x:Name="AutoBar" Height="3" CornerRadius="1.5" Background="{DynamicResource Line}" Margin="0,12,0,0" ClipToBounds="True" Visibility="Hidden"><Border x:Name="AutoRun" Width="180" CornerRadius="1.5" HorizontalAlignment="Left" Background="{DynamicResource Accent}"><Border.RenderTransform><TranslateTransform/></Border.RenderTransform></Border></Border>
           <Grid Margin="16,4,27,0">
-            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="106"/><ColumnDefinition Width="108"/><ColumnDefinition Width="168"/><ColumnDefinition Width="112"/><ColumnDefinition Width="86"/></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="106"/><ColumnDefinition Width="108"/><ColumnDefinition Width="168"/><ColumnDefinition Width="132"/><ColumnDefinition Width="86"/></Grid.ColumnDefinitions>
             <Button x:Name="AutoSortName" Style="{DynamicResource Sort}"><TextBlock x:Name="AutoHeadName"/></Button><Button x:Name="AutoSortSince" Grid.Column="1" Style="{DynamicResource Sort}"><TextBlock x:Name="AutoHeadSince"/></Button><Button x:Name="AutoSortNow" Grid.Column="2" Style="{DynamicResource Sort}"><TextBlock x:Name="AutoHeadNow"/></Button>
             <Button x:Name="AutoSortSign" Grid.Column="3" Style="{DynamicResource Sort}"><TextBlock x:Name="AutoHeadSign"/></Button>
             <Button x:Name="AutoSortType" Grid.Column="4" Style="{DynamicResource Sort}"><TextBlock x:Name="AutoHeadType"/></Button>
@@ -254,6 +254,14 @@
             <Button x:Name="AutoWindows" DockPanel.Dock="Right" Style="{DynamicResource BtnLink}" Height="32"/>
           </DockPanel>
           <StackPanel x:Name="AutoSigned"><TextBlock x:Name="AutoSignedText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListSigned" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="Signed"/></StackPanel>
+          <StackPanel x:Name="AutoBlockDrvOpen" Margin="0,22,0,0">
+            <ToggleButton x:Name="AutoFoldDrvOpen" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="True" AutomationProperties.Name="Drivers, not signed"><StackPanel Orientation="Horizontal"><TextBlock Text="Drivers, not signed"/><TextBlock x:Name="AutoCountDrvOpen" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
+            <StackPanel x:Name="AutoDrvOpen"><TextBlock x:Name="AutoDrvOpenText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListDrvOpen" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="Drivers, not signed"/></StackPanel>
+          </StackPanel>
+          <StackPanel x:Name="AutoBlockDrvSigned" Margin="0,22,0,0">
+            <ToggleButton x:Name="AutoFoldDrvSigned" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="False" AutomationProperties.Name="Drivers, signed"><StackPanel Orientation="Horizontal"><TextBlock Text="Drivers, signed"/><TextBlock x:Name="AutoCountDrvSigned" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
+            <StackPanel x:Name="AutoDrvSigned"><TextBlock x:Name="AutoDrvSignedText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListDrvSigned" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="Drivers, signed"/></StackPanel>
+          </StackPanel>
           <StackPanel x:Name="AutoBlockOwn" Margin="0,22,0,0">
             <ToggleButton x:Name="AutoFoldOwn" Style="{DynamicResource Fold}" Margin="4,0,0,0" IsChecked="False" AutomationProperties.Name="SpyCut"><StackPanel Orientation="Horizontal"><TextBlock Text="SpyCut"/><TextBlock x:Name="AutoCountOwn" FontWeight="Normal" Foreground="{DynamicResource Muted}" Margin="9,0,0,0"/></StackPanel></ToggleButton>
             <StackPanel x:Name="AutoOwn"><TextBlock x:Name="AutoOwnText" Style="{DynamicResource D}" Margin="32,2,0,4"/><ListBox x:Name="AutoListOwn" Style="{DynamicResource RowsFlat}" ItemContainerStyle="{DynamicResource Row}" ItemTemplate="{StaticResource AutoRow}" Margin="-3,0,0,0" AutomationProperties.Name="SpyCut"/></StackPanel>

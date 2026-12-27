@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
-    SpyCut - what starts by itself on this PC (D79): sign-in entries, Startup folders, services, scheduled tasks, Store
-    apps and WMI subscriptions, each with its signature and the date it appeared. Read-only: nothing is removed or disabled.
+    SpyCut - what starts by itself on this PC (D79): sign-in entries, Startup folders, services, drivers (D84), scheduled tasks,
+    Store apps and WMI subscriptions, each with its signature and the date it appeared. Read-only: nothing is removed or disabled.
 
     Everything read here may have been written by an attacker. Commands are taken apart as text; nothing is started or
     expanded by a shell. "Signed" is only said if every file that would run is signed: a signed powershell.exe says
@@ -51,7 +51,7 @@ function Get-RunEntries($Root, [string]$Prefix, [string]$Label, [string]$Sid, [h
 }
 
 function Get-ServiceEntries {
-    <# Services that start by themselves: with Windows, or on an event (TriggerInfo). No drivers: Windows loads only signed ones. #>
+    <# Services that start by themselves: with Windows, or on an event (TriggerInfo). #>
     $titles = @{}
     try { Add-Type -AssemblyName System.ServiceProcess; foreach ($s in [ServiceProcess.ServiceController]::GetServices()) { $titles[$s.ServiceName] = $s.DisplayName; $s.Dispose() } } catch { }
     $all = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
@@ -68,6 +68,35 @@ function Get-ServiceEntries {
                 if ($dll) { $c = "$c  [$dll]" }
                 New-Entry 'Service' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c '' ([SpyCut.Core.RegistryTime]::LastWriteUtc($k)) $titles[$n] @($dll)
             } catch { } finally { if ($k) { $k.Close() } }          # one that keeps its key to itself must not hide the others
+        }
+    } finally { $all.Close() }
+}
+
+function ConvertTo-STAutostartDriverPath([string]$Path, [string]$Name) {
+    <# The file of a driver. The kernel writes paths its own way: \SystemRoot\..., \??\C:\..., or from the Windows folder on; nothing = the usual place. #>
+    $win = [Environment]::GetFolderPath('Windows'); $p = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
+    if (-not $p) { return "$win\System32\drivers\$Name.sys" }
+    if ($p -match '^\\\?\?\\(.+)$') { $p = $Matches[1] }
+    if ($p -match '^(?i)\\SystemRoot\\(.+)$') { $p = "$win\$($Matches[1])" } elseif ($p -notmatch '^([A-Za-z]:)?\\') { $p = "$win\$p" }
+    if ($p -match '^[A-Za-z]:\\') { try { return [IO.Path]::GetFullPath($p) } catch { } }
+    return $p
+}
+
+function Get-DriverEntries {
+    <# Drivers are services to Windows. 0 - 2: loaded with Windows; 3: when a device or a program asks for it. 4 = turned off. #>
+    $all = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
+    try {
+        foreach ($n in $all.GetSubKeyNames()) {
+            $k = $null
+            try {
+                $k = $all.OpenSubKey($n); if (-not $k) { continue }
+                $start = [int]$k.GetValue('Start', 4)
+                if (-not ([int]$k.GetValue('Type', 0) -band 0xB) -or $start -gt 3) { continue }
+                $c = [string]$k.GetValue('ImagePath', '', $script:Raw); $t = [string]$k.GetValue('DisplayName', '', $script:Raw)
+                $t = if ($t -notlike '@*') { $t } elseif ($t -match '^@[^;]*;(.+)$') { $Matches[1] } else { '' }          # "@oem1.inf,%text%;The text"
+                $e = New-Entry 'Driver' 'HKLM\SYSTEM\CurrentControlSet\Services' $n $c '' ([SpyCut.Core.RegistryTime]::LastWriteUtc($k)) $t @(ConvertTo-STAutostartDriverPath $c $n)
+                $e | Add-Member -NotePropertyName start -NotePropertyValue $(if ($start -eq 3) { 'demand' } else { 'windows' }); $e
+            } catch { } finally { if ($k) { $k.Close() } }
         }
     } finally { $all.Close() }
 }
@@ -210,6 +239,7 @@ function Get-STAutostartSources {
     }
     & $read 'Startup folder' { Get-StartupFolderEntries $folders }
     & $read 'Service' { Get-ServiceEntries }
+    & $read 'Driver' { Get-DriverEntries }
     & $read 'Task' { Get-TaskEntries }
     & $read 'WMI' { Get-WmiEntries }
     return [pscustomobject]@{ Entries = $out.ToArray(); Failed = $failed.ToArray(); Sids = $sids }
@@ -222,6 +252,10 @@ function Resolve-STAutostartFiles {
         -Vars: that user's own %LOCALAPPDATA% etc. A bare name (rundll32 x.dll) is looked up in the Windows folders only.
     #>
     param([Parameter(Mandatory)]$Entry, [hashtable]$Vars = @{})
+    if ($Entry.type -eq 'Driver') {
+        $f = [string]@($Entry.files)[0]; $local = Test-STLocalPath $f; $there = $local -and [IO.File]::Exists($f)
+        return [pscustomobject]@{ Files = @(if ($there) { $f }); Missing = $(if ($local -and -not $there) { $f } else { '' }); Rest = '' }
+    }
     $win = [Environment]::GetFolderPath('Windows'); $sys = Join-Path $win 'System32'
     $expand = { param([string]$t) foreach ($v in $Vars.Keys) { $t = [regex]::Replace($t, "(?i)%$v%", $Vars[$v].Replace('$', '$$')) }; [Environment]::ExpandEnvironmentVariables($t) }
     $files = New-Object Collections.Generic.List[string]; $missing = ''; $rest = ''
@@ -265,7 +299,7 @@ function Test-STOwnAutostart {
 function Get-STAutostartVerdict {
     <#
         { state; signer; file } - state: signed | unsigned | broken | command (a script host or tool that is told what to do: no
-        file to check) | missing | unchecked. -Signatures: path in lower case -> { Status; SignerName }.
+        file to check) | missing | unchecked | loose (a signed driver where every program can write). -Signatures: path in lower case -> { Status; SignerName }.
     #>
     param([Parameter(Mandatory)]$Entry, [Parameter(Mandatory)]$Resolved, [Parameter(Mandatory)][hashtable]$Signatures)
     $files = @($Resolved.Files)
@@ -285,7 +319,9 @@ function Get-STAutostartVerdict {
     if ($Resolved.Missing) { return (& $mk 'missing' '' $Resolved.Missing) }
     if (-not $files.Count) { return (& $mk 'unchecked' '' '') }          # e.g. a COM class that a running service offers
     $name = $Signatures[$last.ToLowerInvariant()].SignerName
-    if ($Entry.type -in 'Service', 'Store app' -or $Entry.command -like 'COM class *') { return (& $mk 'signed' $name $last) }
+    # Malware brings a genuine driver with a hole and puts it where it may write. An installed driver is never there.
+    if ($Entry.type -eq 'Driver' -and [SpyCut.Core.Acl]::IsUserWritable($last)) { return (& $mk 'loose' $name $last) }
+    if ($Entry.type -in 'Service', 'Driver', 'Store app' -or $Entry.command -like 'COM class *') { return (& $mk 'signed' $name $last) }
     if ([SpyCut.Core.Policy]::RunsAnything($files[0], $null)) {
         # With a signed script or DLL it is known what runs, unless the command brings more. rundll32 and the like only name a function.
         $shell = $files[0] -match '(?i)\\(powershell|powershell_ise|pwsh|cmd|wscript|cscript|mshta|bash|wsl)\.exe$'
@@ -298,7 +334,15 @@ function Test-WindowsPart($Verdict) {
     <# A part of Windows itself (or Defender), where no ordinary program can write. #>
     if ($Verdict.state -ne 'signed' -or -not $Verdict.file) { return $false }
     $in = [SpyCut.Core.Policy]::IsUnder($Verdict.file, [Environment]::GetFolderPath('Windows'))
-    return [bool](([SpyCut.Core.Policy]::IsWindowsSigner($Verdict.signer) -or ($in -and [SpyCut.Core.Policy]::IsMicrosoftSigner($Verdict.signer))) -and -not [SpyCut.Core.Acl]::IsUserWritable($Verdict.file))
+    return [bool](([SpyCut.Core.Policy]::IsWindowsSigner($Verdict.signer) -or ($in -and $Verdict.signer -eq 'Microsoft Windows Hardware Abstraction Layer Publisher') -or ($in -and [SpyCut.Core.Policy]::IsMicrosoftSigner($Verdict.signer))) -and -not [SpyCut.Core.Acl]::IsUserWritable($Verdict.file))
+}
+
+function Get-DriverMaker($Verdict) {
+    <# Microsoft signs the drivers of other makers in its own name. Who made it then only stands in the file. '' = the signature says it. #>
+    if ($Verdict.signer -notlike 'Microsoft Windows *' -or $Verdict.state -notin 'signed', 'loose') { return '' }
+    try { $m = ([string][Diagnostics.FileVersionInfo]::GetVersionInfo($Verdict.file).CompanyName).Trim() } catch { return '' }
+    if ($m -match '(?i)microsoft') { return '' }          # anybody can write that into a file
+    return $m
 }
 
 # ------------------------------------------------------------------ since when
@@ -306,6 +350,7 @@ function Get-STAutostartKey($Entry) {
     <# What makes an entry the same one next time. Version numbers in paths do not count: an update is not a new entry, another file is. #>
     $c = [string]$Entry.command
     if ($Entry.type -eq 'Startup folder') { $c = [regex]::Replace($c, '(?i)[a-z]:\\[^"]*\\', '') }          # SYSTEM and the user may see another path to the same place
+    if ($Entry.type -eq 'Driver') { $c = [regex]::Replace($c, '(?i)(\\FileRepository\\[^\\]+_)[0-9a-f]{16}(?=\\)', '$1#') }          # the store of Windows names the folder after the content
     return ("$($Entry.type)|$($Entry.location)|$($Entry.name)|$c" -replace '\d+(\.\d+)+(-\d+)?', '#').ToLowerInvariant()
 }
 
@@ -320,7 +365,7 @@ function Get-STAutostartSince {
     $first = Get-Prop (Get-Prop $Known 'entries') $Key
     if ($first) { $t = ConvertTo-STUtcDate $first; if ($t) { return $t } }
     $changed = $Entry.changedUtc; $last = ConvertTo-STUtcDate (Get-Prop $Known 'lastUtc')
-    $unread = @(Get-Prop $Known 'failed' @()) -contains $Entry.type
+    $unread = @(Get-Prop $Known 'failed' @()) -contains $Entry.type -or ($Entry.type -eq 'Driver' -and @(Get-Prop $Known 'seen' @()) -notcontains 'Driver')          # versions before 1.3.3 did not look at drivers
     if ($last -and $last -le $NowUtc -and -not $unread -and (-not $Entry.sid -or @(Get-Prop $Known 'sids' @()) -contains $Entry.sid)) {
         if ($changed -and $changed -ge $last -and $changed -le $NowUtc) { return $changed }
         return $NowUtc
@@ -396,7 +441,8 @@ function Read-STAutostart {
 function Update-STAutostart {
     <#
         Looks at everything that starts by itself, checks the signatures, notes what is new, saves the list and returns it:
-        { utc; since (first look ever); failed; items[{ type; title; name; location; command; file; program; files; sid; state; signer; windows; own; known; firstUtc }] }.
+        { utc; since (first look ever); failed; windowsDrivers; items[{ type; title; name; location; command; file; program; files; sid; state; signer; windows; own; known; firstUtc; start; maker }] }.
+        The drivers of Windows itself, some hundred, are only counted. start, maker: drivers only.
         known: yes (the user said so) | changed (since then) | ''.
         Runs at every logon, once a day (rediscover.ps1) and from the window. -Threads: 0 = as many as the PC takes easily.
     #>
@@ -414,16 +460,19 @@ function Update-STAutostart {
     return (Invoke-STLocked {
         $known = $null; try { $known = Read-STJson (Get-STAutostartPath) } catch { }
         if ($known -and (Get-Prop $known 'schemaVersion') -ne 1) { $known = $null }
-        $entries = [ordered]@{}; $items = New-Object Collections.Generic.List[object]; $choices = Read-Choices
+        $entries = [ordered]@{}; $items = New-Object Collections.Generic.List[object]; $choices = Read-Choices; $ofWindows = 0
         foreach ($x in $all) {
-            $e = $x.E; $v = Get-STAutostartVerdict $e $x.R $sig; $key = Get-STAutostartKey $e
+            $e = $x.E; $v = Get-STAutostartVerdict $e $x.R $sig; $part = Test-WindowsPart $v
+            if ($e.type -eq 'Driver' -and $part) { $ofWindows++; continue }
+            $key = Get-STAutostartKey $e
             $made = $null; if ($v.file) { $ff = [SpyCut.Core.AnyFile]::Facts($v.file); if ($ff.Exists) { $made = $ff.CreatedUtc } }
             $since = Get-STAutostartSince $e $key $known $now $made
             if ($since) { $entries[$key] = $since.ToString('o') }
             $mark = Get-Prop $choices.Known[$key] 'print'
             $mark = if (-not $mark -or $v.state -eq 'signed') { '' } elseif ($mark -ceq (Get-STAutostartPrint $e.type $e.command @($x.R.Files))) { 'yes' } else { 'changed' }
             $items.Add([pscustomobject][ordered]@{ type = $e.type; title = ([string]$e.title -replace '[-_ ]*(S-1-5-21-[\d-]+|\{[0-9A-Fa-f-]{36}\})$', ''); name = $e.name; location = $e.location; command = $e.command; file = $v.file; program = $(if (@($x.R.Files).Count) { $x.R.Files[0] } else { '' }); files = @($x.R.Files); sid = [string]$e.sid; state = $v.state; signer = $v.signer
-                windows = (Test-WindowsPart $v); own = (Test-STOwnAutostart $x.R); known = $mark; firstUtc = $(if ($since) { $since.ToString('o') } else { '' }) })
+                windows = $part; own = (Test-STOwnAutostart $x.R); known = $mark; firstUtc = $(if ($since) { $since.ToString('o') } else { '' })
+                start = [string](Get-Prop $e 'start' ''); maker = $(if ($e.type -eq 'Driver') { Get-DriverMaker $v } else { '' }) })
         }
         $sids = @(@(Get-Prop $known 'sids' @()) + @($Sources.Sids) | Where-Object { $_ } | Select-Object -Unique)
         # What could not be read this time (a type, or a user who is not logged on) is not gone.
@@ -436,8 +485,9 @@ function Update-STAutostart {
             }
         }
         $began = [string](Get-Prop $known 'since'); if (-not $began) { $began = $now.ToString('o') }
-        $list = [pscustomobject][ordered]@{ utc = $now.ToString('o'); since = $began; failed = @($Sources.Failed); items = $items.ToArray() }
-        try { Save-STJson -InputObject ([pscustomobject][ordered]@{ schemaVersion = 1; since = $began; lastUtc = $now.ToString('o'); failed = @($Sources.Failed); sids = $sids; entries = [pscustomobject]$entries; list = $list }) -Path (Get-STAutostartPath) }
+        $list = [pscustomobject][ordered]@{ utc = $now.ToString('o'); since = $began; failed = @($Sources.Failed); windowsDrivers = $ofWindows; items = $items.ToArray() }
+        $seen = @(if (@($Sources.Failed) -notcontains 'Driver' -or @(Get-Prop $known 'seen' @()) -contains 'Driver') { 'Driver' })
+        try { Save-STJson -InputObject ([pscustomobject][ordered]@{ schemaVersion = 1; since = $began; lastUtc = $now.ToString('o'); failed = @($Sources.Failed); seen = $seen; sids = $sids; entries = [pscustomobject]$entries; list = $list }) -Path (Get-STAutostartPath) }
         catch { Write-STLog WARN "autostart: list not saved: $($_.Exception.Message)" }
         $list
     })
@@ -448,7 +498,7 @@ function ConvertTo-STStartEntry {
     <# What the look at the running processes (RunningLook) needs to know about an item of the list. #>
     param([Parameter(Mandatory)]$Item)
     $s = New-Object SpyCut.Core.StartEntry
-    if ($Item.type -eq 'Service') { $s.Service = [string]$Item.name; return $s }
+    if ($Item.type -in 'Service', 'Driver') { $s.Service = [string]$Item.name; return $s }
     if ($Item.state -eq 'missing') { return $s }
     $s.Program = [string](Get-Prop $Item 'program' $Item.file); $file = [string]$Item.file; $c = [string]$Item.command
     if (-not $s.Program -or ($c -like 'COM class *' -and ($Item.windows -or $s.Program -notmatch '(?i)\.exe$'))) { $s.Unknown = $true; return $s }
@@ -487,6 +537,7 @@ function Get-STAutostartPolicy {
     if ($Item.signer -eq 'SpyCut' -or @($f, $prog | Where-Object { $_ -and [SpyCut.Core.Policy]::IsUnder($_, $root) }).Count) { $p.Why = 'This is SpyCut itself. To remove it, run uninstall.ps1.'; return $p }
     if ($Item.windows) { $p.Why = 'A part of Windows. Without it the PC may not start any more.'; return $p }
     $p.Know = $Item.state -ne 'signed'
+    if ($Item.type -eq 'Driver') { $p.Why = 'A driver runs inside Windows. Without it a device, or Windows itself, may stop working, so SpyCut does not end or delete it. Uninstall the program it belongs to.'; return $p }
     $p.Process = $Item.state -ne 'missing'
     $p.Freeze = $p.Process
     $p.Off = [bool](Get-STAutostartSwitch $Item)

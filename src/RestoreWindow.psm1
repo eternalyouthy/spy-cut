@@ -23,7 +23,7 @@ class STFileRow { [string]$Name; [string]$Path; [string]$Signature; [string]$Sha
 
 $script:W = $null                       # the window being shown
 $script:LearnDays = 3, 7, 14            # the only lengths offered
-$script:AutoGroups = 'New', 'Open', 'Known', 'Signed', 'Own'          # the lists of the Autostart page
+$script:AutoGroups = 'New', 'Open', 'Known', 'Signed', 'DrvOpen', 'DrvSigned', 'Own'          # the lists of the Autostart page
 $script:AutoFreshMinutes = 5            # opening the Autostart page looks again if the list is older
 $script:WatchMs = 2000                  # how often the open window looks for changes
 $script:MaxAgeSeconds = 60              # read again after that long in any case: some things change without a file (the sensors fall silent)
@@ -1065,7 +1065,7 @@ function Set-AutoSort([string]$By) {
 }
 
 function New-AutoRow($Item) {
-    $r = New-Object SpyCut.Core.AutoRow; $s = [string]$Item.state; $who = ConvertTo-STDisplayText $Item.signer 80
+    $r = New-Object SpyCut.Core.AutoRow; $s = [string]$Item.state; $who = ConvertTo-STDisplayText $Item.signer 80; $drv = $Item.type -eq 'Driver'
     $r.Name = Format-STOneLine ([string]$Item.title) 160; if (-not $r.Name) { $r.Name = '(no name)' }
     $r.Path = Format-STOneLine ([string]$Item.file) 400
     $x = switch ($s) {
@@ -1073,13 +1073,17 @@ function New-AutoRow($Item) {
         'unsigned' { , @('Not signed', 'Warn', 'Nobody has signed this file, so nothing shows who made it.') }
         'broken' { , @('Signature not valid', 'Err', "The signature$(if ($who) { " of $who" }) does not fit: the file was changed, or its certificate is not trusted.") }
         'command' { , @('Runs a command', 'Warn', 'The program is a tool that does what the command says. Its own signature says nothing about that.') }
+        'loose' { , @('Unsafe folder', 'Warn', "Signed by $who, but the file is in a folder where every program can write. Installed drivers are not kept there. Malware brings genuine drivers with a known hole along to get into Windows.") }
         'missing' { , @('File not found', 'Muted', 'The file is not there, so nothing starts. Often left over from a removed program.') }
         default { , @('Not known', 'Muted', 'SpyCut could not find out or check which file this starts.') }
     }
     $r.Sign = $x[0]; $r.Level = $x[1]; $r.Note = $x[2]; $k = Get-Prop $Item 'known'
+    $maker = Format-STOneLine ([string](Get-Prop $Item 'maker')) 80
+    if ($drv -and $s -eq 'signed' -and -not $maker -and $who -like 'Microsoft Windows *') { $r.Sign = 'Microsoft'; $r.Note = "Valid, by $who. Microsoft signs the drivers of other makers, too; this file names none." }
+    if ($drv -and $s -eq 'signed' -and $maker) { $r.Sign = $maker; $r.Note = "Valid. Microsoft signed this driver for its maker: $maker, according to the file." }
     if ($k -eq 'yes' -and $s -ne 'signed') { $r.Level = 'Muted'; $r.Note += ' You said that you know it.' }
     elseif ($k -eq 'changed') { if ($s -eq 'unsigned') { $r.Sign = 'Changed, not signed' }; $r.Note += ' It has changed since you said that you know it, for example by an update.' }
-    $r.Type = [string]$Item.type; $r.Since = (Format-Minute $Item.firstUtc) -replace ' .*$', ''; if (-not $r.Since) { $r.Since = 'Not known' }
+    $r.Type = if ($drv -and (Get-Prop $Item 'start') -eq 'demand') { 'Driver, on demand' } else { [string]$Item.type }; $r.Since = (Format-Minute $Item.firstUtc) -replace ' .*$', ''; if (-not $r.Since) { $r.Since = 'Not known' }
     $r.Command = Format-STOneLine ([string]$Item.command) 1000; $r.Where = Format-STOneLine "$($Item.location) : $($Item.name)" 400
     if (-not $r.Path) { $r.Path = $r.Command }
     $r.Title = "$($r.Name), $($r.Sign), $($r.Type), $($r.Since)"
@@ -1104,7 +1108,7 @@ function Update-Autostart {
         $old = @{}; foreach ($o in $script:W.AutoRows) { $old[(Get-AutoRowKey $o.Row)] = $o.Row }
         $script:W.AutoRows = @(foreach ($i in $script:W.Auto.items) { if ($i) {
             $r = New-AutoRow $i; $k = Get-AutoRowKey $r; if ($old[$k]) { $r = $old[$k]; $old.Remove($k) }; $r.Index = $at++
-            [pscustomobject]@{ Item = $i; Row = $r; Signed = $i.state -eq 'signed'; Known = (Get-Prop $i 'known') -eq 'yes'; Own = [bool](Get-Prop $i 'own'); When = (ConvertTo-STUtcDate $i.firstUtc); Windows = [bool]$i.windows; Name = $r.Name; Sign = $(if ($i.state -eq 'signed') { $r.Sign } else { [string]$i.state }); Type = $r.Type; Since = $(if ($i.firstUtc) { [string]$i.firstUtc } else { '9999' }); Text = "$($r.Name)`n$($i.name)`n$($i.file)`n$($i.command)`n$($r.Sign)`n$($r.Type)" }
+            [pscustomobject]@{ Item = $i; Row = $r; Signed = $i.state -eq 'signed'; Driver = $i.type -eq 'Driver'; Known = (Get-Prop $i 'known') -eq 'yes'; Own = [bool](Get-Prop $i 'own'); When = (ConvertTo-STUtcDate $i.firstUtc); Windows = [bool]$i.windows; Name = $r.Name; Sign = $(if ($i.state -eq 'signed') { $r.Sign } else { [string]$i.state }); Type = $r.Type; Since = $(if ($i.firstUtc) { [string]$i.firstUtc } else { '9999' }); Text = "$($r.Name)`n$($i.name)`n$($i.file)`n$($i.command)`n$($r.Sign)`n$($r.Type)" }
         } })
     }
     $all = $script:W.AutoRows; $find = (Get-El 'AutoSearch').Text.Trim()
@@ -1119,7 +1123,7 @@ function Update-Autostart {
     foreach ($g in $script:AutoGroups) { $in[$g] = New-Object Collections.Generic.List[object] }
     foreach ($i in $sorted) {
         if ($hide -and $i.Windows -and -not $i.Own) { continue }
-        $in[$(if ($i.Own) { 'Own' } elseif ($i.When -and $i.When -ge $from) { 'New' } elseif ($i.Signed) { 'Signed' } elseif ($i.Known) { 'Known' } else { 'Open' })].Add($i.Row)
+        $in[$(if ($i.Own) { 'Own' } elseif ($i.When -and $i.When -ge $from) { 'New' } elseif ($i.Driver -and ($i.Signed -or -not $i.Known)) { if ($i.Signed) { 'DrvSigned' } else { 'DrvOpen' } } elseif ($i.Signed) { 'Signed' } elseif ($i.Known) { 'Known' } else { 'Open' })].Add($i.Row)
     }
     foreach ($g in $script:AutoGroups) {
         $rows = $in[$g]
@@ -1135,13 +1139,17 @@ function Update-Autostart {
     (Get-El 'AutoDaysText').Text = "Last $last"
     (Get-El 'AutoNewText').Text = if ($in.New.Count) { 'Signed or not. Later each one moves to its list below.' } elseif ($find) { 'Nothing found here.' } else { "Nothing was added in the last $last." }
     (Get-El 'AutoOpenText').Text = if ($in.Open.Count) { 'Nothing proves who made these. That goes for most malware, and for many small tools. If you know one, choose Actions > I know this.' } elseif ($find) { 'Nothing found here.' } else { 'Nothing left to check here.' }
-    (Get-El 'AutoKnownText').Text = 'After an update or any other change an entry goes back to "To check". This only sorts the list: SpyCut watches these like every other program.'
+    (Get-El 'AutoKnownText').Text = 'After an update or any other change an entry has to be checked again. This only sorts the list: SpyCut watches these like every other program.'
+    $drv = $null -ne (Get-Prop $script:W.Auto 'windowsDrivers')          # a list saved by an older version has none
+    foreach ($g in 'DrvOpen', 'DrvSigned') { Set-Shown (Get-El "AutoBlock$g") $drv }
+    (Get-El 'AutoDrvOpenText').Text = if ($in.DrvOpen.Count) { 'A driver runs inside Windows and can do anything there. Windows normally loads only signed ones, so find out where these come from.' } elseif ($find) { 'Nothing found here.' } else { 'None. All other drivers have a valid signature.' }
+    (Get-El 'AutoDrvSignedText').Text = if ($in.DrvSigned.Count) { 'From the makers of your devices and programs. "On demand": Windows loads it when a device or a program needs it.' } elseif ($find) { 'Nothing found here.' } else { 'Nothing here.' }
     (Get-El 'AutoOwnText').Text = 'The tasks that keep your protection running.'
     (Get-El 'AutoSignedText').Text = if ($in.Signed.Count) { 'A signature shows who made a program, not that it is harmless.' } elseif ($find) { 'Nothing found here.' } else { 'Nothing here.' }
     Set-Shown (Get-El 'AutoWindows') ($win -gt 0 -and -not $find)
     (Get-El 'AutoWindows').Content = if ($hide) { "Show $win parts of Windows" } else { "Hide $win parts of Windows" }
     $bad = @($script:W.Auto.failed | Where-Object { $_ })
-    (Get-El 'AutoFoot').Text = "$(if ($bad.Count) { "Could not be read: $($bad -join ', ').`n" })SpyCut has kept this list since $((Format-Minute $script:W.Auto.since) -replace ' .*$', ''). Earlier dates are estimates from Windows' own records. Entries that are turned off and drivers are not listed."
+    (Get-El 'AutoFoot').Text = "$(if ($bad.Count) { "Could not be read: $($bad -join ', ').`n" })SpyCut has kept this list since $((Format-Minute $script:W.Auto.since) -replace ' .*$', ''). Earlier dates are estimates from Windows' own records. Entries that are turned off$(if ($drv) { " and the $($script:W.Auto.windowsDrivers) drivers of Windows itself" }) are not listed."
 }
 
 # ------------------------------------------------------------------ recording a program

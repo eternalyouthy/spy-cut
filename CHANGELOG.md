@@ -2,6 +2,12 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.3
+
+* **The Autostart page shows drivers**, in two lists of their own: **Drivers, not signed** and **Drivers, signed**, with their maker, the date they appeared and whether they are loaded. A new one also shows up under **New**.
+  A signed driver in a folder where every program can write counts as suspicious: malware brings such drivers along. The drivers of Windows itself are only counted.
+* The record button is drawn evenly and sits closer to Dark and Light.
+
 ## 1.3.2
 
 * **New page Autostart:** what starts by itself on your PC, with the date it appeared. Newest on top; a click on a column heading sorts by name,

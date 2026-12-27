@@ -107,8 +107,50 @@ Describe 'Autostart: the list' {
     }
     It 'reads this PC: every entry has a known type; what is switched off is recognised' {
         $s = Get-STAutostartSources; @($s.Entries).Count | Should BeGreaterThan 20
-        @($s.Entries | Where-Object { $_.type -notin 'Sign-in', 'Startup folder', 'Service', 'Task', 'Store app', 'WMI' }).Count | Should Be 0
+        @($s.Entries | Where-Object { $_.type -notin 'Sign-in', 'Startup folder', 'Service', 'Driver', 'Task', 'Store app', 'WMI' }).Count | Should Be 0
+        @($s.Entries | Where-Object { $_.type -eq 'Driver' }).Count | Should BeGreaterThan 50; @($s.Failed) -contains 'Driver' | Should Be $false
     }
+}
+
+Describe 'Autostart: drivers' {
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd3\SpyCut'); New-Item -ItemType Directory -Path (Get-STPaths).Data -Force | Out-Null
+    $win = [Environment]::GetFolderPath('Windows')
+    function New-D([string]$File, [string]$Name = 'drv') { New-E $File @{ type = 'Driver'; location = 'HKLM\SYSTEM\CurrentControlSet\Services'; name = $Name; files = @($File) } }
+    function Src([object[]]$Entries, [string[]]$Failed = @()) { [pscustomobject]@{ Entries = $Entries; Failed = $Failed; Sids = @() } }
+    It 'reads the paths of the kernel' {
+        foreach ($c in @('', "$win\System32\drivers\x.sys"), @('system32\DRIVERS\y.sys', "$win\system32\DRIVERS\y.sys"), @('\SystemRoot\System32\drivers\y.sys', "$win\System32\drivers\y.sys"),
+                       @('\??\C:\Program Files\A\y.sys', 'C:\Program Files\A\y.sys'), @('"C:\A\..\B\y.sys"', 'C:\B\y.sys'), @('%SystemRoot%\y.sys', "$win\y.sys")) { ConvertTo-STAutostartDriverPath $c[0] 'x' | Should Be $c[1] }
+    }
+    It 'never goes to another PC for a file' { $r = Resolve-STAutostartFiles (New-D '\\server.example.org\s\y.sys'); @($r.Files).Count | Should Be 0; $r.Missing | Should Be '' }
+    It 'knows unsigned, missing, and a signed one where every program can write' {
+        $f = New-Bin "$TestDrive\d\a.sys"; (Judge (New-D $f)).state | Should Be 'unsigned'; (Judge (New-D "$TestDrive\d\none.sys")).state | Should Be 'missing'
+        $copy = "$TestDrive\d\null.sys"; Copy-Item "$win\System32\drivers\null.sys" $copy
+        Get-STAutostartVerdict (New-D $copy) (Resolve-STAutostartFiles (New-D $copy)) @{ $copy.ToLowerInvariant() = [pscustomobject]@{ Status = 'Valid'; SignerName = 'Contoso' } } | ForEach-Object { $_.state } | Should Be 'loose'
+    }
+    It 'only counts the drivers of Windows' {
+        $l = Update-STAutostart -Sources (Src @((New-D "$win\System32\drivers\null.sys" 'Null'), (New-D (New-Bin "$TestDrive\d\b.sys"))))
+        $l.windowsDrivers | Should Be 1; @($l.items).Count | Should Be 1; $l.items[0].type | Should Be 'Driver'
+    }
+    It 'does not call the drivers new that were there before it looked at drivers, but a later one' {
+        $T = [datetime]::new(2026, 1, 20, 0, 0, 0, [DateTimeKind]::Utc); $e = New-D 'C:\x\y.sys'; $e.changedUtc = $T.AddDays(-9); $k = Get-STAutostartKey $e
+        $before = [pscustomobject]@{ entries = [pscustomobject]@{}; lastUtc = $T.AddDays(-1).ToString('o'); sids = @(); failed = @() }
+        Get-STAutostartSince $e $k $before $T $null | Should Be $T.AddDays(-9)
+        $before | Add-Member -NotePropertyName seen -NotePropertyValue @('Driver'); Get-STAutostartSince $e $k $before $T $null | Should Be $T
+        (Read-STJson (Get-STAutostartPath)).seen -contains 'Driver' | Should Be $true
+    }
+    It 'takes an update in the driver store for the same driver' {
+        $a = New-D 'x' 'nv'; $a.command = '\SystemRoot\System32\DriverStore\FileRepository\nv.inf_amd64_0123456789abcdef\nv.sys'; $b = New-D 'x' 'nv'; $b.command = $a.command -replace '0123456789abcdef', 'fedcba9876543210'
+        Get-STAutostartKey $a | Should Be (Get-STAutostartKey $b)
+    }
+    It 'offers nothing that could stop Windows from starting' {
+        $i = [pscustomobject]@{ type = 'Driver'; name = 'x'; location = 'x'; file = (New-Bin "$TestDrive\d\c.sys"); state = 'unsigned'; signer = ''; windows = $false; command = 'x' }
+        $p = Get-STAutostartPolicy $i; $p.Folder | Should Be $true; $p.Know | Should Be $true; foreach ($x in 'Process', 'Freeze', 'Off', 'Delete') { $p.$x | Should Be $false }; $p.Why | Should Match 'driver'
+    }
+    It 'sees which drivers are loaded' {
+        $e = [SpyCut.Core.StartEntry[]]@('Null', 'no-such-driver' | ForEach-Object { ConvertTo-STStartEntry ([pscustomobject]@{ type = 'Driver'; name = $_; state = 'signed'; file = ''; command = '' }) })
+        $s = (New-Object SpyCut.Core.RunningLook (, $e)).Look(); $s[0].Running | Should Be $true; $s[1].Running | Should Be $false
+    }
+    Set-STInstallRootOverride (Join-Path $TestDrive 'pd2\SpyCut')
 }
 
 Describe 'Autostart: many signatures at once' {

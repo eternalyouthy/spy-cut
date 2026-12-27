@@ -254,6 +254,7 @@ Then, with no report expected: `git fetch` over SSH, `ssh` to a server, GitHub D
 11. The list **SpyCut** has its own tasks only. A task of your own named "SpyCut something" is not in it.
 12. Taskbar set to hide itself, SpyCut maximized (button, double click on the title, Win+Up; on each screen): the taskbar comes out at the edge, the button shows two squares. With a taskbar that is always there, the window ends above it. The same with `SpyCut-Setup.exe`.
 13. Click through the window, also after typing: no blue frame. Tab: the frame shows and moves; a click removes it.
+14. **Drivers, signed**: a driver you know (graphics card, VPN) is there with its maker, *Running* if it is in use. Compare a few with `driverquery /v`. **Actions** offers only the folder. After an update from 1.3.2 the old drivers are not under **New**.
 
 ## 3f. Recording (manual, clean VM or Windows Sandbox)
 
