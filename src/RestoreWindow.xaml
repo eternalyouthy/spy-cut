@@ -54,7 +54,7 @@
             <RadioButton x:Name="ThemeLight" Style="{DynamicResource Segment}" GroupName="theme" AutomationProperties.Name="Light theme"><TextBlock Text="Light" FontSize="12.5"/></RadioButton>
           </UniformGrid>
         </Border>
-        <RadioButton x:Name="NavRecord" DockPanel.Dock="Right" Style="{DynamicResource RecordDot}" Margin="0,0,9,0" VerticalAlignment="Center" AutomationProperties.Name="Record a program" ToolTip="Record what a program does"><Path x:Name="NavRecordDot" Fill="#F03A3E"><Path.Data><EllipseGeometry Center="15.95,15.95" RadiusX="4" RadiusY="4"/></Path.Data></Path></RadioButton>
+        <RadioButton x:Name="NavRecord" DockPanel.Dock="Right" Style="{DynamicResource RecordDot}" Margin="0,0,9,2" VerticalAlignment="Center" AutomationProperties.Name="Record a program" ToolTip="Record what a program does"><Path x:Name="NavRecordDot" Fill="#F03A3E"><Path.Data><EllipseGeometry Center="15.95,15.95" RadiusX="4" RadiusY="4"/></Path.Data></Path></RadioButton>
         <Button x:Name="AboutBtn" Style="{DynamicResource Brand}" Padding="10,5,12,5" Margin="0,0,20,0" VerticalAlignment="Center" AutomationProperties.Name="About SpyCut" ToolTip="About SpyCut"><StackPanel Orientation="Horizontal"><Viewbox Width="26" Height="26" Margin="0,0,10,0"><Canvas Width="64" Height="64">
           <Path Fill="{DynamicResource LogoTop}" Data="M55,19.5 L55,13 L32,5 L9,13 L9,30 C9,34.259 9.806,38.034 11.258,41.371 Z"/>
           <Path Fill="#0090FF" Data="M55,25.5 L55,30 C55,45 45,54 32,59 C24.535,56.129 18.059,51.939 13.898,46.051 Z"/>

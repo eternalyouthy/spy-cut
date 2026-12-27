@@ -7,6 +7,7 @@ One section per version. GitHub Actions copies it into the release of that versi
 * **The Autostart page shows drivers**, in two lists of their own: **Drivers, not signed** and **Drivers, signed**, with their maker, the date they appeared and whether they are loaded. A new one also shows up under **New**.
   A signed driver in a folder where every program can write counts as suspicious: malware brings such drivers along. The drivers of Windows itself are only counted.
 * The record button is drawn evenly and sits closer to Dark and Light.
+* A maximized window can be pulled down from the very top of the screen. An invisible border for resizing was in the way there and at the sides; it is gone while the window is maximized, and so is the thin line around it.
 
 ## 1.3.2
 

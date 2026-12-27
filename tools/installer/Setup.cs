@@ -292,6 +292,13 @@ namespace SpyCut.Setup
             Window.PreviewKeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Tab) Window.Resources["FocusRing"] = Window.Resources["Accent"]; };
             Window.PreviewMouseDown += delegate { Window.Resources.Remove("FocusRing"); };
             Window.Deactivated += delegate { Window.Resources.Remove("FocusRing"); };
+            // maximized: no border for resizing and no line, or the window cannot be pulled down from the very top of the screen (D83)
+            Window.StateChanged += delegate
+            {
+                bool max = Window.WindowState == WindowState.Maximized;
+                System.Windows.Shell.WindowChrome.GetWindowChrome(Window).ResizeBorderThickness = new Thickness(max ? 0 : 6);
+                Get<Border>("Frame").BorderThickness = new Thickness(max ? 0 : 1);
+            };
             Window.SourceInitialized += delegate
             {
                 IntPtr h = new WindowInteropHelper(Window).Handle; Native.RoundCorners(h);

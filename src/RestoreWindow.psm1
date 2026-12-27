@@ -110,7 +110,7 @@ function New-STRestoreWindow {
             [Windows.Interop.HwndSource]::FromHwnd((New-Object Windows.Interop.WindowInteropHelper $script:W.Window).Handle).AddHook($hook)
         } catch { Write-STLog WARN "restore window: size of the maximized window: $_" }
     })
-    $w.add_StateChanged({ Update-MaxButton })
+    $w.add_StateChanged({ Update-Maximized })
     $w.add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Tab') { Set-FocusRing $true } })
     $w.add_PreviewMouseDown({ Set-FocusRing $false }); $w.add_Deactivated({ Set-FocusRing $false })
     $w.add_PreviewKeyDown({ param($s, $e)
@@ -131,8 +131,12 @@ function Set-FocusRing([bool]$On) {
     if ($On) { $r['FocusRing'] = $r['Accent'] } else { $r.Remove('FocusRing') }
 }
 
-function Update-MaxButton {
+function Update-Maximized {
+    <# The button, and the edge: a maximized window ends where the screen ends (D83), so a border for resizing would lie under the mouse there
+       and the window could not be pulled down from the very top. No border and no line then; the header and the buttons reach the edge. #>
     $max = $script:W.Window.WindowState -eq 'Maximized'; $b = Get-El 'MaxBtn'
+    [Windows.Shell.WindowChrome]::GetWindowChrome($script:W.Window).ResizeBorderThickness = New-Object Windows.Thickness $(if ($max) { 0 } else { 6 })
+    (Get-El 'Frame').BorderThickness = New-Object Windows.Thickness $(if ($max) { 0 } else { 1 })
     (Get-El 'MaxMark').Data = [Windows.Media.Geometry]::Parse($(if ($max) { 'M0,2.5 L6.5,2.5 L6.5,9 L0,9 Z M2.5,2.5 L2.5,0 L9,0 L9,6.5 L6.5,6.5' } else { 'M0,0 L9,0 L9,9 L0,9 Z' }))
     [Windows.Automation.AutomationProperties]::SetName($b, $(if ($max) { 'Restore down' } else { 'Maximize' }))
 }

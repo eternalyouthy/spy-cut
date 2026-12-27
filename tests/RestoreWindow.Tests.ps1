@@ -478,8 +478,13 @@ Describe 'Restore window: what starts by itself' {
     }
     It 'shows on the button whether the window is maximized' {
         $ui = New-AutoUi (New-List) $null; $b = El $ui 'MaxBtn'; $name = { [Windows.Automation.AutomationProperties]::GetName($b) }; $was = (El $ui 'MaxMark').Data.ToString()
-        & (Get-Module RestoreWindow) { param($w) $w.WindowState = 'Maximized'; Update-MaxButton } $ui.Window; & $name | Should Be 'Restore down'; (El $ui 'MaxMark').Data.ToString() | Should Not Be $was
-        & (Get-Module RestoreWindow) { param($w) $w.WindowState = 'Normal'; Update-MaxButton } $ui.Window; & $name | Should Be 'Maximize'; (El $ui 'MaxMark').Data.ToString() | Should Be $was
+        & (Get-Module RestoreWindow) { param($w) $w.WindowState = 'Maximized'; Update-Maximized } $ui.Window; & $name | Should Be 'Restore down'; (El $ui 'MaxMark').Data.ToString() | Should Not Be $was
+        & (Get-Module RestoreWindow) { param($w) $w.WindowState = 'Normal'; Update-Maximized } $ui.Window; & $name | Should Be 'Maximize'; (El $ui 'MaxMark').Data.ToString() | Should Be $was
+    }
+    It 'has no border at the edge of the screen while maximized: the title can be pulled down from the very top' {
+        $ui = New-AutoUi (New-List) $null; $edge = { "$([Windows.Shell.WindowChrome]::GetWindowChrome($ui.Window).ResizeBorderThickness.Top) $((El $ui 'Frame').BorderThickness.Top)" }
+        $to = { param($w, $s) $w.WindowState = $s; Update-Maximized }
+        & $edge | Should Be '6 1'; & (Get-Module RestoreWindow) $to $ui.Window 'Maximized'; & $edge | Should Be '0 0'; & (Get-Module RestoreWindow) $to $ui.Window 'Normal'; & $edge | Should Be '6 1'
     }
     It 'leaves a strip only where a taskbar hides, and never covers one that is always there' {
         $rect = { param($l, $t, $r, $b) $x = New-Object SpyCut.Core.MaxWindow+RECT; $x.Left = $l; $x.Top = $t; $x.Right = $r; $x.Bottom = $b; $x }

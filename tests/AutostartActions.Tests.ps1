@@ -1,6 +1,8 @@
 # What the Autostart page can do about an entry (D80). The programs are built here, unsigned and harmless (they only sleep); files stay in
 # TestDrive. The switches of Windows itself (registry, Task Scheduler) are only touched with SPYCUT_E2E=1, for entries made here.
 $repo = Split-Path -Parent $PSScriptRoot
+# Modules left by an earlier test file have a Common of their own, which does not know the folder set below: they would use the real one.
+Get-Module | Where-Object { "$($_.Path)" -like "$repo\src\*" } | Remove-Module -Force
 foreach ($m in 'Common', 'Autostart', 'AutostartActions', 'Restore', 'Response') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
 Import-STCore
 $sys = [Environment]::GetFolderPath('System'); $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
