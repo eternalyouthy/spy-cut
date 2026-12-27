@@ -239,6 +239,8 @@ Then, with no report expected: `git fetch` over SSH, `ssh` to a server, GitHub D
 ## 3g. Autostart page (manual)
 
 1. Open SpyCut > **Autostart**. The saved list is there at once. If it is older than a few minutes, or after **Refresh**, a line moves and the number of checked signatures goes up; the window can be used meanwhile.
+   Before the first look since SpyCut was opened, the time and **Refresh** are amber; the line blinks during the look; afterwards the time is grey and the button blue.
+   A click on an entry opens it, a second click on its head closes it. Marking text in the details draws no blue frame.
 2. Add an unsigned program to `HKCU\...\Run` > **Refresh**: it is under **New** with today's date. Give its file an older date and refresh: the date stays.
 3. Turn it off in the Task Manager > **Refresh**: it is gone from the list. Turn it on again: the date is that of today. Remove the entry.
 4. Click **Appeared**, **Name**, **Signed by**, **Starts as**: all lists follow. Fold and unfold each.

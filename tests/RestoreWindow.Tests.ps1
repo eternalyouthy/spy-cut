@@ -534,6 +534,23 @@ Describe 'Restore window: what starts by itself' {
         $ui = New-AutoUi (New-List 0 @($c, $o, (New-Item2 'SpyCut helper' 'unsigned' '' '2023-01-01T10:00:00Z'))) $null
         Names $ui 'Own' | Should Be 'Watcher'; Names $ui 'Open' | Should Be 'fresh,tool,old,SpyCut helper'; $r = @((El $ui 'AutoListOpen').Items)[1]; $r.Sign | Should Be 'Changed, not signed'; $r.Note | Should Match 'changed since'
     }
+    It 'asks for a refresh until one was made, and again if it failed' {
+        $ui = New-AutoUi (New-List 1) (New-List); (El $ui 'AutoRefresh').Tag | Should Be 'BtnCall'; (El $ui 'AutoInfo').Text | Should Match 'Press Refresh'
+        Click $ui 'AutoRefresh'; (El $ui 'AutoRefresh').Tag | Should Be 'BtnDone'; (El $ui 'AutoInfo').Text | Should Not Match 'Press Refresh'
+        $ctx.Now = 'boom'; Click $ui 'AutoRefresh'; (El $ui 'AutoRefresh').Tag | Should Be 'BtnCall'
+    }
+    It 'closes an open line with a click on its head, not with one in its details or on its button' {
+        $ui = New-AutoUi (New-List) $null; $ui.Window.WindowStartupLocation = 'Manual'; $ui.Window.Left = -6000; $ui.Window.ShowActivated = $false; $ui.Window.ShowInTaskbar = $false; $ui.Window.Show()
+        try {
+            $l = El $ui 'AutoListOpen'; $l.SelectedIndex = 0; $ui.Window.UpdateLayout(); $row = $l.ItemContainerGenerator.ContainerFromIndex(0)
+            function Find($In, [scriptblock]$What) { $q = New-Object Collections.Queue; $q.Enqueue($In); while ($q.Count) { $x = $q.Dequeue(); if (& $What $x) { return $x }; for ($i = 0; $i -lt [Windows.Media.VisualTreeHelper]::GetChildrenCount($x); $i++) { $q.Enqueue([Windows.Media.VisualTreeHelper]::GetChild($x, $i)) } } }
+            function Press($On) { $e = New-Object Windows.Input.MouseButtonEventArgs ([Windows.Input.Mouse]::PrimaryDevice), 0, 'Left'; $e.RoutedEvent = [Windows.Input.Mouse]::PreviewMouseDownEvent; $On.RaiseEvent($e); return $e.Handled }
+            $box = Find $row { param($x) $x -is [Windows.Controls.TextBox] }; $btn = Find $row { param($x) $x -is [Windows.Controls.Button] }; $label = Find $row { param($x) $x -is [Windows.Controls.TextBlock] -and $x.Text -eq 'Signature' }; $name = Find $row { param($x) $x -is [Windows.Controls.TextBlock] -and $x.Text -eq 'fresh' }
+            foreach ($x in $box, $btn, $label) { [void](Press $x); $l.SelectedIndex | Should Be 0 }
+            Press $name | Should Be $true; $l.SelectedIndex | Should Be -1
+            Press $name | Should Be $false          # closed: the list opens it as always
+        } finally { $ui.Window.Close() }
+    }
     It 'opens the recording from the red dot, which is no longer among the tabs' {
         $ui = New-Ui (New-Data); $ui.Backend['RecordList'] = { param($a) @() }; (El $ui 'NavRecord').IsChecked = $true
         (El $ui 'PageRecord').Visibility | Should Be 'Visible'; (El $ui 'NavHome').IsChecked | Should Be $false

@@ -1895,7 +1895,7 @@ Considered and rejected: a `FileSystemWatcher` (its events come on another threa
 *Version 1.3.2* (`src/Autostart.psm1`, `src/Core/Autostart.cs`, page **Autostart**). Malware that stays needs an entry that starts it. The page shows them all, newest on top (the lists: D81).
 
 * **A saved list at once, a fresh look in the background.** Reading the entries takes seconds, checking some 300 signatures several more when Windows has not cached them. The page opens with `data\autostart.json`; if
-  that is older than 5 minutes, a look runs in its own runspace and the page shows how far it is. **Refresh** does the same. The signatures are checked by several threads (half the cores, at most 8, low priority).
+  that is older than 5 minutes, a look runs in its own runspace and the page shows how far it is. **Refresh** does the same. Until a look has succeeded since the window was opened, the time and the button are amber: what is on the screen is the past. The signatures are checked by several threads (half the cores, at most 8, low priority).
 * **The date is noted, not read.** Windows does not store when an entry was made, only when its whole registry key last changed. So `rediscover.ps1` looks at every logon and once a day and notes new entries. An entry that is
   new since the last look gets the time its key changed if that fits, else the time of the look. The date of the file does not count then: its maker can set it. Only the first look estimates (the older of key and file;
   for a task or a file in a Startup folder the date of that file).

@@ -203,7 +203,7 @@
       <DockPanel x:Name="PageAutostart" Visibility="Collapsed">
         <StackPanel DockPanel.Dock="Top" Margin="32,22,32,0">
           <DockPanel>
-            <Button x:Name="AutoRefresh" DockPanel.Dock="Right" Style="{DynamicResource Btn}" VerticalAlignment="Top" Margin="20,2,0,0" MinWidth="104" Content="Refresh"/>
+            <Button x:Name="AutoRefresh" DockPanel.Dock="Right" Style="{DynamicResource BtnCall}" VerticalAlignment="Top" Margin="20,2,0,0" MinWidth="104" Content="Refresh"/>
             <Border DockPanel.Dock="Right" Width="230" VerticalAlignment="Top" Margin="20,2,0,0"><Grid>
               <TextBox x:Name="AutoSearch" Style="{DynamicResource Input}" FontSize="13.5" FontWeight="Normal" MaxLength="100" AutomationProperties.Name="Search in the list"/>
               <TextBlock x:Name="AutoSearchHint" Text="Search" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="23,0,0,1" IsHitTestVisible="False"/>

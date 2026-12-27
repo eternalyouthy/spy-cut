@@ -64,7 +64,7 @@ function New-STRestoreWindow {
         Working = $false; Busy = $false; CloseAfter = $false; Sheet = $null; Reply = 'no'; Frame = $null; Poll = $null; Job = $null
         Shell = $null; Starting = $null; Local = $false; FocusBefore = $null
         RecFile = $null; Rec = $null; RecTimer = $null; RecGuard = $null; RecShown = $null; RecEnding = $false; Recordings = $null; Newest = ''; Unseen = $false
-        Auto = $null; AutoRows = @(); AutoOf = $null; AutoJob = $null; AutoShell = $null; AutoTimer = $null; AutoSort = 'Since'; AutoDown = $true; AutoWindows = $false; AutoError = ''; AutoLook = $null; AutoNow = $null; AutoPick = $null; AutoSorted = $false; AutoDays = 0
+        Auto = $null; AutoRows = @(); AutoOf = $null; AutoJob = $null; AutoShell = $null; AutoTimer = $null; AutoSort = 'Since'; AutoDown = $true; AutoWindows = $false; AutoError = ''; AutoLook = $null; AutoNow = $null; AutoPick = $null; AutoSorted = $false; AutoDays = 0; AutoDone = $false; AutoBlink = $false
         Watch = $null; Refresh = $null; Stamp = ''; Age = [Diagnostics.Stopwatch]::StartNew()
     }
     if ($Start) { Start-Background }
@@ -844,6 +844,7 @@ function Initialize-Autostart {
     foreach ($x in $script:AutoGroups) { $l = "AutoList$x"
         (Get-El $l).AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{ param($s, $e) if ($e.OriginalSource.DataContext -is [SpyCut.Core.AutoRow]) { $e.Handled = $true; Open-AutoMenu $e.OriginalSource.DataContext $e.OriginalSource } })
         (Get-El $l).add_PreviewMouseRightButtonUp({ param($s, $e) if ($e.OriginalSource -is [Windows.FrameworkElement] -and $e.OriginalSource.DataContext -is [SpyCut.Core.AutoRow]) { $e.Handled = $true; Open-AutoMenu $e.OriginalSource.DataContext } })
+        (Get-El $l).add_PreviewMouseLeftButtonDown({ param($s, $e) if (Test-AutoFold $e.OriginalSource) { $s.SelectedItem = $null; $e.Handled = $true } })
     }
     (Get-El 'QuarantineList').AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{ param($s, $e) $r = $e.OriginalSource.DataContext; if ($r -is [STFileRow]) { $e.Handled = $true; $script:W.AutoPick = $r; Invoke-Safely { Invoke-PutBack $script:W.AutoPick } } })
     foreach ($d in 'Know', 'Folder', 'Freeze', 'End', 'Off', 'Delete') { $b = Get-El "AutoDo$d"; $b.Tag = $d; $b.add_Click({ param($s, $e) $script:W.Job = $s.Tag; (Get-El 'AutoMenu').IsOpen = $false; Invoke-Safely { Invoke-AutoAction ([string]$script:W.Job) } }) }
@@ -861,6 +862,15 @@ function Initialize-Autostart {
         if ($e.Key -eq 'Escape') { (Get-El 'AutoDaysMenu').IsOpen = $false; $e.Handled = $true }
         elseif ($e.Key -eq 'Return' -and (Get-El 'AutoDaysInput').IsKeyboardFocusWithin) { $e.Handled = $true; if ((Get-El 'AutoDaysOk').IsEnabled) { Set-AutoDays (Get-El 'AutoDaysInput').Text } } })
     Update-Autostart
+}
+
+function Test-AutoFold($From) {
+    <# Does a click here close the open line? Only on its head: in the details below, text is marked, and the button has its own menu. #>
+    for ($x = $From; $x; $x = $(if ($x -is [Windows.Media.Visual]) { [Windows.Media.VisualTreeHelper]::GetParent($x) } else { [Windows.LogicalTreeHelper]::GetParent($x) })) {
+        if ($x -is [Windows.Controls.Primitives.ButtonBase] -or $x -is [Windows.Controls.Primitives.TextBoxBase] -or ($x -is [Windows.FrameworkElement] -and $x.Name -eq 'More')) { return $false }
+        if ($x -is [Windows.Controls.ListBoxItem]) { return [bool]$x.IsSelected }
+    }
+    return $false
 }
 
 function Get-AutoDays { if ($script:W.AutoDays -ge 1) { return $script:W.AutoDays }; return 1 }
@@ -966,7 +976,7 @@ function Start-AutoCheck {
     <# In a runspace of its own: it takes seconds, and turning the network back on must not wait for it. #>
     if ($script:W.AutoJob) { return }
     $script:W.AutoError = ''
-    if ($script:W.Backend.ContainsKey('Autostart')) { try { $script:W.Auto = @(Invoke-AutoWork 'Autostart')[0] } catch { $script:W.AutoError = $_.Exception.Message }; Update-Autostart; return }
+    if ($script:W.Backend.ContainsKey('Autostart')) { try { $script:W.Auto = @(Invoke-AutoWork 'Autostart')[0]; $script:W.AutoDone = $true } catch { $script:W.AutoError = $_.Exception.Message }; Update-Autostart; return }
     try {
         if (-not $script:W.AutoShell) { $script:W.AutoShell = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace(); $script:W.AutoShell.Open() }
         $ps = [PowerShell]::Create(); $ps.Runspace = $script:W.AutoShell
@@ -991,7 +1001,7 @@ function Step-AutoCheck {
     if (-not $j.Async.IsCompleted) { Update-AutoInfo; return }
     $script:W.AutoTimer.Stop(); $script:W.AutoJob = $null
     (Get-El 'AutoRun').RenderTransform.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $null)
-    try { $r = @(Receive-Pipeline $j.Shell $j.Async)[-1]; if (-not $r) { throw 'no list' }; $script:W.Auto = $r }
+    try { $r = @(Receive-Pipeline $j.Shell $j.Async)[-1]; if (-not $r) { throw 'no list' }; $script:W.Auto = $r; $script:W.AutoDone = $true }
     catch { $script:W.AutoError = $_.Exception.Message; Write-STLog WARN "autostart: check failed: $($_.Exception.Message)" }
     Update-Autostart
 }
@@ -999,15 +1009,22 @@ function Step-AutoCheck {
 function Format-Minute([string]$Utc) { $s = Format-Local $Utc; if ($s -match '^\d{4}-\d\d-\d\d \d\d:\d\d') { return $Matches[0] }; return '' }
 
 function Update-AutoInfo {
-    <# The line under the title, the bar and the button. #>
-    $on = [bool]$script:W.AutoJob; $l = $script:W.Auto
+    <# The line under the title, the bar and the button. Until a look has been made since the window was opened, they ask for one. #>
+    $on = [bool]$script:W.AutoJob; $l = $script:W.Auto; $done = $script:W.AutoDone -and -not $script:W.AutoError
     $last = if ($l) { "Last checked $(Format-Minute $l.utc)." } else { '' }
     (Get-El 'AutoInfo').Text = if ($on) {
         $b = [SpyCut.Core.SignatureBatch]::Current
         "$(if ($b) { "Checking signatures: $($b.Done) of $($b.Total)." } else { 'Looking for what starts by itself...' }) $last".Trim()
     } elseif ($script:W.AutoError) { "The check failed: $(ConvertTo-STDisplayText $script:W.AutoError 200) $last".Trim() }
-    elseif ($l) { "$last SpyCut also checks at every sign-in and once a day." } else { 'Not checked yet.' }
-    Set-Colour (Get-El 'AutoInfo') ([Windows.Controls.TextBlock]::ForegroundProperty) $(if ($script:W.AutoError -and -not $on) { 'Warn' } else { 'Muted' })
+    elseif ($l -and $done) { "$last SpyCut also checks at every sign-in and once a day." } elseif ($l) { "$last Press Refresh to see what has changed since then." } else { 'Not checked yet. Press Refresh.' }
+    Set-Colour (Get-El 'AutoInfo') ([Windows.Controls.TextBlock]::ForegroundProperty) $(if ($done) { 'Muted' } else { 'Warn' })
+    $b = Get-El 'AutoRefresh'; $look = if ($done) { 'BtnDone' } else { 'BtnCall' }
+    if ($b.Tag -ne $look) { $b.Tag = $look; Set-Look $b $look }
+    if ($on -ne $script:W.AutoBlink) {          # the line blinks while the look is running
+        $script:W.AutoBlink = $on; $a = $null
+        if ($on -and (Test-Animated)) { $a = New-Object Windows.Media.Animation.DoubleAnimation 1, 0.35, ([Windows.Duration][TimeSpan]::FromMilliseconds(550)); $a.AutoReverse = $true; $a.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever }
+        (Get-El 'AutoInfo').BeginAnimation([Windows.UIElement]::OpacityProperty, $a)
+    }
     (Get-El 'AutoBar').Visibility = if ($on) { 'Visible' } else { 'Hidden' }
     (Get-El 'AutoRefresh').IsEnabled = -not $on
     (Get-El 'AutoRefresh').Content = if ($on) { 'Checking...' } else { 'Refresh' }
