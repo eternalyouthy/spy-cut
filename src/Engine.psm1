@@ -34,6 +34,8 @@ function New-STFilter {
         $p = $f.AddPrincipal($key, 'app', $a.id, $name, [string[]]@($a.signers))
         if ([string](Get-Prop $a 'category' '') -like 'browser-*') { $f.MarkBrowser($p) }
         foreach ($pat in @($a.executables.patterns)) { if ($pat) { $f.AddPattern($p, [string]$pat) } }
+        # The app installed where the catalog does not look: known by the name of its program and its signature (D86).
+        foreach ($n in @(@(Get-Prop $a 'browserImages' @()) + @(@($a.executables.patterns) | Where-Object { $_ } | ForEach-Object { ([string]$_ -split '\\')[-1] }))) { if ($n) { $f.AddName($p, [string]$n) } }
         # Readers trusted for this app's data only (catalog "readers", e.g. NVIDIA's tools reading Steam).
         foreach ($r in @(Get-Prop $a 'readers' @())) {
             if (-not $r -or -not (Get-Prop $r 'id')) { continue }

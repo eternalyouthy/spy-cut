@@ -148,6 +148,25 @@ Describe 'Pump in learning mode' {
         $pump.Process((New-Ev $db "$TestDrive\u\backup.exe" 999974))
         $it = Next-Item; $it.Type | Should Be 'alert'; $it.Message | Should Match 'never learned'
     }
+    It 'records an installed, signed program whose file was gone right after, and stops any other' {
+        # Yandex Browser reading its own short-lived "Tab Lifetime", taken for a renamed store.
+        $f.AddDirTarget("$TestDrive\t", 'files', [string[]]@('Local State'), $owner, 'app|1', 'Local State')
+        $pump.Process((New-Ev "$TestDrive\t\Tab Lifetime" "$sys\PING.EXE" 999981))
+        $it = Next-Item; $it.Type | Should Be 'candidate'; $it.Decision.Gone | Should Be $true
+        $pump.Process((New-Ev "$TestDrive\t\Tab Lifetime" "$sys\WindowsPowerShell\v1.0\powershell.exe" 999982))
+        (Next-Item).Type | Should Be 'alert'                                                        # signed and installed, too
+        $pump.Process((New-Ev "$TestDrive\t\Tab Lifetime" "$TestDrive\u\unsigned.exe" 999983))
+        $it = Next-Item; $it.Type | Should Be 'alert'; $it.Message | Should Match 'gone right after.*not signed'
+        # validly signed, but in a folder where every program can write
+        $x = "$TestDrive\u\agent.exe"; New-File $x 'agent'; Set-Cached $f $x 'Valid' 'Contoso Ltd' $true
+        $pump.Process((New-Ev "$TestDrive\t\Tab Lifetime" $x 999984))
+        $it = Next-Item; $it.Type | Should Be 'alert'; $it.Message | Should Match 'every program can write'
+        $pump.Process((New-Ev $db $x 999985)); (Next-Item).Type | Should Be 'candidate'            # reading the store by its own name: as before
+        # a real disguise is never excused: there is a file, and it is a credential store
+        New-File "$TestDrive\t\x.tmp" '{"os_crypt":{"encrypted_key":"QUJD"}}'
+        $pump.Process((New-Ev "$TestDrive\t\x.tmp" "$sys\PING.EXE" 999986))
+        $it = Next-Item; $it.Type | Should Be 'alert'; $it.Decision.Learnable | Should Be $false
+    }
     It 'suspends an unknown live reader while its signature is checked, and lets a signed one go on' {
         $ping = Start-Process -FilePath "$sys\PING.EXE" -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
         try {

@@ -8,6 +8,10 @@ One section per version. GitHub Actions copies it into the release of that versi
   once a day and when you sign in. If it recorded nothing, it switches at once and tells you. Before, it stayed in learning mode until you thought of it.
 * It still trusts nothing without you. A program you did not decide about, your backup for example, is stopped after the switch; the list stays open for review.
 * If your learning time ran out before this update, the two days start with the first message.
+* **Fixed: Yandex Browser installed in Program Files was stopped** and the network cut, because SpyCut knew it only in the folder of the user. It is recognised in Program Files now.
+* An app in a folder SpyCut does not know is recognised by the name of its program and its publisher, if only administrators can change that folder. This covers all browsers with a known publisher, and Telegram.
+* Learning mode no longer stops an installed, signed program because a file it read was gone a moment later. It is recorded like any other. PowerShell and similar tools are still stopped.
+* The report names the file that was really read. Before, it could name a protected file of the same folder instead.
 
 ## 1.3.4
 

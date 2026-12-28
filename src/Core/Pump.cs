@@ -478,13 +478,17 @@ namespace SpyCut.Core
 
         // ---------------------------------------------------------------- learning mode
         /// <summary>Why this reader is no candidate; null = it is one. Looks the version resource up once per file version.</summary>
-        static string LearnVeto(string image, SigInfo sig)
+        static string LearnVeto(string image, SigInfo sig, Decision d)
         {
             if (sig != null && sig.OriginalName == null)
             {
                 sig.OriginalName = Policy.OriginalNameOf(image) ?? "";
             }
-            return Policy.LearnVeto(image, sig, sig != null ? sig.OriginalName : null);
+            string veto = Policy.LearnVeto(image, sig, sig != null ? sig.OriginalName : null);
+            // Programs create and delete files in their data folder all day, so a file that is gone proves nothing. But it may have
+            // been a renamed store: only an installed program gets the benefit of the doubt.
+            if (veto == null && d.Gone && sig.UserWritable) return "and the program is in a folder where every program can write";
+            return veto;
         }
 
         void Learn(RawEvent e, Decision d)
@@ -498,7 +502,7 @@ namespace SpyCut.Core
                 StartVerify(e, d);       // suspended until the signature is known
                 return;
             }
-            string veto = LearnVeto(d.Image, sig);
+            string veto = LearnVeto(d.Image, sig, d);
             if (veto == null) Candidate(e, d, sig);
             else Alert("alert", e, d, false, d.Reason + " (" + veto + ")");
         }
@@ -507,7 +511,7 @@ namespace SpyCut.Core
         {
             Interlocked.Increment(ref Candidates);
             int count = 1;
-            string k = d.Image + "|" + d.Target.AppKey + "|" + d.Target.Items;
+            string k = d.Image + "|" + d.Target.AppKey + "|" + d.Target.Items + (d.Gone ? "|gone" : "");
             lock (_candSeen)
             {
                 Seen s;
@@ -777,7 +781,7 @@ namespace SpyCut.Core
                     {
                         // Learning mode, unknown program, signature now known: a candidate goes on, anything else is
                         // handed to the responder still suspended.
-                        string veto = LearnVeto(img, ls);
+                        string veto = LearnVeto(img, ls, d2);
                         if (veto == null)
                         {
                             Interlocked.Increment(ref Verified);

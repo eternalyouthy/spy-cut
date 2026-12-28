@@ -76,6 +76,7 @@ D49 (when one app may read another app's data).
 * [D56](#d56--learning-mode-as-built-and-a-length-the-user-chooses) Learning mode as built, and a length the user chooses
 * [D43](#d43--rediscovery-keeps-the-system-readers-readers-trusted-for-one-app-only) Rediscovery keeps the system readers; readers trusted for one app only
 * [D85](#d85-learning-mode-ends-by-itself) Learning mode ends by itself
+* [D86](#d86-an-app-in-a-folder-the-catalog-does-not-know) An app in a folder the catalog does not know
 * [D44](#d44--learning-mode-a-supervised-baseline-never-a-blind-one) Learning mode: a supervised baseline, never a blind one
 * [D37](#d37--low-severity-reads-are-grouped-per-program-app-not-per-process) Low-severity reads are grouped per (program, app), not per process
 * [D48](#d48--reports-about-windows-programs-and-script-hosts-point-at-what-used-them) Reports about Windows programs and script hosts point at what used them
@@ -1993,6 +1994,20 @@ People forget a program that works quietly. Then learning mode stays for good, a
 * **Then Armed, decided or not.** Nothing recorded is trusted by itself: a stealer could be among it. The price is that a forgotten backup program is stopped and cuts the network. The messages say so, and the list can still be reviewed afterwards.
 * **Only while somebody is logged on**, so that the message reaches a person. Otherwise the watcher tries again 10 minutes later.
 * **Limits:** the period and the two days are calendar time, also while the PC is off. A program that runs less often than the period is not seen and is stopped at its first read.
+
+## D86: An app in a folder the catalog does not know
+
+*Version 1.3.5* (`TargetFilter.MatchProcess`, `Pump.LearnVeto`, `Get-STReadText`). Changes D53 and D56 for files that are gone.
+
+A user reported Yandex Browser as a false alarm, in learning mode. The catalog knew it only in the folder of the user; it was installed in Program Files. Its data was found and armed, the browser itself was a stranger. An ordinary read would have been recorded only. But it read a file of its own that was gone a moment later, which counted as a renamed store.
+
+* **The catalog** has both Program Files folders now, and the entry of the installation. That entry is not confirmed on a real install, and one written by a user counts only inside that user's profile (D7), so the folders matter more.
+* **Known by name and publisher.** A program with a file name of the app counts as the app wherever only administrators can change the file and its folder, if a publisher the catalog names for this app signed it. Whoever can put a file there can also put it into the folder the catalog knows. The names are `browserImages` and the exact file names among the `executables`.
+  A program of the same name from another publisher is an unknown program, as before. An app without a publisher in the catalog is never recognised this way.
+* **Still armed if the program is not found.** Rejected: leaving such data alone. A browser that was uninstalled leaves its passwords behind. The note of the discovery now says what happens; before, it promised a check that did not exist for unknown folders.
+* **A file that was gone is no proof.** Learning mode treats it as a read under its own name, but only for a signed program in a folder that only administrators can change. Script hosts and copy tools stay excluded. A hard link, an exchanged file or a credential store under another name still gets the full response. Armed mode did not change.
+* **The verdict names the file that was read**, and for one without a protected name also what it may have been. "Tab Lifetime" alone would sound harmless even if it was a renamed `Login Data`.
+* **Limit:** an app in an unknown folder that every program can write to, often one on a second drive, is still stopped in Armed mode. There a signature is not enough: a malicious DLL could lie next to the genuine program. The same goes for apps whose catalog entry has only patterns like `*.exe` (Discord, Signal, most wallets).
 
 ## Open items
 

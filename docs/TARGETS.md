@@ -37,7 +37,7 @@ redirection works) or per machine:
 | `uninstall` | no | regex on the Uninstall `DisplayName`; `InstallLocation`/`DisplayIcon` folders are added |
 | `package` | no | MSIX package name; its install folder is added |
 | `signers` | yes, may be empty | expected Authenticode signer names (certificate CN) |
-| `browserImages` | browsers | process image names, used by the browser-launch sensor (v1.1) |
+| `browserImages` | browsers | process image names, used by the browser-launch sensor (v1.1) and to recognise the browser in a folder that is not listed (signed by one of `signers`, writable by administrators only) |
 | `readers` | no | other vendors' tools that read **this app's** data by design: `{id, name, executables, signers}` (see Readers) |
 | `unverifiableAt` | no | places where a legitimate reader of this data is unsigned **and** in a folder the user can change (Git for Windows, installed for one user). If one exists, the app is not armed (`unverifiable`): arming would stop that program |
 | `verified` | no | `false` = paths, save modes or signers not yet confirmed on a real install |

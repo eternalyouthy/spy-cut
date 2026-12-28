@@ -91,9 +91,16 @@ namespace SpyCut.Core
         /// <summary>
         /// Alert only: an unknown program read known data under its own name. Learning mode may record it as a
         /// candidate instead, if its signature allows (Policy.LearnVeto). Never set for a disguised read, for a
-        /// catalog app reading another app's data, or for a whitelisted path with the wrong signature.
+        /// catalog app reading another app's data, or for a whitelisted path with the wrong signature. A file that
+        /// was only gone too soon (Gone) is no proof of a disguise: set, but the pump asks for more than a signature.
         /// </summary>
         public bool Learnable;
+        /// <summary>The file read is in an armed folder, but has no protected name: Target.Items is what it may have been, not what was read.</summary>
+        public bool OtherName;
+        /// <summary>OtherName, and nobody could look into the file: it was gone by then.</summary>
+        public bool Gone;
+        /// <summary>OtherName, and the file holds a private key: an ordinary read, SSH keys may have any name.</summary>
+        public bool Key;
         /// <summary>Set by the browser sensors: what they found.</summary>
         public BrowserFinding Browser;
     }
@@ -225,6 +232,9 @@ namespace SpyCut.Core
         readonly Dictionary<string, List<DirRule>> _filesDirs = new Dictionary<string, List<DirRule>>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, List<DirRule>> _allDirs = new Dictionary<string, List<DirRule>>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>File names of the programs of an app ("browser.exe"), for an app installed in a folder the catalog does not know.</summary>
+        readonly Dictionary<string, List<int>> _names = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+
         readonly Dictionary<string, int[]> _procCache = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
         readonly object _procLock = new object();
 
@@ -258,6 +268,20 @@ namespace SpyCut.Core
         {
             var p = GetPrincipal(principal);
             if (p != null && p.Kind == "app") p.Browser = true;
+        }
+
+        /// <summary>
+        /// App principals: a file name of the app's own programs. One with that name counts as the app in any folder that only
+        /// administrators can change, if the app names its signers and one of them signed it (see MatchProcess).
+        /// </summary>
+        public void AddName(int principal, string leaf)
+        {
+            var p = GetPrincipal(principal);
+            if (p == null || p.Kind != "app" || p.Signers.Length == 0 || string.IsNullOrEmpty(leaf) || leaf.IndexOfAny(new[] { '*', '?', '\\' }) >= 0) return;
+            if (Policy.RunsAnything(leaf, null)) return;
+            List<int> l;
+            if (!_names.TryGetValue(leaf, out l)) _names[leaf] = l = new List<int>();
+            if (!l.Contains(principal)) l.Add(principal);
         }
 
         /// <summary>User whitelist: trust this exact version (timestamp + size, and the hash if known) of an unsigned image.</summary>
@@ -428,8 +452,29 @@ namespace SpyCut.Core
             return p.Kind == "appReader" && string.Equals(p.AppId, o.AppId, StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>Principals whose executable patterns match the image path (cached per path).</summary>
+        /// <summary>Is the image writable by normal users? Replaceable for tests.</summary>
+        public Func<string, bool> UserWritable = Acl.IsUserWritable;
+
+        /// <summary>
+        /// Principals the image may belong to: by its path, or, if no app is known there, by its name (AddName). As with a
+        /// path, the caller still has to check the signature.
+        /// </summary>
         public int[] MatchProcess(string image)
+        {
+            var res = MatchPath(image);
+            List<int> named;
+            if (_names.Count == 0 || string.IsNullOrEmpty(image) || !_names.TryGetValue(image.Substring(image.LastIndexOf('\\') + 1), out named)) return res;
+            foreach (int id in res) if (_principals[id].Kind == "app") return res;
+            // Not cached: who may write there can change. Another publisher's program of that name is just an unknown program.
+            if (UserWritable(image)) return res;
+            var sig = Cache.GetFresh(image);
+            var l = new List<int>(res);
+            foreach (int id in named) if (!l.Contains(id) && (sig == null || (sig.Status == "Valid" && !sig.UserWritable && SigCache.IsTrusted(sig, _principals[id])))) l.Add(id);
+            return l.ToArray();
+        }
+
+        /// <summary>Principals whose executable patterns match the image path (cached per path).</summary>
+        int[] MatchPath(string image)
         {
             if (string.IsNullOrEmpty(image)) return new int[0];
             int[] res;
@@ -523,7 +568,7 @@ namespace SpyCut.Core
                 int links = e.Look.Links; string what = e.Look.What; bool swapped = e.Look.Swapped;
                 bool key = what == ContentProbe.PrivateKey;          // may have any name there, so it is an ordinary read
                 if (links == 1 && what == null && !swapped) { d.Verdict = Verdict.Drop; d.Reason = "not a sensitive file in an armed folder"; return d; }
-                d.Target = folder;
+                d.Target = folder; d.OtherName = true; d.Key = key; d.Gone = links < 1;
                 disguised = key ? null
                           : links > 1 ? "read a file with " + links + " names in an armed folder (a hard link to a protected file?)"
                           : swapped ? "read a file in an armed folder that was exchanged for a harmless one right after, together with a protected file (a renamed file, put back after use?)"
@@ -585,7 +630,7 @@ namespace SpyCut.Core
             d.Reason = disguised != null ? disguised : d.Target == null
                 ? "an audited file was read through a name that is not in the target list (hardlink, alias or another tool's SACL)"
                 : (string.IsNullOrEmpty(d.Image) ? "process image unknown" : "process is not whitelisted for this data");
-            if (disguised == null && d.Target != null && !string.IsNullOrEmpty(d.Image))
+            if ((disguised == null || d.Gone) && d.Target != null && !string.IsNullOrEmpty(d.Image))
             {
                 d.Learnable = true;
                 foreach (int id in procs) if (_principals[id].Kind == "app") d.Learnable = false;

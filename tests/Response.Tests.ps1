@@ -1164,3 +1164,23 @@ Describe 'Backlog replay after a restart of the watcher' {
     Reset-STIncidents
     Set-STInstallRootOverride $null
 }
+
+Describe 'Get-STReadText: the verdict names the file that was read' {
+    function Read-Text([string]$Items, [string]$Object, [hashtable]$Is = @{}) {
+        $t = New-Object SpyCut.Core.TargetHit; $t.AppName = 'Yandex Browser'; $t.Items = $Items
+        $d = New-Object SpyCut.Core.Decision; $d.Target = $t; foreach ($k in $Is.Keys) { $d.$k = $Is[$k] }
+        return & (Get-Module Response) { param($t, $d, $o) Get-STReadText -Target $t -Decision $d -Object $o } $t $d $Object
+    }
+    It 'a file that was gone is called by its own name, with what it may have been' {
+        $x = Read-Text 'Local State' 'C:\u\User Data\Tab Lifetime' @{ OtherName = $true; Gone = $true }
+        $x | Should Match "'Tab Lifetime' in the folder of Local State"; $x | Should Match 'may have been a renamed file'
+    }
+    It 'a disguised file and a private key' {
+        Read-Text 'Local State' 'C:\u\x.tmp' @{ OtherName = $true } | Should Match "'x.tmp'.*not protected"
+        Read-Text 'private key' 'C:\u\.ssh\work' @{ OtherName = $true; Key = $true } | Should Be "Yandex Browser: 'work' (a private key)"
+    }
+    It 'a protected file: its item, or the file itself where the target stands for several' {
+        Read-Text 'MetaMask' 'C:\u\w\000003.log' | Should Be 'Yandex Browser: MetaMask'
+        Read-Text 'logins.json, logins-backup.json' 'C:\u\p\logins.json' | Should Be 'Yandex Browser: logins.json'
+    }
+}

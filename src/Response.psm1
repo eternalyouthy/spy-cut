@@ -314,6 +314,24 @@ function Join-STLateResponse {
     return $true
 }
 
+function Get-STReadText {
+    <#
+        What was read, for the verdict: the app, and the file itself where the target stands for several. A file without a
+        protected name is called by the name it had, with what it may have been: neither alone would be the truth.
+    #>
+    param([Parameter(Mandatory)]$Target, $Decision, [string]$Object)
+    $leaf = ($Object -split '\\')[-1]
+    $items = [string]$Target.Items
+    if (-not $leaf) { return "$($Target.AppName): $items" }
+    if ($Decision -and (Get-Prop $Decision 'OtherName' $false)) {
+        if ($Decision.Key) { return "$($Target.AppName): '$leaf' (a private key)" }
+        $why = if ($Decision.Gone) { 'it was gone right after, so it may have been a renamed file' } else { 'under a name that is not protected, maybe to hide the read' }
+        return "$($Target.AppName): '$leaf' in the folder of $items ($why)"
+    }
+    if ($items -match ', ') { return "$($Target.AppName): $leaf" }
+    return "$($Target.AppName): $items"
+}
+
 function Add-STIncidentItem {
     <# Adds a pump item (alert / crossapp / verify-failed / relaunch) to its incident. Returns the incident; .isNew on first event. #>
     param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)][string]$Mode, [switch]$NoReportFile)
@@ -372,8 +390,8 @@ function Add-STIncidentItem {
     $inc.lastUtc = ConvertTo-STIso $e.TimeUtc
     if (-not $listed -and @($inc.events).Count -lt $script:MaxEventsPerIncident) { $inc.events = @($inc.events) + $evt }
     if (-not $isRelaunch) {
-        $tgt = if ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
-        if (@($inc.targets) -notcontains $tgt) { $inc.targets = @($inc.targets) + $tgt }
+        $tgt = if ($t -and $Item.Type -in 'alert', 'crossapp', 'verify-failed') { Get-STReadText -Target $t -Decision $d -Object $obj } elseif ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
+        if (@($inc.targets) -notcontains $tgt -and @($inc.targets).Count -lt $script:MaxEventsPerIncident) { $inc.targets = @($inc.targets) + $tgt }
         # Catalog ids of the apps whose data was read: a false positive is trusted for these only (D56).
         $ids = @(Get-Prop $inc 'appIds' @())
         if ($t -and $t.AppId -and $ids -notcontains $t.AppId) { $inc | Add-Member -NotePropertyName appIds -NotePropertyValue @($ids + [string]$t.AppId) -Force }

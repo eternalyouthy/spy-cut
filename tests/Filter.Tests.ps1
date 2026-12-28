@@ -226,6 +226,11 @@ Describe 'TargetFilter.Evaluate' {
         $d = $f.Evaluate((New-Ev $x "$TestDrive\other\stealer.exe"))
         [string]$d.Verdict | Should Be 'Alert'; $d.Reason | Should Match 'gone right after'
     }
+    It 'says which file was read, and that it was gone, without calling it a protected one' {
+        $d = $f.Evaluate((New-Ev "$ud\Tab Lifetime" "$TestDrive\other\stealer.exe"))
+        [string]$d.Verdict | Should Be 'Alert'; $d.OtherName | Should Be $true; $d.Gone | Should Be $true; $d.Learnable | Should Be $true
+        $d = $f.Evaluate((New-Ev "$ud\Local State" "$TestDrive\other\stealer.exe")); $d.OtherName | Should Be $false; $d.Gone | Should Be $false
+    }
     It 'alerts on a file that was exchanged for a harmless one before anyone could look' {
         $x = "$ud\x.tmp"; New-File $x 'harmless'
         $old = $f.LastChange; $e = New-Ev $x "$TestDrive\other\stealer.exe"; $e.Live = $true
@@ -598,5 +603,47 @@ Describe 'CacheWarmer roots' {
             "$TestDrive\w\Chrome\*.exe", "$TestDrive\w\Missing\*.exe"))
         @($r).Count | Should Be 1
         $r[0] | Should Be "$TestDrive\w\Chrome"
+    }
+}
+
+Describe 'An app installed in a folder the catalog does not know' {
+    # Yandex Browser in Program Files, seen for real: its data was armed, the browser itself was a stranger and was killed.
+    $ud = "$TestDrive\y\User Data"; $exe = "$TestDrive\odd\browser.exe"
+    New-File "$ud\Local State"; New-File $exe 'browser'; New-File "$TestDrive\chrome\Login Data"
+    function New-F([string]$Status, [string]$Signer, [bool]$UW, [string[]]$Signers = @('YANDEX LLC')) {
+        $g = New-Object SpyCut.Core.TargetFilter
+        $y = $g.AddPrincipal('yandex|S-1', 'app', 'yandex', 'Yandex Browser', $Signers); $g.MarkBrowser($y); $g.AddPattern($y, "$TestDrive\known\*.exe"); $g.AddName($y, 'browser.exe')
+        $g.AddDirTarget($ud, 'files', [string[]]@('Local State'), $y, 'yandex|S-1', 'Local State')
+        $c = $g.AddPrincipal('chrome|S-1', 'app', 'chrome', 'Google Chrome', [string[]]@('Google LLC')); $g.MarkBrowser($c)
+        $g.AddFileTarget("$TestDrive\chrome\Login Data", $c, 'chrome|S-1', 'Login Data')
+        $script:uw = $UW; $g.UserWritable = [Func[string, bool]] { param($p) $script:uw }
+        if ($Status) { Set-Cached $g $exe $Status $Signer $UW }
+        return $g
+    }
+    It 'is that app if its publisher signed it and only administrators can write there' {
+        $g = New-F 'Valid' 'YANDEX LLC' $false
+        [string]$g.Evaluate((New-Ev "$ud\Local State" $exe)).Verdict | Should Be 'Allowed'
+        [string]$g.Evaluate((New-Ev "$ud\Tab Lifetime" $exe)).Verdict | Should Be 'Drop'                          # its own file, gone again
+        [string]$g.Evaluate((New-Ev "$TestDrive\chrome\Login Data" $exe)).Verdict | Should Be 'CrossApp'         # and no more than that app
+    }
+    It 'waits for the signature first' {
+        [string](New-F '' '' $false).Evaluate((New-Ev "$ud\Local State" $exe)).Verdict | Should Be 'NeedsVerify'
+    }
+    It 'is a stranger in a folder where every program can write, without a check, whatever the signature' {
+        [string](New-F 'Valid' 'YANDEX LLC' $true).Evaluate((New-Ev "$ud\Local State" $exe)).Verdict | Should Be 'Alert'
+        [string](New-F '' '' $true).Evaluate((New-Ev "$ud\Local State" $exe)).Verdict | Should Be 'Alert'
+    }
+    It 'is a stranger with another publisher, no signature, another name, or if the app names no publisher' {
+        $d = (New-F 'Valid' 'Evil Ltd' $false).Evaluate((New-Ev "$ud\Local State" $exe)); [string]$d.Verdict | Should Be 'Alert'; $d.Learnable | Should Be $true
+        [string](New-F 'NotSigned' $null $false).Evaluate((New-Ev "$ud\Local State" $exe)).Verdict | Should Be 'Alert'
+        [string](New-F 'NotSigned' $null $false @()).Evaluate((New-Ev "$ud\Local State" $exe)).Verdict | Should Be 'Alert'
+        New-File "$TestDrive\odd\other.exe" 'o'; $g = New-F '' '' $false; Set-Cached $g "$TestDrive\odd\other.exe" 'Valid' 'YANDEX LLC' $false
+        [string]$g.Evaluate((New-Ev "$ud\Local State" "$TestDrive\odd\other.exe")).Verdict | Should Be 'Alert'
+    }
+    It 'never goes by the name of a script host or a pattern' {
+        $g = New-Object SpyCut.Core.TargetFilter; $p = $g.AddPrincipal('a|1', 'app', 'a', 'A', [string[]]@('Microsoft Corporation')); $g.UserWritable = [Func[string, bool]] { param($x) $false }
+        foreach ($n in 'pwsh.exe', 'ssh.exe', '*.exe', 'a.exe') { $g.AddName($p, $n) }
+        $g.MatchProcess("$TestDrive\z\pwsh.exe").Count | Should Be 0; $g.MatchProcess("$TestDrive\z\ssh.exe").Count | Should Be 0
+        $g.MatchProcess("$TestDrive\z\b.exe").Count | Should Be 0; $g.MatchProcess("$TestDrive\z\a.exe").Count | Should Be 1
     }
 }

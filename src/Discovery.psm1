@@ -763,7 +763,10 @@ function Invoke-STDiscovery {
                 $rec.executables.found = Resolve-STExecutables -Patterns $pats -Signers @($app.signers) -SigCache $SigCache -Verifier $Verifier -WritableTest $WritableTest
                 $found = @($rec.executables.found)
                 if ($found.Count -eq 0) {
-                    $aw.Add('no executables found yet; the watcher will verify the app on first access (suspend -> verify -> resume)')
+                    # Its data is protected all the same: a browser that was uninstalled leaves its passwords behind.
+                    $aw.Add("its program was not found in the usual folders. The data is protected all the same. " + $(if (@($app.signers).Count -gt 0) {
+                        "In a folder that only administrators can change, SpyCut recognises the program by its name and its publisher ($(@($app.signers) -join ', ')); in any other folder" } else { 'In another folder' }) +
+                        " Armed mode would stop it when it reads its own data")
                 } elseif ($Verifier) {
                     $trusted = @($found | Where-Object { $_.trust -eq 'signature' -or $_.trust -eq 'path' })
                     $odd = @($found | Where-Object { $_.trust -eq 'unexpected-signer' } | ForEach-Object { $_.signer } | Select-Object -Unique)

@@ -317,6 +317,30 @@ Describe 'Invoke-STDiscovery on a synthetic machine' {
         $tdEsc = [regex]::Escape(($TestDrive -replace '\\', '\\'))
         foreach ($m2 in [regex]::Matches($json, '"[A-Za-z]:\\\\[^"]*"')) { $m2.Value | Should Match $tdEsc }
     }
+    It 'knows Yandex Browser in Program Files, and says so if it finds only the data of a browser' {
+        $yd = "$($f.LocalAppData)\Yandex\YandexBrowser\User Data"; New-File "$yd\Local State"; New-File "$yd\Default\Preferences"; New-File "$yd\Default\Login Data"
+        $find = { param($h) (Invoke-STDiscovery -Catalog $cat -Machine $m -Users @($u) -Hints $h -SigCache @{} -Verifier $stubVerifier -WritableTest { param($p) $false } -NoSearch).apps | Where-Object { $_.id -eq 'yandex' } }
+        $y = & $find $noHints
+        $y.status | Should Be 'ready'; @($y.targets).Count | Should BeGreaterThan 0                # the data stays protected
+        @($y.warnings | Where-Object { $_ -match 'not found in the usual folders' -and $_ -match 'YANDEX LLC' }).Count | Should Be 1
+        foreach ($pf in $m.ProgramFiles, $m.ProgramFilesX86) {
+            $x = "$pf\Yandex\YandexBrowser\Application\browser.exe"; New-File $x 'SIGNED:YANDEX LLC'
+            $y = & $find $noHints; @($y.executables.found | Where-Object { $_.path -eq $x -and $_.trust -eq 'signature' }).Count | Should Be 1
+            @($y.warnings | Where-Object { $_ -match 'usual folders' }).Count | Should Be 0
+            Remove-Item -LiteralPath $x
+        }
+        # by the entry of its installation for all users, wherever that is
+        New-File "$TestDrive\m\prog\ya\browser.exe" 'SIGNED:YANDEX LLC'
+        $un = { param($n) @{ Machine = @{ Uninstall = @([pscustomobject]@{ DisplayName = $n; InstallLocation = "$TestDrive\m\prog\ya"; DisplayIcon = ''; Scope = 'machine' }); AppPaths = @{}; RegRoots = @{} }; Users = @{}; Packages = @{} } }
+        foreach ($n in 'Yandex', 'Yandex Browser', "$([char]0x42F)$([char]0x43D)$([char]0x434)$([char]0x435)$([char]0x43A)$([char]0x441)") { @((& $find (& $un $n)).executables.found).Count | Should Be 1 }
+        @((& $find (& $un 'Yandex.Disk')).executables.found).Count | Should Be 0
+    }
+    It 'every browser of the catalog has a program name and, if signed, a known place in Program Files or an installation entry' {
+        foreach ($b in @($cat.apps | Where-Object { $_.category -like 'browser-*' })) {
+            @($b.browserImages).Count | Should BeGreaterThan 0
+            [bool](@($b.executables -match '^\{ProgramFiles').Count -or $b.PSObject.Properties['uninstall'] -or $b.PSObject.Properties['appPaths']) | Should Be $true
+        }
+    }
     It 'lets a user-hive hint widen the whitelist only inside the profile and only for per-user apps' {
         # A user writes HKCU App Paths: chrome.exe -> a folder outside the profile with a Google-signed tool,
         # and msedge.exe -> a folder with a Microsoft-signed shell (Edge installs per machine only).

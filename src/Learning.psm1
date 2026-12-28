@@ -157,18 +157,19 @@ function Add-STLearningItem {
     $name = $null
     try { $v = if (Test-STLocalPath ([string]$d.Image)) { [Diagnostics.FileVersionInfo]::GetVersionInfo($d.Image) }; $name = if ($v.FileDescription) { $v.FileDescription } else { $v.ProductName } } catch { }
     if ($name) { $name = ConvertTo-STDisplayText ([string]$name).Trim() 120 }
+    $what = if ($d.Gone) { 'a file that was gone right after' } else { [string]$d.Target.Items }
     $parent = if ($Item.Snapshot) { [string]$Item.Snapshot.ParentImage } else { '' }
     $new = Invoke-STLocked {
         $l = Read-STLearning
         if (-not $l) { $l = New-STLearning }
         $r = Add-STLearningCandidate -Learning $l -Image $d.Image -Signer $s.Signer -Name $name -UserWritable ([bool]$s.UserWritable) -AppId $d.Target.AppId `
-                -AppName ($d.Target.AppName -replace '\s*\([^()]*\)$', '') -Items $d.Target.Items -Parent $parent -Count $Item.Count -Utc $Item.Event.TimeUtc
+                -AppName ($d.Target.AppName -replace '\s*\([^()]*\)$', '') -Items $what -Parent $parent -Count $Item.Count -Utc $Item.Event.TimeUtc
         Save-STLearning $l
         $r
     }
     if (-not $new) { return $null }
     if ($new -eq 'full') { return "the list of learned programs is full ($($script:MaxCandidates)): $($d.Image) (signed by $($s.Signer)) and any further program are not stopped, but not recorded either. Review the list (Restore window) to make room" }
-    return "$(if ($new -eq 'program') { 'new candidate' } else { 'known candidate reads another app' }): $($d.Image) (signed by $($s.Signer)) read $($d.Target.AppName): $($d.Target.Items); recorded, not stopped"
+    return "$(if ($new -eq 'program') { 'new candidate' } else { 'known candidate reads another app' }): $($d.Image) (signed by $($s.Signer)) read $($d.Target.AppName): $what; recorded, not stopped"
 }
 
 # ------------------------------------------------------------------ review timing
