@@ -6,8 +6,8 @@
     A stealer running as administrator could read \\.\C: directly and find the files by itself. No file is opened then, so
     there is no event 4663 and SpyCut does not see it. Before anything is built against that, this answers two questions:
 
-      1. Does the event source Microsoft-Windows-Kernel-File show such access at all? The probe tests that first: it opens the
-         system drive and the first disk for reading, reads 4 KB of each into memory and throws them away. If the source does
+      1. Does the event source Microsoft-Windows-Kernel-File show such access at all? The probe tests that first: it opens
+         a drive (the system drive first) and the first disk for reading, reads 4 KB of each into memory and throws them away. If the source does
          not show it, the probe says so and ends at once.
       2. Which programs do it on a normal PC, how often, and who signed them?
 
@@ -80,13 +80,18 @@ try {
 
     # Question 1: is it visible at all?
     $seen = 0
-    foreach ($t in @{ Kind = 'volume'; Device = '\\.\' + $env:SystemDrive; Text = 'the system drive' }, @{ Kind = 'disk'; Device = '\\.\PhysicalDrive0'; Text = 'the first disk' }) {
+    # A driver may refuse this for one drive (seen on C: only), so the next one is tried.
+    $drives = @($env:SystemDrive) + @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' } | ForEach-Object { $_.Name.TrimEnd('\') } | Where-Object { $_ -ne $env:SystemDrive })
+    foreach ($t in @{ Kind = 'volume'; Devices = $drives; Text = 'a drive' }, @{ Kind = 'disk'; Devices = @('PhysicalDrive0'); Text = 'a whole disk' }) {
         $err = $null
-        try { [void][SpyCutTools.RawDiskProbe]::Read($t.Device) } catch { $err = $_.Exception.GetBaseException().Message }
+        foreach ($d in $t.Devices) {
+            try { [void][SpyCutTools.RawDiskProbe]::Read("\\.\$d"); $err = $null; break }
+            catch { $err = $_.Exception.GetBaseException().Message; Write-Host "  Windows refused to read $d directly: $err" }
+        }
         if (-not $trace.Settle(5000)) { Start-Sleep -Seconds 2 }
         $o = $log.Own($t.Kind)
-        $state = if ($err) { "could not be tested: $err" } elseif ($o -and $o.ReadOpens) { $seen++; 'visible (opening and reading)' } elseif ($o) { 'only the opening is visible, not the reading' } else { 'NOT visible' }
-        Write-Host "  Test: reading $($t.Text) directly is $state"
+        $state = if ($err) { "NOT TESTED" } elseif ($o -and $o.ReadOpens) { $seen++; 'visible (opening and reading)' } elseif ($o) { 'only the opening is visible, not the reading' } else { 'NOT visible' }
+        Write-Host "  Test: reading $($t.Text) ($d) directly: $state"
     }
     if (-not $seen) {
         Write-Host 'NOT VISIBLE: this event source does not show direct reads, so it is no use for a sensor.' -ForegroundColor Yellow

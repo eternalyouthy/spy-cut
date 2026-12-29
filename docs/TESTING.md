@@ -371,11 +371,18 @@ which programs do it on a normal PC. It blocks and changes nothing, and works ne
 powershell -ExecutionPolicy Bypass -File .\tools\Measure-RawDisk.ps1 -Minutes 10
 ```
 
-The first two lines are a test: the probe reads 4 KB of the system drive and of the first disk itself. `NOT VISIBLE` (exit code 1) means the
+The first two lines are a test: the probe reads 4 KB of a drive and of the first disk itself. `NOT VISIBLE` (exit code 1) means the
 source is no use for a sensor. In the table, `Read` counts; `Opened` alone is mostly a question for the size of the drive. A drive that a program
 had opened before the start is not seen.
 
-Result: not measured yet.
+Result on one Windows 11 PC (December 2026), so only a first impression:
+
+* The source shows both, direct reads of a drive and of a whole disk.
+* 10 minutes of normal use: 4 programs opened a drive as a whole (232 times), all from Microsoft or Windows itself. **None of them read from it.**
+* A shorter run (36 seconds), with `defrag C: /A` started meanwhile: 10 opens with reads, all by parts of Windows.
+* Cost of watching: about 11,000 events per second, 1.7 % of one processor core, no events lost.
+* Not covered: backup programs, disk tools and antivirus scans from other makers. They are the likely false alarms.
+* On that PC Windows refused direct reads of the system drive (error 50), but not of the disk it lies on. The cause is not known.
 
 ## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
