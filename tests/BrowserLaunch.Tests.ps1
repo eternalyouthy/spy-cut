@@ -333,6 +333,27 @@ Describe 'Reports about browsers' {
         Test-STBrowserBoxDue $i | Should Be $true
         Format-STIncidentText $i | Should Match 'importing from Chrome'
     }
+    It 'shows none for a file that was gone right after either, but one for a disguised store' {
+        # Seen for real: Firefox read a short-lived file next to Chrome's "Local State".
+        $gone = { param($Id) $x = New-Low 'X:\ud\Tab Lifetime' $Id; $x.Decision.Target.Items = 'Local State'; $x.Decision.OtherName = $true; $x.Decision.Gone = $true; $x }
+        Reset-STIncidents
+        $i = Add-STIncidentItem -Item (& $gone 511) -Mode Test
+        Test-STBrowserBoxDue $i | Should Be $false
+        $t = Format-STIncidentText $i; $t | Should Match 'could not look into it'; $t | Should Not Match 'It opened no passwords'; $t | Should Match 'Tab Lifetime'
+        Test-STBrowserBoxDue ($i | ConvertTo-Json -Depth 12 | ConvertFrom-Json) | Should Be $false              # read again after a restart of the watcher
+        # many of them do not crowd out the read that matters
+        & (Get-Module Response) { $script:keepMax = $script:MaxEventsPerIncident; $script:MaxEventsPerIncident = 3 }
+        try {
+            1..4 | ForEach-Object { $i = Add-STIncidentItem -Item (& $gone 511) -Mode Test }
+            @($i.events).Count | Should Be 3; Test-STBrowserBoxDue $i | Should Be $false
+            1..2 | ForEach-Object { $i = Add-STIncidentItem -Item (New-Low 'X:\ud\Default\Login Data' 511) -Mode Test }
+            @($i.events).Count | Should Be 4; Test-STBrowserBoxDue $i | Should Be $true
+        } finally { & (Get-Module Response) { $script:MaxEventsPerIncident = $script:keepMax } }
+        # there was a file to look into, and it held a credential store
+        Reset-STIncidents
+        $x = New-Low 'X:\ud2\x.tmp' 512; $x.Decision.Target.AppKey = "brave|$sid"; $x.Decision.Target.AppName = 'Brave'; $x.Decision.OtherName = $true
+        Test-STBrowserBoxDue (Add-STIncidentItem -Item $x -Mode Test) | Should Be $true
+    }
     It 'does not let a finding anybody can forge use up the message box of a real one' {
         $mk = { param($Level, $Id) $i = New-Low 'X:\ud\Local State' $Id; $i.Type = 'browser-key'; $i.Decision.Browser = New-Object SpyCut.Core.BrowserFinding; $i.Decision.Browser.Level = $Level; $i }
         $key = { param($i) & (Get-Module Response) { param($x) Get-STLowKey $x } $i }

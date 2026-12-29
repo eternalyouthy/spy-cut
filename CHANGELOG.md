@@ -9,6 +9,7 @@ One section per version. GitHub Actions copies it into the release of that versi
 * **Program Files and the Windows folder protect no new malware any more.** A program you once allowed to run as administrator can put itself there. An unsigned program that appeared there in the last 30 days is now stopped as a loader and moved
   to quarantine like one from your own folders. Parts of Windows, Store apps and signed programs are never moved.
 * If this hits a program you trust, **False positive** in the SpyCut window puts it back.
+* **No message box any more when a browser reads a short-lived file of another browser**, as Firefox does with Chrome. The report is still written, and the box still comes when passwords or cookies are read.
 
 ## 1.3.5
 

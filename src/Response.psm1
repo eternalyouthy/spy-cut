@@ -344,7 +344,7 @@ function Add-STIncidentItem {
     $evt = [pscustomobject][ordered]@{
         timeUtc = ConvertTo-STIso $e.TimeUtc; recordId = $e.RecordId; type = $Item.Type
         pid = $(if ($isRelaunch -or $Item.Type -eq 'session-copy') { $e.NewProcessId } else { $e.ProcessId }); object = $obj; app = $(if ($t) { $t.AppName } else { $null }); items = $(if ($t) { $t.Items } else { $null })
-        reason = $Item.Message; live = $e.Live
+        reason = $Item.Message; live = $e.Live; gone = [bool]($d -and $d.Gone)
     }
 
     $inc = $script:Incidents[$key]
@@ -388,7 +388,9 @@ function Add-STIncidentItem {
     if ($sev -eq 'high' -and $inc.severity -ne 'high') { $inc.severity = 'high'; $inc.kind = $Item.Type; $inc.dirty = $true }
     if (-not $listed) { $inc.eventCount++ }
     $inc.lastUtc = ConvertTo-STIso $e.TimeUtc
-    if (-not $listed -and @($inc.events).Count -lt $script:MaxEventsPerIncident) { $inc.events = @($inc.events) + $evt }
+    # A full list still takes the first read that calls for a message box: harmless ones must not crowd it out.
+    $room = @($inc.events).Count -lt $script:MaxEventsPerIncident -or ($inc.kind -eq 'crossapp' -and -not (Test-STQuietRead $evt) -and -not (Test-STBrowserBoxDue $inc))
+    if (-not $listed -and $room) { $inc.events = @($inc.events) + $evt }
     if (-not $isRelaunch) {
         $tgt = if ($t -and $Item.Type -in 'alert', 'crossapp', 'verify-failed') { Get-STReadText -Target $t -Decision $d -Object $obj } elseif ($t) { "$($t.AppName): $($t.Items)" } else { "unlisted audited file: $($evt.object)" }
         if (@($inc.targets) -notcontains $tgt -and @($inc.targets).Count -lt $script:MaxEventsPerIncident) { $inc.targets = @($inc.targets) + $tgt }
@@ -424,18 +426,24 @@ function Add-STRelatedIncident {
     }
 }
 
+function Test-STQuietRead {
+    <# A read by a known browser that says nothing about passwords: "Local State", or a file without a protected name that was gone right after. #>
+    param([Parameter(Mandatory)]$Event)
+    return (-not [string]$Event.object) -or ([string]$Event.object) -match '\\Local State$' -or [bool](Get-Prop $Event 'gone' $false)
+}
+
 function Test-STBrowserBoxDue {
     <#
         Does a low-severity incident deserve a message box? Not when a known browser only looked into another browser's
         "Local State": that happens by itself whenever a browser starts with a fresh profile, and no password or cookie is in
-        it. Nor when a browser sensor asked for a quiet report.
+        it. Nor for a short-lived file next to it (D67), nor when a browser sensor asked for a quiet report.
     #>
     param([Parameter(Mandatory)]$Incident)
     if ($Incident.severity -ne 'low') { return $true }
     $b = Get-Prop $Incident 'browser'
     if ($b) { return [string]$b.level -ne 'Quiet' }
     if ($Incident.kind -ne 'crossapp') { return $true }
-    return [bool]@(@($Incident.events) | Where-Object { [string]$_.object -and ([string]$_.object) -notmatch '\\Local State$' }).Count
+    return [bool]@(@($Incident.events) | Where-Object { $_ -and -not (Test-STQuietRead $_) }).Count
 }
 
 function Get-STPlannedActions {
@@ -966,6 +974,11 @@ function Format-STIncidentText {
         & $L '   Nothing was stopped. If you did this yourself (a developer tool, browser automation), all is well: with'
         & $L '   install.ps1 -DeveloperMode SpyCut no longer reports it. If you know nothing about it, close the browser,'
         & $L '   run a Microsoft Defender Offline scan and find out what the program named above is.'
+    } elseif ($i.severity -eq 'low' -and -not (Test-STBrowserBoxDue $i) -and @(@($i.events) | Where-Object { $_ -and (Get-Prop $_ 'gone' $false) }).Count) {
+        & $L '   Most likely nothing. A known, signed browser read a file in the folder of another browser that was gone right'
+        & $L '   after. Browsers create and delete such files all the time, but SpyCut could not look into it any more. No'
+        & $L '   file with passwords or cookies was read under its own name.'
+        & $L "   What started it is shown above under 'Parent'."
     } elseif ($i.severity -eq 'low' -and -not (Test-STBrowserBoxDue $i)) {
         & $L '   Nothing. A known, signed browser looked into the settings file of another browser ("Local State"), as'
         & $L '   browsers do on their first start to see what they could import. It opened no passwords and no cookies.'

@@ -1648,6 +1648,9 @@ debug their own browser profile at work: that becomes a report at most, and a po
 Edge reads Chrome's `Local State` at times without importing anything. That is still reported (low severity), but the message box comes only
 when passwords or cookies are read as well. A box about nothing teaches people to click boxes away.
 
+*Version 1.3.6:* the same goes for a file in the other browser's folder that was gone right after the read (Firefox next to Chrome's `Local State`). It may have been a renamed store, so the report says that SpyCut could not look into it. That is
+acceptable only because the reader is a known, signed browser; for any other program nothing changes. A credential store found under another name still brings the box, and so does a read of passwords or cookies after any number of quiet ones.
+
 ## D68: An icon next to the clock that cannot be closed
 
 *Implemented in 1.1* (`src/Tray/Tray.cs`, `src/Tray.psm1`, `src/Core/TrayKeeper.cs`). It shows at a glance whether SpyCut works, and one click
