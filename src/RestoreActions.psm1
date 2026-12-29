@@ -157,7 +157,7 @@ function Get-STFalsePositiveCase {
         try { $sha = (Get-FileHash -LiteralPath $probe -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }
         $tool = Test-STRunsAnything -Image $Alert.image -File $probe
         $sig = [SpyCut.Core.Authenticode]::Verify($probe); $status = [string]$sig.Status; $signer = $sig.SignerName
-        if (-not ($q -and $q.inQuarantine)) { $uw = [SpyCut.Core.Acl]::IsUserWritable($probe) }      # quarantined files came from a user-writable folder (D24)
+        if (-not ($q -and $q.inQuarantine)) { $uw = [SpyCut.Core.Acl]::IsUserWritable($probe) }      # in quarantine: as strict as for a user-writable folder (D24, D87)
     }
     # A browser started or used by Windows itself (Explorer, Task Scheduler): trusting that would trust every start.
     if ([string]$Alert.kind -like 'browser-*' -and [SpyCut.Core.Policy]::IsUnder([string]$Alert.image, [Environment]::GetFolderPath('Windows'))) { $tool = $true }

@@ -442,6 +442,8 @@ and, if it qualifies (D22), its parent.
 
 ## D22 — Killing a parent: barriers and the start-time check
 
+*Changed by D87: the walk looks through script hosts, and a new file in a folder for administrators counts like a user-writable one.*
+
 A parent is killed only if **all** of these hold:
 
 * it is unsigned or invalidly signed;
@@ -479,6 +481,8 @@ a reboot too. Any restore clears it.
   box.
 
 ## D24 — Auto-quarantine in Armed mode, on by default
+
+*Changed by D87: also new files under the Windows and Program Files folders.*
 
 *Status: there is no move at the next reboot; the watchdog retries the move instead (D34).*
 
@@ -2008,6 +2012,26 @@ A user reported Yandex Browser as a false alarm, in learning mode. The catalog k
 * **A file that was gone is no proof.** Learning mode treats it as a read under its own name, but only for a signed program in a folder that only administrators can change. Script hosts and copy tools stay excluded. A hard link, an exchanged file or a credential store under another name still gets the full response. Armed mode did not change.
 * **The verdict names the file that was read**, and for one without a protected name also what it may have been. "Tab Lifetime" alone would sound harmless even if it was a renamed `Login Data`.
 * **Limit:** an app in an unknown folder that every program can write to, often one on a second drive, is still stopped in Armed mode. There a signature is not enough: a malicious DLL could lie next to the genuine program. The same goes for apps whose catalog entry has only patterns like `*.exe` (Discord, Signal, most wallets).
+
+## D87: The loader behind PowerShell, and new programs in folders for administrators
+
+*Version 1.3.6* (`Responder.AncestorCandidates`, `Responder.RunAncestors`, `NewFile`). Changes D22 and D24.
+
+Both rules assumed that malware runs without administrator rights. Many people click "Yes" when a crack or a fake installer asks.
+
+* **Looking through script hosts.** With `loader.exe -> powershell.exe -> robocopy.exe`, the thief was robocopy and its parent a program of Windows, so the walk ended there. The network was cut, but the loader lived and could go on
+  after the restore. The walk now passes script hosts and copy tools (`Policy.RunsAnything`) and `conhost.exe`. A host in between is never judged by itself: it is stopped together with a suspect above it, and left alone if there is none.
+  It does not count for `MaxAncestorKill`. The walk still ends at every other program: Explorer, services, the task scheduler, a signed terminal.
+* **Not on the relaunch list:** a signed host that was stopped this way. Its command line can be a plain `cmd.exe`, and then the user's next one would be stopped. Its script goes to quarantine like that of a thief (D66).
+* **Also when the thief has gone already.** `cmd /c copy` ends before SpyCut can answer. The parents then come from the process-creation events, also through a host that has ended. A gone program that is no script host ends the walk.
+* **New in a folder for administrators.** Program Files and Windows spoke for every file in them. Now they do not speak for a file created there in the last 30 days: such an unsigned program is stopped as a loader, and quarantined. Programs that have been there for longer stay as
+  protected as before, since many honest tools are unsigned.
+* **Never new:** files that belong to Windows (owner TrustedInstaller; an update makes all of them new), Store apps, SpyCut's own folder, and script hosts and copy tools (a freshly installed 7-Zip is the user's, whoever misused it).
+* **The price:** a freshly installed, unsigned program that reads protected data, a backup tool for example, is not only stopped but moved away. "False positive" puts it back. An unsigned terminal or automation tool in a user-writable folder is taken for the loader if
+  a script started from it reads protected data.
+* **Limits:** the creation date can be forged. Siblings (D50) are still only looked for in user-writable folders. A signed loader is not stopped.
+* Rejected: judging every unsigned program in Program Files like a new one (too many honest ones); stopping the script host even without a suspect above it (that is the user's own window).
+* **The end-to-end test** would have shown SpyCut the CI runner as the loader. `Start-Detached.ps1` cuts that link.
 
 ## Open items
 

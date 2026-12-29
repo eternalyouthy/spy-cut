@@ -128,6 +128,7 @@ namespace SpyCut.Core
         public int Depth;
         public bool Frozen;
         public bool Killed;
+        public bool Host;                 // parent that is a script host or copy tool: judged by who started it (D87)
         public void Dispose() { if (Handle != IntPtr.Zero) { Proc.Close(Handle); Handle = IntPtr.Zero; } }
     }
 
@@ -733,6 +734,39 @@ namespace SpyCut.Core
                 if (((int)r.FileSystemRights & WriteMask) != 0) return true;
             }
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Folders only administrators can change speak for a program that has been there for a while, not for one that has
+    /// just appeared: many thieves are started with administrator rights and put themselves into Program Files or Windows. (D87)
+    /// </summary>
+    public static class NewFile
+    {
+        public const int Days = 30;
+        const string TrustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+        /// <summary>A date in the future is no proof of age either.</summary>
+        public static bool IsRecent(DateTime createdUtc, DateTime nowUtc) { return createdUtc.Year > 1601 && (nowUtc - createdUtc).TotalDays < Days; }
+
+        /// <summary>
+        /// Did this program appear lately? Never true for files Windows installed (an update makes all of them new), for
+        /// Store apps, whose files are often not signed one by one, for SpyCut's own folder, and for script hosts and copy
+        /// tools (a new 7-Zip or Git is the user's, whoever misused it). False if it cannot be told.
+        /// </summary>
+        public static bool IsNew(string path)
+        {
+            try
+            {
+                if (Policy.RunsAnything(path, null)) return false;
+                var f = AnyFile.Facts(path);
+                if (!f.Exists || f.IsDirectory || !IsRecent(f.CreatedUtc, DateTime.UtcNow)) return false;
+                if (Policy.IsUnder(path, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps"))) return false;
+                if (Policy.IsUnder(path, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SpyCut"))) return false;
+                var owner = File.GetAccessControl(path, AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                return owner != null && owner.Value != TrustedInstaller;
+            }
+            catch { return false; }
         }
     }
 

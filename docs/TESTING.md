@@ -40,6 +40,8 @@ It refuses to run if SpyCut is installed. What it does:
 * restores the network through the Restore window's code, then tests the false-positive
   path (restore from quarantine, pinned whitelist, the program then runs untouched);
 * a loader + worker pair that restart each other: both are stopped together;
+* a loader that lets `powershell.exe` and `cmd.exe` do the reading, and one in Program Files that lets a quick `cmd.exe` do it:
+  the loader is stopped and quarantined (D87). The test cuts its own link to the CI runner first (`Start-Detached.ps1`), or the runner would count as the loader;
 * a temporary per-user scheduled task: the report names it, Task Scheduler is left alone, a
   renamed copy started by a second task is caught as a relaunch (size + SHA-256), and the
   next run cannot start the quarantined file;

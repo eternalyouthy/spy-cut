@@ -67,6 +67,8 @@ not replace it.
     Chromium and Gecko forks), an unsigned program in its install folder is trusted by path.
     A stealer running as administrator could drop a copy there. Apps with a known signer
     (Chrome, Edge, Firefox, Telegram, ...) never trust an unsigned file, wherever it lives.
+  * **A loader with a false date.** Whether a program in Program Files or the Windows folder is new is judged by the date its file was created. Malware running as
+    administrator can change that date. It is still killed when it reads your data itself, but then not quarantined, and not found as the loader of another program.
   * **DLL side-loading:** a signed program in a user-writable folder that loads a malicious
     DLL is killed, but not quarantined (only unsigned files are).
   * **What you accept in the learning review may read that app's data** from then on, no matter who starts it. SpyCut never offers script hosts, copy
@@ -378,9 +380,11 @@ Test mode SpyCut only writes the report and shows the message box; the report sa
    handles it holds, never by PID, and checks each process's start time to rule out PID
    reuse.
 2. **Kill** the frozen set. Its parent is killed too only if it is unsigned, lives in a
-   user-writable folder, started before the child, and is not a system process such as
+   user-writable folder or [appeared in the last 30 days](DECISIONS.md), started before the child, and is not a system process such as
    `explorer.exe` or `svchost.exe` (checked by path **and** Microsoft signature, never by
    name). `-MaxAncestorKill` sets how many levels (default 1, 0 = never).
+   Script hosts and copy tools in between (PowerShell, `cmd`, Python, `robocopy`, ...) do not hide the parent: SpyCut looks through them, and stops them
+   together with the program that started them. If you started PowerShell yourself, it is left alone.
    Other programs that the same loader started at about the same time are held, too, if they are unsigned and lie in a
    user-writable folder. They are killed if they were sending data, kept the processor busy or belong together
    with the thief (same program, same folder of its own, same download address); otherwise they go on, and the report names them.
@@ -392,7 +396,8 @@ Test mode SpyCut only writes the report and shows the message box; the report sa
    Persistence entries are reported, not deleted.
 5. **Quarantine** (`-NoQuarantine` turns it off): an unsigned image in a user-writable
    folder that is not whitelisted is moved to the quarantine folder, so nothing can start
-   it again. Signed programs are never quarantined.
+   it again. In Program Files and the Windows folder this applies only to programs that appeared there in the last 30 days.
+   Signed programs, parts of Windows and Store apps are never quarantined.
 6. **Report** for every logged-on user in their own folder `%ProgramData%\SpyCut\user-reports\<SID>`
    (they can read it, only SpyCut writes it), opened by the `SpyCut reports` shortcut on their
    Desktop, plus the full copy in `%ProgramData%\SpyCut\reports`;

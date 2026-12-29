@@ -4,6 +4,7 @@
 
     Eligible only if ALL hold: unsigned or invalidly signed, in a user-writable folder (ACL test, D2),
     not whitelisted, not an interpreter / system tool, not under %SystemRoot% or Program Files.
+    A program that appeared there in the last 30 days is eligible in those folders, too (NewFile, D87).
     A quarantined file is moved to %ProgramData%\SpyCut\quarantine\<sha256>.bin (SYSTEM +
     Administrators only, Deny Execute, owner Administrators), so no scheduled task, service, Run key or
     watchdog can start it again. The move goes through one handle (see QuarantineOps.MoveByHandle).
@@ -21,6 +22,7 @@ function Get-STImageFacts {
     $r = [SpyCut.Core.Authenticode]::Verify($Image)
     $f.SigStatus = [string]$r.Status; $f.Signer = $r.SignerName
     $f.UserWritable = [SpyCut.Core.Acl]::IsUserWritable($Image)
+    $f.Recent = [SpyCut.Core.NewFile]::IsNew($Image)
     # Whitelisted only if a matching principal actually trusts this file (path AND signer / pin), the same
     # rule the watcher applies. A path match alone (an unsigned file dropped into Telegram's folder) is not.
     $f.Whitelisted = $false

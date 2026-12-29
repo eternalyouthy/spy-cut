@@ -4,8 +4,8 @@
 //      check each start time (PID reuse), NtSuspendProcess children first;
 //   2. snapshot while frozen (command line, ancestry, user, session, TCP connections);
 //   3. kill through the held handles; lock the network down (pre-created firewall rules);
-//   4. decide about the parent (unsigned + user-writable + started earlier + not a barrier),
-//      kill or resume it; hotlist what was killed.
+//   4. decide about the parent (unsigned + user-writable or new + started earlier + not a barrier), looking through
+//      script hosts in between; kill or resume it; hotlist what was killed.
 // Test mode runs the same analysis and records what WOULD have been done.
 // Policy holds the pure decision rules (unit-tested with synthetic facts).
 
@@ -24,6 +24,7 @@ namespace SpyCut.Core
         public string SigStatus;          // Valid | NotSigned | Invalid | Error | null (unknown)
         public string Signer;
         public bool UserWritable;
+        public bool Recent;               // appeared lately (NewFile): a folder for administrators only does not speak for it
         public bool Whitelisted;          // matches a whitelisted app/reader pattern with a trusted signature
         public DateTime? CreatedUtc;
     }
@@ -186,7 +187,7 @@ namespace SpyCut.Core
             if (parent.CreatedUtc.Value >= childCreatedUtc.Value) return "parent started after the child (PID reused)";
             if (IsBarrier(parent, systemRoot)) return "barrier process (Microsoft-signed, under the Windows folder)";
             if (parent.Whitelisted) return "whitelisted application";
-            if (!parent.UserWritable) return "not in a user-writable folder";
+            if (!parent.UserWritable && !parent.Recent) return "not in a user-writable folder, and not new";
             if (parent.SigStatus == "Valid") return "validly signed";
             if (parent.SigStatus != "NotSigned" && parent.SigStatus != "Invalid") return "signature could not be checked";
             return null;
@@ -198,10 +199,10 @@ namespace SpyCut.Core
             if (f == null || string.IsNullOrEmpty(f.Image)) return "image unknown";
             if (f.SigStatus == "Valid") return "validly signed (signed files are never quarantined)";
             if (f.SigStatus != "NotSigned" && f.SigStatus != "Invalid") return "signature could not be checked";
-            if (!f.UserWritable) return "not in a user-writable folder";
+            if (!f.UserWritable && !f.Recent) return "not in a user-writable folder, and not new";
             if (f.Whitelisted) return "whitelisted";
             if (IsInterpreter(f.Image)) return "interpreter / system tool";
-            if (protectedRoots != null) foreach (var r in protectedRoots) if (IsUnder(f.Image, r)) return "under a system folder";
+            if (!f.Recent && protectedRoots != null) foreach (var r in protectedRoots) if (IsUnder(f.Image, r)) return "under a system folder, and not new";
             return null;
         }
 
@@ -286,7 +287,7 @@ namespace SpyCut.Core
     {
         public bool Armed;
         public bool KillAncestors = true;
-        public int MaxAncestorKill = 1;               // 0..3
+        public int MaxAncestorKill = 1;               // 0..3; script hosts in between do not count
         public int VerifyBudgetMs = 10000;
         public int MaxMembers = 64;
         public bool LockdownEnabled = true;
@@ -307,7 +308,7 @@ namespace SpyCut.Core
         readonly Func<TargetFilter> _filter;
         readonly string _systemRoot;
         readonly object _lock = new object();
-        public string[] ProtectedRoots = new string[0];   // %SystemRoot%, Program Files (quarantine never touches them)
+        public string[] ProtectedRoots = new string[0];   // %SystemRoot%, Program Files (quarantine takes only new files from there)
 
         public Responder(string systemRoot, ProcMap map, Hotlist hot, Func<TargetFilter> filter)
         {
@@ -411,14 +412,27 @@ namespace SpyCut.Core
                 r.Act(Armed ? "kill" : "would kill", pid + " " + expectedImage, false, "process already gone");
                 // Reading and leaving at once while another program of the same loader sends is the obvious way to be fast.
                 var others = known != null && SameImage(known.Image, expectedImage) ? HoldSiblings(r.Trigger, pid, known.Image, known.CreatedUtc, known.ParentPid, held) : null;
-                Note(null, others);
+                // So is having the work done by a tool that is gone at once ("cmd /c copy ..."): whoever started it is still there.
+                Held ghost = null; List<Held> loaders = null;
+                if (known != null && SameImage(known.Image, expectedImage) && known.CreatedUtc != DateTime.MinValue && known.CreatedUtc <= eventUtc.AddSeconds(2) && KillAncestors && MaxAncestorKill > 0)
+                {
+                    ghost = new Held { Pid = pid, Image = known.Image, CreatedUtc = known.CreatedUtc, ParentPid = known.ParentPid };
+                    try { loaders = AncestorCandidates(ghost, held); } catch (Exception ex) { r.Act("parents", null, false, ex.Message); }
+                    if (Armed && loaders != null) foreach (var a in loaders) Proc.Freeze(a);
+                }
+                Note(loaders, others);
                 try
                 {
                     LockdownStep(r);
                     if (Armed && !string.IsNullOrEmpty(expectedImage)) HotlistGone(r, expectedImage, known);
-                    if (others != null) JudgeSiblings(r, others);
+                    try { if (others != null) JudgeSiblings(r, others); } catch (Exception ex) { r.Act("siblings", null, false, ex.Message); }
+                    if (loaders != null) RunAncestors(r, ghost, loaders, held);
                 }
-                finally { if (others != null) Release(r, others); }
+                finally
+                {
+                    ThawRest(loaders);
+                    if (others != null) Release(r, others);
+                }
                 return;
             }
             held.Add(off);
@@ -429,7 +443,7 @@ namespace SpyCut.Core
             var desc = r.OffenderProtected ? new List<Held>() : Descendants(off, held);
 
             // ---- parent candidates (frozen with the tree; killed only if the rules allow, after verification)
-            var anc = (r.OffenderProtected || !KillAncestors || MaxAncestorKill <= 0) ? new List<Held>() : AncestorCandidates(off, r, held);
+            var anc = (r.OffenderProtected || !KillAncestors || MaxAncestorKill <= 0) ? new List<Held>() : AncestorCandidates(off, held);
 
             // ---- 1. freeze: children first (deepest first), then the offender, then parent candidates
             if (Armed && !r.OffenderProtected)
@@ -499,9 +513,14 @@ namespace SpyCut.Core
             }
             finally
             {
-                foreach (var a in anc) if (a.Frozen && !a.Killed && !Proc.HasExited(a)) Proc.Thaw(a);
+                ThawRest(anc);
                 if (sib != null) Release(r, sib);
             }
+        }
+
+        static void ThawRest(List<Held> parents)
+        {
+            if (parents != null) foreach (var a in parents) if (a.Frozen && !a.Killed && !Proc.HasExited(a)) Proc.Thaw(a);
         }
 
         readonly List<int> _noted = new List<int>();
@@ -531,42 +550,47 @@ namespace SpyCut.Core
             if (Forget != null && done.Count > 0) try { Forget(done); } catch { }
         }
 
+        /// <summary>
+        /// Judges the parents, from the thief upwards. A script host or copy tool in between is not judged by itself: it goes
+        /// with the loader that started it, and stays if there is none. (D87)
+        /// </summary>
         void RunAncestors(ResponseResult r, Held off, List<Held> anc, List<Held> held)
         {
-            int pid = off.Pid;
-            bool chain = r.Killed || !Armed;
+            bool chain = r.Killed || r.OffenderGone || !Armed;
             DateTime? childCreated = off.CreatedUtc;
             Held survivingParent = null;
-            for (int i = 0; i < anc.Count; i++)
+            var waiting = new List<KeyValuePair<Held, Member>>();      // hosts whose starter has not been judged yet
+            int level = 0;
+            foreach (var a in anc)
             {
-                var a = anc[i];
                 var sig = Signature(a.Image, VerifyBudgetMs);
                 var facts = new ImageFacts
                 {
-                    Image = a.Image, CreatedUtc = a.CreatedUtc, UserWritable = Acl.IsUserWritable(a.Image),
+                    Image = a.Image, CreatedUtc = a.CreatedUtc, UserWritable = Acl.IsUserWritable(a.Image), Recent = NewFile.IsNew(a.Image),
                     SigStatus = sig != null ? sig.Status : "Error", Signer = sig != null ? sig.Signer : null, Whitelisted = IsTrustedWhitelisted(a.Image)
                 };
                 string veto = chain ? Policy.AncestorVeto(facts, childCreated, _systemRoot) : "a lower level was not killed";
-                var m = AddMember(r, a, "ancestor", -(i + 1));
+                level++;
+                var m = AddMember(r, a, "ancestor", -level);
                 m.SigStatus = facts.SigStatus; m.Signer = facts.Signer;
-                if (veto == null && Armed)
+                childCreated = a.CreatedUtc;
+                if (veto != null && a.Host && chain) { waiting.Add(new KeyValuePair<Held, Member>(a, m)); continue; }
+                if (veto == null)
                 {
-                    bool k = Proc.Kill(a, 500); m.Killed = k; if (k) Kills++;
-                    r.Act("kill", a.Pid + " " + a.Image, k, "parent (level " + (i + 1) + "): unsigned, in a user-writable folder");
-                }
-                else if (veto == null)
-                {
-                    r.Act("would kill", a.Pid + " " + a.Image, true, "parent (level " + (i + 1) + "): unsigned, in a user-writable folder");
+                    StopParent(r, a, m, "parent (level " + level + "): unsigned, " + (facts.UserWritable ? "in a user-writable folder" : "new in a folder for administrators"));
+                    foreach (var w in waiting) StopParent(r, w.Key, w.Value, "ran in between: started by " + a.Pid + " " + a.Image);
                 }
                 else
                 {
-                    if (a.Frozen) Proc.Thaw(a);
-                    m.Note = veto; chain = false;
-                    if (survivingParent == null) survivingParent = a;
-                    r.Act("parent left alone", a.Pid + " " + a.Image, true, veto);
+                    chain = false;
+                    foreach (var w in waiting) LeaveParent(r, w.Key, w.Value, "script host or tool, and what started it is not a suspect");
+                    LeaveParent(r, a, m, veto);
+                    if (survivingParent == null) survivingParent = waiting.Count > 0 ? waiting[0].Key : a;
                 }
-                childCreated = a.CreatedUtc;
+                waiting.Clear();
             }
+            foreach (var w in waiting) LeaveParent(r, w.Key, w.Value, "script host or tool, and what started it is not a suspect");
+            if (survivingParent == null && waiting.Count > 0) survivingParent = waiting[0].Key;
             if (survivingParent == null)
             {
                 // Everything walked was killed (or nothing was walked): the survivor is the next one up.
@@ -582,15 +606,29 @@ namespace SpyCut.Core
 
             // ---- 5. hotlist what was killed (Armed only; nothing relaunches what was never killed)
             if (Armed && r.Killed) Hotlist(r, off, survivingParent);
+            // Not the hosts in between: their command line can be as plain as "cmd.exe", and that is anybody's.
             foreach (var m in r.Members) if (m.Role == "ancestor" && m.Killed)
             {
-                foreach (var a in anc) if (a.Pid == m.Pid) { Hotlist(r, a, survivingParent); break; }
+                foreach (var a in anc) if (a.Pid == m.Pid) { if (!a.Host || m.SigStatus != "Valid") Hotlist(r, a, survivingParent); break; }
             }
 
             // ---- final state of every member, read through its handle
             foreach (var m in r.Members)
                 foreach (var h in held)
                     if (h.Pid == m.Pid) { m.Frozen = h.Frozen; if (Armed) m.Killed = Proc.HasExited(h); break; }
+        }
+
+        void StopParent(ResponseResult r, Held a, Member m, string why)
+        {
+            if (Armed) { bool k = Proc.Kill(a, 500); m.Killed = k; if (k) Kills++; r.Act("kill", a.Pid + " " + a.Image, k, why); }
+            else r.Act("would kill", a.Pid + " " + a.Image, true, why);
+        }
+
+        static void LeaveParent(ResponseResult r, Held a, Member m, string why)
+        {
+            if (a.Frozen) Proc.Thaw(a);
+            m.Note = why;
+            r.Act("parent left alone", a.Pid + " " + a.Image, true, why);
         }
 
         void LockdownStep(ResponseResult r)
@@ -677,29 +715,48 @@ namespace SpyCut.Core
             return result;
         }
 
+        const int MaxParentSteps = 10;
+
         /// <summary>
-        /// Parents that MIGHT be killed (up to MaxAncestorKill levels): started before the child, in a
-        /// user-writable folder, not a whitelisted app. Barriers (Microsoft-signed under %SystemRoot%) are
-        /// never in user-writable folders, so the walk stops at them without touching them.
+        /// Parents that MIGHT be killed (up to MaxAncestorKill levels), nearest first: started before the child, not a
+        /// whitelisted app, in a user-writable folder or new in one for administrators. The walk looks through script hosts and
+        /// copy tools (loader -> powershell -> robocopy), also through one that has exited already, and takes them along
+        /// only if there is a suspect above them. It ends at every other program, so Explorer, services and the task
+        /// scheduler are never touched. (D22, D87)
         /// </summary>
-        List<Held> AncestorCandidates(Held off, ResponseResult r, List<Held> held)
+        List<Held> AncestorCandidates(Held off, List<Held> held)
         {
-            var list = new List<Held>();
-            Held cur = off;
-            for (int level = 1; level <= Math.Min(3, MaxAncestorKill); level++)
+            var list = new List<Held>(); var hosts = new List<Held>();
+            int pid = off.ParentPid; DateTime? child = off.CreatedUtc;
+            int level = 0, max = Math.Min(3, MaxAncestorKill);
+            for (int step = 0; step < MaxParentSteps && level < max && pid > 4 && child.HasValue; step++)
             {
-                if (cur.ParentPid <= 4) break;
-                var p = Proc.OpenHeld(cur.ParentPid);
-                if (p == null) break;
+                var p = Proc.OpenHeld(pid);
+                if (p != null && p.CreatedUtc.HasValue && p.CreatedUtc.Value >= child.Value) { p.Dispose(); p = null; }     // reused PID: the parent has gone
+                if (p == null)
+                {
+                    var gone = Map.Get(pid);
+                    if (gone == null || gone.CreatedUtc == DateTime.MinValue || gone.CreatedUtc > child.Value || !Policy.RunsAnything(gone.Image, null)) break;
+                    pid = gone.ParentPid; child = gone.CreatedUtc;
+                    continue;
+                }
                 held.Add(p);
-                if (string.IsNullOrEmpty(p.Image)) break;
-                if (!p.CreatedUtc.HasValue || !cur.CreatedUtc.HasValue || p.CreatedUtc.Value >= cur.CreatedUtc.Value) break;   // reused PID
-                if (Proc.IsProtected(p.Pid, p.Image, _systemRoot)) break;
-                if (Policy.IsUnder(p.Image, _systemRoot) && !Acl.IsUserWritable(p.Image)) break;       // Windows binary: barrier or not eligible
+                if (string.IsNullOrEmpty(p.Image) || !p.CreatedUtc.HasValue) break;
+                pid = p.ParentPid; child = p.CreatedUtc;
+                if (Proc.IsProtected(p.Pid, p.Image, _systemRoot))
+                {
+                    // "conhost.exe --headless evil": passes the trail on like a script host, but is never stopped.
+                    if (string.Equals(p.Image, System.IO.Path.Combine(_systemRoot ?? "", @"System32\conhost.exe"), StringComparison.OrdinalIgnoreCase)) continue;
+                    break;
+                }
                 if (IsTrustedWhitelisted(p.Image)) break;
-                if (!Acl.IsUserWritable(p.Image)) break;
+                bool open = Acl.IsUserWritable(p.Image);
+                p.Host = Policy.RunsAnything(p.Image, null);
+                if (p.Host && !open) { hosts.Add(p); continue; }          // PowerShell, cmd, an installed Python ...
+                if (!open && !NewFile.IsNew(p.Image)) break;              // Windows, an installed program
+                list.AddRange(hosts); hosts.Clear();
                 list.Add(p);
-                cur = p;
+                if (!p.Host) level++;                                     // somebody's own python.exe may still have a loader above it
             }
             return list;
         }

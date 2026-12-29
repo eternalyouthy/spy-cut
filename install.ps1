@@ -52,8 +52,8 @@
     only reported (or not at all) instead of stopped. A copy of your profile is still stopped. A reinstall keeps
     the setting; -DeveloperMode:$false turns it off.
 .PARAMETER MaxAncestorKill
-    How many parent levels may be killed when they are unsigned and in a user-writable folder
-    (0 = never kill a parent; default 1; max 3).
+    How many parent levels may be killed when they are unsigned and in a user-writable folder, or new in
+    Program Files or Windows (0 = never kill a parent; default 1; max 3). Script hosts in between do not count.
 .PARAMETER DryRun
     Discovery + summary only; writes nothing and needs no elevation. Without elevation only the
     current user is scanned (other users' registry hives cannot be loaded).

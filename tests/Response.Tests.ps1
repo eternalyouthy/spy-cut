@@ -76,11 +76,44 @@ Describe 'Policy (pure decisions)' {
         [SpyCut.Core.Policy]::QuarantineVeto((New-Facts "$win\Temp\a.exe"), $roots) | Should Match 'system folder'
         [SpyCut.Core.Policy]::QuarantineVeto((New-Facts 'X:\Program Files\v\a.exe'), $roots) | Should Match 'system folder'
     }
+    It 'does not take a folder for administrators as an excuse for a new unsigned program' {
+        $roots = [string[]]@($win, 'X:\Program Files')
+        foreach ($p in 'X:\Program Files\v\a.exe', "$win\a.exe") {
+            $f = New-Facts $p 'NotSigned' $null $false -Created $t0; $f.Recent = $true
+            [SpyCut.Core.Policy]::AncestorVeto($f, $t1, $win) | Should BeNullOrEmpty
+            [SpyCut.Core.Policy]::QuarantineVeto($f, $roots) | Should BeNullOrEmpty
+            $s = New-Facts $p 'Valid' 'Some Vendor' $false -Created $t0; $s.Recent = $true
+            [SpyCut.Core.Policy]::AncestorVeto($s, $t1, $win) | Should Match 'signed'
+            [SpyCut.Core.Policy]::QuarantineVeto($s, $roots) | Should Match 'signed'
+            $w = New-Facts $p 'NotSigned' $null $false $true -Created $t0; $w.Recent = $true
+            [SpyCut.Core.Policy]::AncestorVeto($w, $t1, $win) | Should Match 'whitelisted'
+            [SpyCut.Core.Policy]::QuarantineVeto($w, $roots) | Should Match 'whitelisted'
+        }
+    }
     It 'names the relaunch mechanism from the creator' {
         [SpyCut.Core.Policy]::Mechanism("$sys\svchost.exe") | Should Match 'Task Scheduler or a service'
         [SpyCut.Core.Policy]::Mechanism("$sys\wbem\WmiPrvSE.exe") | Should Match 'WMI'
         [SpyCut.Core.Policy]::Mechanism("$win\explorer.exe") | Should Match 'Run key'
         [SpyCut.Core.Policy]::Mechanism("$tmp\loader.exe") | Should Match 'loader\.exe'
+    }
+}
+
+Describe 'NewFile: did a program appear lately?' {
+    It 'counts 30 days, and a date in the future as new' {
+        $now = [datetime]::UtcNow
+        [SpyCut.Core.NewFile]::IsRecent($now.AddDays(-29), $now) | Should Be $true
+        [SpyCut.Core.NewFile]::IsRecent($now.AddDays(-31), $now) | Should Be $false
+        [SpyCut.Core.NewFile]::IsRecent($now.AddDays(400), $now) | Should Be $true
+        [SpyCut.Core.NewFile]::IsRecent((New-Object DateTime(1601, 1, 1)), $now) | Should Be $false
+    }
+    It 'goes by the creation date of the file; Windows itself, tools and missing files are never new' {
+        $p = Join-Path $TestDrive 'fresh.exe'; [IO.File]::WriteAllText($p, 'x')
+        [SpyCut.Core.NewFile]::IsNew($p) | Should Be $true
+        [IO.File]::SetCreationTimeUtc($p, [datetime]::UtcNow.AddDays(-90))
+        [SpyCut.Core.NewFile]::IsNew($p) | Should Be $false
+        $z = Join-Path $TestDrive '7z.exe'; [IO.File]::WriteAllText($z, 'x')
+        [SpyCut.Core.NewFile]::IsNew($z) | Should Be $false
+        foreach ($x in "$win\explorer.exe", "$sys\notepad.exe", "$TestDrive\none.exe", '\\server\share\a.exe') { [SpyCut.Core.NewFile]::IsNew($x) | Should Be $false }
     }
 }
 
@@ -247,6 +280,75 @@ Describe 'Responder on harmless test processes (no lockdown)' {
             Get-Process -Id $PID | Should Not BeNullOrEmpty                # the PowerShell host (signed, admin-only) is never a candidate
             @($r.Members | Where-Object { $_.Role -eq 'ancestor' }).Count | Should Be 2
         } finally { Stop-Tree (Get-Tree $root.Id -All) }
+    }
+    function Start-Chain {
+        # loader (suspect.exe) -> powershell.exe -> worker (suspect.exe)
+        $l = Start-Process -FilePath $exe -ArgumentList "start2 60 `"$sys\WindowsPowerShell\v1.0\powershell.exe`" `"-NoProfile -Command & '$exe' sleep 60`" `"$exe`" `"sleep 0`"" -WindowStyle Hidden -PassThru
+        $h = $null; $w = $null
+        for ($i = 0; $i -lt 100 -and -not $w; $i++) {
+            Start-Sleep -Milliseconds 100
+            $all = [SpyCut.Core.Proc]::ListAll()
+            $h = @($all | Where-Object { $_.ParentPid -eq $l.Id -and $_.Name -eq 'powershell.exe' })[0]
+            if ($h) { $w = @($all | Where-Object { $_.ParentPid -eq $h.Pid -and $_.Name -like '*suspect*' })[0] }
+        }
+        return [pscustomobject]@{ Loader = $l.Id; HostPid = $(if ($h) { $h.Pid } else { 0 }); Worker = $(if ($w) { $w.Pid } else { 0 }) }
+    }
+    It 'looks through a script host to the loader and stops both' {
+        $c = Start-Chain
+        try {
+            $c.Worker | Should Not Be 0
+            $r = (New-Responder -Max 1).Respond('alert', $c.Worker, $exe, [datetime]::UtcNow, $false)
+            $r.Killed | Should Be $true
+            Wait-Exit @($c.Loader, $c.HostPid, $c.Worker) | Should Be $true
+            $a = @($r.Members | Where-Object { $_.Role -eq 'ancestor' })
+            (@($a | ForEach-Object { $_.Pid }) -join ',') | Should Be "$($c.HostPid),$($c.Loader)"
+            @($a | Where-Object { -not $_.Killed }).Count | Should Be 0
+            @($r.Hotlisted | Where-Object { $_.Image -like '*powershell.exe' }).Count | Should Be 0       # anybody's command line
+        } finally { Stop-Tree @($c.Worker, $c.HostPid, $c.Loader | Where-Object { $_ }) }
+    }
+    It 'in Test mode names both and touches nothing' {
+        $c = Start-Chain
+        try {
+            $r = (New-Responder -Armed $false -Max 1).Respond('alert', $c.Worker, $exe, [datetime]::UtcNow, $false)
+            @($r.Actions | Where-Object { $_.Action -eq 'would kill' }).Count | Should Be 3
+            foreach ($p in $c.Loader, $c.HostPid, $c.Worker) { Get-Process -Id $p -ErrorAction SilentlyContinue | Should Not BeNullOrEmpty }
+        } finally { Stop-Tree @($c.Worker, $c.HostPid, $c.Loader | Where-Object { $_ }) }
+    }
+    It 'leaves a script host alone that no suspect has started' {
+        $h = Start-Process -FilePath "$sys\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-Command', "& '$exe' sleep 60" -WindowStyle Hidden -PassThru
+        $w = $null
+        try {
+            for ($i = 0; $i -lt 100 -and -not $w; $i++) { Start-Sleep -Milliseconds 100; $w = @([SpyCut.Core.Proc]::ListAll() | Where-Object { $_.ParentPid -eq $h.Id -and $_.Name -like '*suspect*' })[0] }
+            $r = (New-Responder -Max 3).Respond('alert', $w.Pid, $exe, [datetime]::UtcNow, $false)
+            $r.Killed | Should Be $true
+            Wait-Exit @($w.Pid) | Should Be $true
+            @($r.Members | Where-Object { $_.Role -eq 'ancestor' }).Count | Should Be 0                    # its parent is this test
+            @($r.Actions | Where-Object { $_.Target -like "$($h.Id) *" }).Count | Should Be 0
+            $r.CreatorPid | Should Be $h.Id
+        } finally { Stop-Tree @(@($(if ($w) { $w.Pid }), $h.Id) | Where-Object { $_ }) }
+    }
+    foreach ($between in 'cmd.exe', 'setup.exe') {
+        It "a thief that has gone already, started through a $between that has gone, too" {
+            $l = Start-Process -FilePath $exe -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
+            try {
+                Start-Sleep -Milliseconds 300
+                $t = [datetime]::UtcNow
+                $m = New-Object SpyCut.Core.ProcMap
+                $b = New-Object SpyCut.Core.ProcInfo; $b.Pid = 900200; $b.ParentPid = $l.Id; $b.Image = "X:\t\$between"; $b.CreatedUtc = $t.AddMilliseconds(-100); $m.Add($b)
+                $o = New-Object SpyCut.Core.ProcInfo; $o.Pid = 900204; $o.ParentPid = 900200; $o.Image = "$sys\xcopy.exe"; $o.CreatedUtc = $t.AddMilliseconds(-50); $m.Add($o)
+                $rs = New-Object SpyCut.Core.Responder($win, $m, $null, $null); $rs.Armed = $true; $rs.LockdownEnabled = $false; $rs.MaxAncestorKill = 1
+                $r = $rs.Respond('alert', 900204, "$sys\xcopy.exe", $t, $false)
+                $r.OffenderGone | Should Be $true
+                if ($between -eq 'cmd.exe') {
+                    Wait-Exit @($l.Id) | Should Be $true
+                    ($r.Members | Where-Object { $_.Role -eq 'ancestor' }).Killed | Should Be $true
+                    Test-STLoaderKilled (ConvertFrom-STResponse $r) | Should Be $true
+                } else {
+                    $l.HasExited | Should Be $false                      # an unknown program in between: the trail ends there
+                    Test-STLoaderKilled (ConvertFrom-STResponse $r) | Should Be $false
+                }
+            } finally { Stop-Tree @($l.Id) }
+        }
     }
     It 'leaves a process alone when the PID now runs another image (PID reuse)' {
         $p = Start-Process -FilePath $exe -ArgumentList 'sleep', '60' -WindowStyle Hidden -PassThru
@@ -461,6 +563,14 @@ Describe 'Quarantine' {
         (Invoke-STQuarantine -Image $exe -Test).status | Should Be 'would quarantine'
         $n = Invoke-STQuarantine -Image "$sys\whoami.exe" -Test
         $n.status | Should Be 'not eligible'
+    }
+    It 'takes a new unsigned program out of a system folder, but not one that has been there for long' {
+        $d = Join-Path $TestDrive 'pf'; New-Item -ItemType Directory -Path $d -Force | Out-Null
+        $p = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $d -Name 'loader.exe'
+        (Invoke-STQuarantine -Image $p -Test -ProtectedRoots @($d)).status | Should Be 'would quarantine'
+        [IO.File]::SetCreationTimeUtc($p, [datetime]::UtcNow.AddDays(-90))
+        $q = Invoke-STQuarantine -Image $p -Test -ProtectedRoots @($d)
+        $q.status | Should Be 'not eligible'; $q.reason | Should Match 'system folder'
     }
     It 'reads the Mark-of-the-Web' {
         $f = Join-Path $TestDrive 'bin\dl.exe'; Copy-Item $exe $f

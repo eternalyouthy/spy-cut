@@ -2,6 +2,14 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.6
+
+* **The program behind the thief is found more often.** Malware likes to let Windows' own tools do the reading: it starts PowerShell, and PowerShell starts a copy tool. SpyCut stopped the tool and cut the network, but the malware behind
+  it went on running. Now SpyCut looks through PowerShell, cmd and similar tools and stops the unsigned program that started them, together with the tools in between. This also works if the tool had already finished.
+* **Program Files and the Windows folder protect no new malware any more.** A program you once allowed to run as administrator can put itself there. An unsigned program that appeared there in the last 30 days is now stopped as a loader and moved
+  to quarantine like one from your own folders. Parts of Windows, Store apps and signed programs are never moved.
+* If this hits a program you trust, **False positive** in the SpyCut window puts it back.
+
 ## 1.3.5
 
 * **Learning mode ends by itself.** When the days you chose are over, SpyCut asks you about the signed programs it recorded and names the time, two days later, at which it switches to full protection. Until then it reminds you

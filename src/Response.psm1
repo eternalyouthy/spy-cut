@@ -478,7 +478,7 @@ function Get-VerdictText {
             elseif ($Incident.mode -eq 'Test') { 'Test mode: no action taken (Armed mode would kill it and block the network).' }
             elseif ($r -and $r.armed) {
                 $k = if ($r.offenderProtected) { 'Protected Windows process: not killed' }
-                     elseif ($r.offenderGone) { 'Process had already exited' }
+                     elseif ($r.offenderGone) { "Process had already exited$(if (Test-STLoaderKilled $r) { ', what started it was killed' })" }
                      elseif ($r.killed) { 'Process killed' } else { 'KILL FAILED (process left suspended)' }
                 $n = if ($r.lockdownOk -or $r.lockdownAlreadyActive) { 'network blocked' }
                      elseif (@($Incident.actions | Where-Object { $_.action -eq 'disable adapters' -and $_.result -like 'ok*' }).Count) { 'network adapters disabled' }
@@ -751,6 +751,12 @@ function Get-STCommandLineFiles {
         try { if ([IO.File]::Exists($t) -and $out -notcontains $t) { $out += $t } } catch { }
     }
     return $out
+}
+
+function Test-STLoaderKilled {
+    <# Did the response stop a program that had started the thief? #>
+    param($Response)
+    return [bool]@(@(Get-Prop $Response 'members' @()) | Where-Object { $_ -and $_.role -eq 'ancestor' -and $_.killed }).Count
 }
 
 function Get-STScriptFile {
@@ -1176,7 +1182,7 @@ function Get-STAlertText {
                   Text = "$lead`n  $($p.image)`n  $what`n`nTest mode: nothing was stopped. In Armed mode it would have been killed and the network blocked.`nRead $report." }
     }
     $net = if (Test-STNetworkBlocked $Incident) { 'The network is now OFF to block the upload.' } else { 'WARNING: the network could not be blocked.' }
-    $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { 'The program had already exited.' }
+    $k = if ($r.killed) { 'SpyCut stopped the program.' } elseif ($r.offenderGone) { "The program had already exited.$(if (Test-STLoaderKilled $r) { ' SpyCut stopped the one that had started it.' })" }
          elseif (Get-Prop $r 'offenderProtected' $false) { 'It is part of Windows, so SpyCut did not stop it.' } else { 'The program could NOT be stopped.' }
     $title = if (-not (Test-STNetworkBlocked $Incident)) { 'SpyCut: possible password theft, network NOT blocked' }
              elseif ($r.killed) { 'SpyCut: possible password theft stopped' } else { 'SpyCut: possible password theft, network blocked' }
@@ -1372,7 +1378,11 @@ function Invoke-STIncidentPipeline {
         $images = @()
         foreach ($m in @($r.Members)) {
             $eligibleRole = $m.Role -eq 'offender' -or ($m.Role -eq 'sibling' -and $m.Belongs) -or ($m.Role -eq 'ancestor' -and ($m.Killed -or (-not $r.Armed -and -not $m.Note)))
-            if ($eligibleRole -and $m.Image -and ((-not $r.Armed) -or $m.Killed)) { $images += [string]$m.Image }
+            if ($eligibleRole -and $m.Image -and ((-not $r.Armed) -or $m.Killed)) {
+                $images += [string]$m.Image
+                # A script host between the thief and its loader: its script, too (D87).
+                if ($m.Role -eq 'ancestor') { $sf = Get-STScriptFile -CommandLine $m.CommandLine -Image $m.Image; if ($sf) { $images += $sf } }
+            }
         }
         if ($r.OffenderGone -and $r.Offender -and $r.Offender.Image) { $images += [string]$r.Offender.Image }
         # A script host is part of Windows or an installed tool: what goes to quarantine is the script it ran.
@@ -1380,7 +1390,7 @@ function Invoke-STIncidentPipeline {
             $sf = Get-STScriptFile -CommandLine $inc.process.commandLine -Image $inc.process.image
             if ($sf) { $images += $sf }
         }
-        # The loader that started the browser and left. Invoke-STQuarantine takes only unsigned programs from user folders.
+        # The loader that started the browser and left. Invoke-STQuarantine takes only unsigned programs, from user folders or new ones.
         $b = Get-Prop $inc 'browser'
         if ($b -and $inc.isNew -and $b.launcherImage -and -not ($b.launcherPid -and [SpyCut.Core.Proc]::GetImagePath([int]$b.launcherPid))) { $images += [string]$b.launcherImage }
         $qrecs = @()
@@ -1556,7 +1566,7 @@ function Write-STSystemAlert {
 
 Export-ModuleMember -Function Add-STIncidentItem, Write-STIncidentReport, Sync-STIncidentReports, Format-STIncidentText,
     Get-STIncidents, Reset-STIncidents, Get-STReportedReads, Write-STSystemAlert, Test-STSystemBoxDue, Test-STEndedAfter, Get-STVerdictLine, Enable-STIncidentOutputs,
-    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STUserPresent, Test-STSharedImage, Get-STCommandLineFiles, Get-STScriptFile, Get-STLogonInfo, Invoke-STIncidentFileFacts,
+    ConvertFrom-STResponse, ConvertTo-STHotRecord, ConvertTo-STHotEntry, Find-STPersistence, Get-STAutostartEntries, Test-STMayPredate, Send-STUserMessage, Test-STUserPresent, Test-STSharedImage, Get-STCommandLineFiles, Get-STScriptFile, Test-STLoaderKilled, Get-STLogonInfo, Invoke-STIncidentFileFacts,
     Invoke-STIncidentEnrichment, Get-STSessionDesktops, Publish-STIncidentToDesktops, Get-STAlertText, Send-STIncidentAlert,
     Test-STBrowserBoxDue, Write-STEventLogEntry, Save-STResponseState, Invoke-STIncidentPipeline, Find-STIncidentById, Get-STReportFolderName,
     ConvertFrom-STGuardAttempt, Add-STLockdownAttempt, Format-STBytes, Format-STOneLine, ConvertFrom-STLeak, Update-STIncidentNetwork, Get-STLeakVerdict, Get-STLeakText

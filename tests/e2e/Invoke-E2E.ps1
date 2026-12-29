@@ -19,7 +19,8 @@
       5. after trial 1: false positive -> restore the file from quarantine, whitelist it (pinned
          version) and run it again: it must NOT be killed;
       5b. relaunch and quarantine scenarios: a loader + worker pair (both stopped together); a
-         per-user scheduled task (named in the report, Task Scheduler left alone, a renamed copy
+         loader that has powershell.exe or a quick cmd.exe do the reading, once from Program Files (loader stopped
+         and quarantined); a per-user scheduled task (named in the report, Task Scheduler left alone, a renamed copy
          caught as a relaunch, the next run cannot start the quarantined file); a file held open
          by another process (Deny Execute in place, restored in place; once released, moved by the
          watchdog's retry and restored through a held folder handle);
@@ -61,6 +62,8 @@ if (-not $admin) { throw 'Run elevated.' }
 if ($env:SPYCUT_E2E -ne '1') { throw 'Set SPYCUT_E2E=1: this installs, triggers and uninstalls SpyCut. Throw-away machines only.' }
 $pd = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
 if (Test-Path -LiteralPath (Join-Path $pd 'SpyCut')) { throw 'SpyCut is installed on this machine; the E2E test refuses to touch a real install.' }
+# SpyCut would find the CI runner behind this script and stop it as the loader of the test programs (D87).
+if ($env:SPYCUT_DETACHED -ne '1') { & (Join-Path $PSScriptRoot 'Start-Detached.ps1') -File $PSCommandPath -Arguments '-Trials', $Trials, '-OutFile', $OutFile; exit $LASTEXITCODE }
 $ps = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell\v1.0\powershell.exe'
 
 foreach ($m in 'Common', 'Discovery', 'Arming', 'Lockdown', 'Quarantine', 'Restore', 'Learning') { Import-Module (Join-Path $repo "src\$m.psm1") -Force -DisableNameChecking }
@@ -595,6 +598,24 @@ public sealed class E2ESink
     Check ($anc.Count -ge 1) 'pair: report shows the loader killed as the parent'
     Check (-not (Test-Path -LiteralPath $exe)) 'pair: image quarantined'
     Restore-Network
+
+    foreach ($via in 'powershell', 'cmd') {
+        $where = if ($via -eq 'cmd') { 'Program Files' } else { 'TEMP' }
+        Step "A loader in $where that has $via do the reading: the loader is stopped, too"
+        $dir = New-SimDir
+        if ($via -eq 'cmd') { $dir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('st-e2e-' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path $dir | Out-Null; $temps.Add($dir) }
+        $exe = & (Join-Path $repo 'tests\sim\New-SuspectExe.ps1') -Directory $dir -Name 'loader.exe'
+        $out = Join-Path (New-SimDir) 'copy.bin'
+        # cmd.exe does the copying and is gone at once; in the first case powershell.exe stands between it and the loader.
+        $tool = if ($via -eq 'cmd') { [Environment]::GetFolderPath('System') + '\cmd.exe' } else { $ps }
+        $line = if ($via -eq 'cmd') { "/c copy /y \`"$target\`" \`"$out\`"" } else { "-NoProfile -Command & cmd.exe /c copy /y '$target' '$out'; Start-Sleep 40" }
+        $since = [datetime]::UtcNow
+        $loader = Start-Sim $exe "start2 40 `"$tool`" `"$line`" `"$exe`" `"sleep 0`""
+        Check (Wait-For { $loader.HasExited } 12000) "$via`: loader killed"
+        Check (Wait-For { -not (Test-Path -LiteralPath $exe) }) "$via`: loader quarantined"
+        if ($via -eq 'powershell') { Check (@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($loader.Id) AND Name='powershell.exe'" | Where-Object { $_.CreationDate.ToUniversalTime() -ge $since.AddSeconds(-1) }).Count -eq 0) 'powershell: the PowerShell in between is stopped, too' }
+        Restore-Network
+    }
 
     Step 'Task Scheduler: task named in the report, Task Scheduler untouched, renamed copy caught as a relaunch'
     $dir = New-SimDir; $dir2 = New-SimDir
