@@ -520,6 +520,14 @@ function Resolve-STShellFolder {
     return $Default
 }
 
+function Invoke-STReg {
+    <# Runs reg.exe and returns its exit code. Its error text must not end a caller that stops at every error (install.ps1). #>
+    param([Parameter(Mandatory)][string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'
+    $null = & reg.exe @Arguments 2>&1
+    return $LASTEXITCODE
+}
+
 function Invoke-STWithUserHive {
     <#
         Runs $Action with the registry path (under HKEY_USERS) of the user's hive. Uses the
@@ -535,14 +543,12 @@ function Invoke-STWithUserHive {
     $dat = Join-Path $User.ProfilePath 'NTUSER.DAT'
     if (-not (Test-Path -LiteralPath $dat)) { return $null }
     $mount = 'SpyCut_' + [guid]::NewGuid().ToString('N')
-    $null = & reg.exe load "HKU\$mount" $dat 2>&1
-    if ($LASTEXITCODE -ne 0) { return $null }
+    if ((Invoke-STReg 'load', "HKU\$mount", $dat) -ne 0) { return $null }
     try { return (& $Action $mount) }
     finally {
         [GC]::Collect(); [GC]::WaitForPendingFinalizers()
         for ($i = 0; $i -lt 5; $i++) {
-            $null = & reg.exe unload "HKU\$mount" 2>&1
-            if ($LASTEXITCODE -eq 0) { break }
+            if ((Invoke-STReg 'unload', "HKU\$mount") -eq 0) { break }
             Start-Sleep -Milliseconds 200
             [GC]::Collect()
         }

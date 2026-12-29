@@ -397,3 +397,13 @@ Describe 'Data lock and state.json recovery' {
     }
     Set-STInstallRootOverride $null
 }
+
+Describe 'Invoke-STWithUserHive' {
+    It 'skips a user whose registry cannot be loaded, also in a script that stops at every error (install.ps1)' {
+        [IO.File]::WriteAllText("$TestDrive\NTUSER.DAT", 'not a registry file')
+        $u = [pscustomobject]@{ Sid = 'S-1-5-21-1111111111-2222222222-3333333333-1099'; Account = 'TESTPC\alice'; ProfilePath = "$TestDrive" }
+        $keep = $global:ErrorActionPreference; $script:ran = $false
+        try { $global:ErrorActionPreference = 'Stop'; $r = Invoke-STWithUserHive -User $u -Action { $script:ran = $true; 'x' } } finally { $global:ErrorActionPreference = $keep }
+        $r | Should BeNullOrEmpty; $script:ran | Should Be $false
+    }
+}
