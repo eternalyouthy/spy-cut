@@ -360,6 +360,23 @@ Deleting a shadow copy is also what ransomware does, so an antivirus may object;
 
 Result on Windows 11 (December 2026): `AUDITED`, measured with the attributes (mask `0x80`), SpyCut in Armed mode. The case `older` showed no event, as expected.
 
+## 7c. Who reads the drive past the file system?
+
+A program running as administrator could read `\\.\C:` directly and find the files by itself; SpyCut does not see that. Before anything is
+built against it, `tools/Measure-RawDisk.ps1` checks whether the event source `Microsoft-Windows-Kernel-File` shows such reads, and counts
+which programs do it on a normal PC. It blocks and changes nothing, and works next to SpyCut in every mode.
+
+```powershell
+# elevated; use the PC as usual meanwhile, Q ends it early
+powershell -ExecutionPolicy Bypass -File .\tools\Measure-RawDisk.ps1 -Minutes 10
+```
+
+The first two lines are a test: the probe reads 4 KB of the system drive and of the first disk itself. `NOT VISIBLE` (exit code 1) means the
+source is no use for a sensor. In the table, `Read` counts; `Opened` alone is mostly a question for the size of the drive. A drive that a program
+had opened before the start is not seen.
+
+Result: not measured yet.
+
 ## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
 The best soak is a real PC in normal use. `tools/FieldTest.ps1` runs SpyCut in **Test mode**
