@@ -2046,6 +2046,16 @@ The documentation listed reads from a Volume Shadow Copy as a way around file au
 * **How it was measured:** on Windows 11, with a request for the attributes, because a real read would have triggered the response. Reading the contents is checked against the same audit entry when the file is opened. It was not measured separately.
 * Rejected: alerting on every new shadow copy (backup programs and Windows itself make them), and deleting old snapshots at install (they are the user's restore points).
 
+## D89: Defender took the setup of 1.3.6 for a trojan
+
+*Version 1.3.7.* Defender deleted the `SpyCut-Setup.exe` of release 1.3.6 as soon as it was downloaded: `Trojan:Win32/Wacatac.H!ml`, detection type FastPath. `!ml` is a verdict of a model, not a known pattern.
+
+* **What was measured:** in the second of the first detection Defender fetched an extra signature from its cloud (event 2010) and uploaded the file (event 2050). While that signature was active, new builds of the same commit were not detected, neither
+  by a scan nor by the check Windows makes for downloads (`IAttachmentExecute`). The scripts, the C# sources and AMSI gave no finding for 1.3.5 or 1.3.6. So the verdict hangs on that one file, not on a function that was added.
+* **Not known:** what made the model decide so. An unsigned program that asks for administrator rights, carries an archive and starts PowerShell looks like a dropper, and every version had that. A later build can be hit again.
+* **Decision:** no function is taken back. A new version gives a new file, its properties name the maker and the source code, and the blocked file should be reported to Microsoft as a false alarm (not done yet).
+* **Rejected:** telling users to add an exclusion (a thief would ask for the same), and hiding or scrambling the contents of the setup. What should help most in the long run is a code signature.
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

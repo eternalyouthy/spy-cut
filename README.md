@@ -17,7 +17,7 @@ You turn the network back on yourself, with one click after reading the report.
 
 Free, open source, no telemetry. SpyCut never goes online.
 
-> Status: version 1.3.6. In daily use on a few real PCs.
+> Status: version 1.3.7. In daily use on a few real PCs.
 
 ## Install
 

@@ -64,7 +64,7 @@ try {
     $commit = (git -C $repo rev-parse --short=7 HEAD)
     $info = "$version ($commit$(if ($dirty) { ', modified' }))"
     $asm = Join-Path $work 'AssemblyInfo.cs'
-    [IO.File]::WriteAllText($asm, "using System.Reflection;`r`n[assembly: AssemblyTitle(`"SpyCut Setup`")]`r`n[assembly: AssemblyProduct(`"SpyCut`")]`r`n[assembly: AssemblyVersion(`"$number`")]`r`n[assembly: AssemblyFileVersion(`"$number`")]`r`n[assembly: AssemblyInformationalVersion(`"$info`")]`r`n")
+    [IO.File]::WriteAllText($asm, "using System.Reflection;`r`n[assembly: AssemblyTitle(`"SpyCut Setup`")]`r`n[assembly: AssemblyProduct(`"SpyCut`")]`r`n[assembly: AssemblyCompany(`"SpyCut, open source`")]`r`n[assembly: AssemblyDescription(`"Installs, updates and removes SpyCut. Source code: https://github.com/eternalyouthy/spy-cut`")]`r`n[assembly: AssemblyCopyright(`"GNU AGPL 3.0`")]`r`n[assembly: AssemblyVersion(`"$number`")]`r`n[assembly: AssemblyFileVersion(`"$number`")]`r`n[assembly: AssemblyInformationalVersion(`"$info`")]`r`n")
 
     $outDir = Split-Path -Parent $OutFile
     if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }

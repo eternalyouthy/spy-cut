@@ -2,6 +2,11 @@
 
 One section per version. GitHub Actions copies it into the release of that version, so a version without a section here cannot be released.
 
+## 1.3.7
+
+* **Microsoft Defender blocked the setup of 1.3.6 on download** as `Trojan:Win32/Wacatac.H!ml`. That is a false alarm: an estimate made by a computer for that one file. The protection is the same as in 1.3.6, only the setup file is a new one.
+* The file properties of the setup now say who makes it, what it does and where its source code is.
+
 ## 1.3.6
 
 * **The program behind the thief is found more often.** Malware likes to let Windows' own tools do the reading: it starts PowerShell, and PowerShell starts a copy tool. SpyCut stopped the tool and cut the network, but the malware behind

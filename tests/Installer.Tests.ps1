@@ -65,6 +65,11 @@ Describe 'SpyCut-Setup.exe' {
         foreach ($f in Get-ChildItem (Join-Path $repo 'src') -Recurse -File) { $names -contains $f.FullName.Substring($repo.Length + 1).Replace('\', '/') | Should Be $true }
         @($names | Where-Object { $_ -match '^(tests|docs|dist)/|AGENTS|HANDOFF|\.local\.|\.\.|config\.json$' }).Count | Should Be 0
     }
+    It 'says in its file properties who makes it and where the source is' {
+        $a = { param([type]$t, $p) [Attribute]::GetCustomAttribute($asm, $t).$p }
+        (& $a ([Reflection.AssemblyCompanyAttribute]) 'Company') | Should Match 'SpyCut'
+        (& $a ([Reflection.AssemblyDescriptionAttribute]) 'Description') | Should Match 'https://github\.com/'
+    }
     It 'asks for administrator rights' {
         [IO.File]::ReadAllText((Join-Path $repo 'tools\installer\Setup.manifest')) -match 'requireAdministrator' | Should Be $true
     }
