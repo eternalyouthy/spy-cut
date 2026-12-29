@@ -80,7 +80,7 @@ try {
 
     # Question 1: is it visible at all?
     $seen = 0
-    # A driver may refuse this for one drive (seen on C: only), so the next one is tried.
+    # Windows refuses this for the system drive (error 50) when started from inside a packaged app, so the next one is tried.
     $drives = @($env:SystemDrive) + @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' } | ForEach-Object { $_.Name.TrimEnd('\') } | Where-Object { $_ -ne $env:SystemDrive })
     foreach ($t in @{ Kind = 'volume'; Devices = $drives; Text = 'a drive' }, @{ Kind = 'disk'; Devices = @('PhysicalDrive0'); Text = 'a whole disk' }) {
         $err = $null

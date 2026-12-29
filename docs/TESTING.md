@@ -382,7 +382,8 @@ Result on one Windows 11 PC (December 2026), so only a first impression:
 * A shorter run (36 seconds), with `defrag C: /A` started meanwhile: 10 opens with reads, all by parts of Windows.
 * Cost of watching: about 11,000 events per second, 1.7 % of one processor core, no events lost.
 * Not covered: backup programs, disk tools and antivirus scans from other makers. They are the likely false alarms.
-* On that PC Windows refused direct reads of the system drive (error 50), but not of the disk it lies on. The cause is not known.
+* Windows refused direct reads of the system drive (error 50) only to programs started from inside a packaged (MSIX) app, here a terminal in such an app.
+  The same read from outside worked, and the disk under the drive could be read from both. So it is no protection, and the probe is best started from a normal window.
 
 ## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
