@@ -301,6 +301,11 @@ Describe 'TargetFilter.Evaluate' {
     It 'drops accesses without ReadData' {
         [string]$f.Evaluate((New-Ev $login "$TestDrive\other\stealer.exe" 0x80)).Verdict | Should Be 'Drop'
     }
+    It 'alerts on a read inside a shadow copy, but not on a look at the attributes (sim-shadow-read relies on that)' {
+        $p = '\Device\HarddiskVolumeShadowCopy7\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Login Data'
+        [string]$f.Evaluate((New-Ev $p "$TestDrive\other\stealer.exe")).Verdict | Should Be 'Alert'
+        [string]$f.Evaluate((New-Ev $p "$TestDrive\other\stealer.exe" 0x80)).Verdict | Should Be 'Drop'
+    }
     It 'alerts on an audited file read through an unknown name (hardlink/alias)' {
         $d = $f.Evaluate((New-Ev "$TestDrive\other\file.dat" "$TestDrive\other\stealer.exe"))
         [string]$d.Verdict | Should Be 'Alert'

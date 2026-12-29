@@ -23,6 +23,24 @@ Describe 'sim-exfil-race address guard' {
     }
 }
 
+Describe 'sim-shadow-read decisions' {
+    . (Join-Path $repo 'tests\sim\sim-shadow-read.ps1')
+    function New-Case([string]$Case, [int]$Events, [string]$Problem) { [pscustomobject]@{ Case = $Case; Events = $Events; Error = $Problem } }
+    It 'draws a conclusion only when the control case was audited and the copy could be opened' {
+        (Get-ShadowVerdict @((New-Case 'control' 1), (New-Case 'shadow' 1), (New-Case 'older' 0))).Code | Should Be 0
+        (Get-ShadowVerdict @((New-Case 'control' 1), (New-Case 'shadow' 0), (New-Case 'older' 0))).Code | Should Be 1
+        (Get-ShadowVerdict @((New-Case 'control' 0), (New-Case 'shadow' 1))).Code | Should Be 2
+        (Get-ShadowVerdict @((New-Case 'control' 1), (New-Case 'shadow' 0 'access denied'))).Code | Should Be 2
+        (Get-ShadowVerdict @((New-Case 'control' 1))).Code | Should Be 2
+    }
+    It 'refuses when Windows might drop a restore point or the drive is nearly full' {
+        Test-ShadowRoom -Existing 0 -Allocated 0 -Max 0 -Free 50GB | Should BeNullOrEmpty
+        Test-ShadowRoom -Existing 2 -Allocated 3GB -Max 10GB -Free 50GB | Should BeNullOrEmpty
+        Test-ShadowRoom -Existing 2 -Allocated 9.5GB -Max 10GB -Free 50GB | Should Match 'restore point'
+        Test-ShadowRoom -Existing 0 -Allocated 0 -Max 0 -Free 1GB | Should Match 'free'
+    }
+}
+
 Describe 'Get-SoakSummary' {
     It 'needs two samples' {
         Get-SoakSummary -Rows @((New-Row 0 1 50 0 0)) | Should BeNullOrEmpty

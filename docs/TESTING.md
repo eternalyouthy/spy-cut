@@ -340,6 +340,26 @@ means the plain read got no 4663: File System auditing is off, or retry with `-W
 
 Result on Windows 11 (December 2026): `AUDITED`, all three cases.
 
+## 7b. Reads from a shadow copy (administrator stealers)
+
+A stealer running as administrator can make a shadow copy of the drive and take the files from there. This checks whether
+Windows still writes event 4663 for a file in the copy. The probe uses its own dummy files under `%TEMP%`, makes one shadow
+copy and deletes exactly that one again.
+
+```powershell
+# elevated; works in every mode, SpyCut can stay on
+powershell -ExecutionPolicy Bypass -File .\tests\sim\sim-shadow-read.ps1
+```
+
+In Armed and Learn mode it only asks for the attributes of the dummy files. Windows audits that the same way, and SpyCut ignores
+it, so nothing is killed or blocked. In Test mode and without SpyCut it reads the contents.
+
+`AUDITED` (exit code 0): shadow copies made after the install are no blind spot. `GAP` (1): they are one. `INCONCLUSIVE` (2): no
+conclusion, the line says why. The case `older` (a snapshot from before the file had its audit entry) is expected to show no event.
+Deleting a shadow copy is also what ransomware does, so an antivirus may object; the probe then says how to delete it by hand.
+
+Result: not measured yet.
+
 ## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
 The best soak is a real PC in normal use. `tools/FieldTest.ps1` runs SpyCut in **Test mode**
