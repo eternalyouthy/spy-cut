@@ -2033,6 +2033,16 @@ Both rules assumed that malware runs without administrator rights. Many people c
 * Rejected: judging every unsigned program in Program Files like a new one (too many honest ones); stopping the script host even without a suspect above it (that is the user's own window).
 * **The end-to-end test** would have shown SpyCut the CI runner as the loader. `Start-Detached.ps1` cuts that link.
 
+## D88: Shadow copies are no blind spot, except old ones
+
+The documentation listed reads from a Volume Shadow Copy as a way around file auditing. That was an assumption, and it was wrong. The audit entry is stored with the file, so the copy in a snapshot has it, too, and Windows honours it:
+`tests/sim/sim-shadow-read.ps1` got event 4663 with the name `\Device\HarddiskVolumeShadowCopy<n>\...`.
+
+* SpyCut cannot match that name to an app, but an audited file under an unknown name is an alert (D15). So no code was needed; a test pins it. The report then shows the device path instead of the name of the app.
+* **Still blind:** snapshots made before the install, because the files in them have no audit entry.
+* **How it was measured:** on Windows 11, with a request for the attributes, because a real read would have triggered the response. Reading the contents is checked against the same audit entry when the file is opened. It was not measured separately.
+* Rejected: alerting on every new shadow copy (backup programs and Windows itself make them), and deleting old snapshots at install (they are the user's restore points).
+
 ## Open items
 
 * **DHCP during a lockdown.** The lockdown blocks DHCP too. If a lease runs out during a long lockdown, the PC loses

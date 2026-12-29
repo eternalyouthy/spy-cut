@@ -36,7 +36,9 @@ not replace it.
   SpyCut does **not** promise that nothing gets exfiltrated.
 * Out of scope:
   * a targeted attacker with admin rights who disables the tool;
-  * raw-disk or Volume Shadow Copy reads, which bypass file auditing;
+  * raw-disk reads, which bypass file auditing;
+  * reads from a shadow copy (restore point) made **before** SpyCut was installed. Copies made later carry the audit entries of the files,
+    and a read from them is seen like any other ([D88](DECISIONS.md));
   * code injected into a running browser (including enabling DevTools from inside
     `chrome.exe`), except that SpyCut reports a browser that opens a local port;
   * reading browser process memory (reported only if you have Sysmon installed);

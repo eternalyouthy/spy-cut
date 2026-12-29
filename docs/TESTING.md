@@ -358,7 +358,7 @@ it, so nothing is killed or blocked. In Test mode and without SpyCut it reads th
 conclusion, the line says why. The case `older` (a snapshot from before the file had its audit entry) is expected to show no event.
 Deleting a shadow copy is also what ransomware does, so an antivirus may object; the probe then says how to delete it by hand.
 
-Result: not measured yet.
+Result on Windows 11 (December 2026): `AUDITED`, measured with the attributes (mask `0x80`), SpyCut in Armed mode. The case `older` showed no event, as expected.
 
 ## 8. Field test: 48 h on your own PC (false positives, soak, restarts)
 
